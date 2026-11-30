@@ -74,6 +74,14 @@ AUDIT CRITERIA:
 4. SCHEMA INTEGRITY:
    - If any column or table is added/altered in supabase/migrations/, verify that root schema.sql is updated within the same change.
 
+5. BLOCKING REVIEW GATES:
+   - Gemini and Nemotron are mandatory approval gates. Missing API keys, provider errors, timeouts, malformed verdicts, and non-APPROVE verdicts must fail their checks.
+   - Do not recommend continue-on-error, warn-only behavior, or a manual bypass. Delaying merges during reviewer outages is an intentional repository policy.
+
+6. INSTAGRAM CDN HOST COVERAGE:
+   - The application intentionally permits Instagram media hosts under cdninstagram.com and fbcdn.net, plus Messenger image hosts under fbsbx.com. Existing host validation tests cover nested CDN subdomains.
+   - CSP host wildcards cover subdomains at any depth. Report missing image hosts only when evidence shows a required, valid host outside these suffixes.
+
 OUTPUT FORMAT:
 Provide a clear, formatted GitHub Markdown review:
 ### NVIDIA Nemotron 3 Ultra 550B Deep Reasoning Audit
