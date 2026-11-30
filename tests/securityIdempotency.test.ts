@@ -121,13 +121,14 @@ test('Security - securityHeadersMiddleware sets CSP, nosniff, frame deny, and HS
     assert.equal(res.headers.get('cross-origin-opener-policy'), 'same-origin');
     assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin');
     assert.match(res.headers.get('content-security-policy') || '', /script-src 'self'/);
-    assert.match(
-      res.headers.get('content-security-policy') || '',
-      /img-src 'self' data: blob: https:\/\/cdninstagram\.com https:\/\/\*\.cdninstagram\.com https:\/\/fbcdn\.net https:\/\/\*\.fbcdn\.net https:\/\/fbsbx\.com https:\/\/\*\.fbsbx\.com/,
+    const csp = res.headers.get('content-security-policy') || '';
+    const directive = (name: string) =>
+      csp.split(';').map((value) => value.trim()).find((value) => value.startsWith(`${name} `)) || '';
+    assert.equal(
+      directive('img-src'),
+      "img-src 'self' data: blob: https://cdninstagram.com https://*.cdninstagram.com https://fbcdn.net https://*.fbcdn.net https://fbsbx.com https://*.fbsbx.com",
     );
-    assert.doesNotMatch(res.headers.get('content-security-policy') || '', /img-src[^;]*https:\s/);
-    assert.match(res.headers.get('content-security-policy') || '', /style-src 'self'(?:;|$)/);
-    assert.doesNotMatch(res.headers.get('content-security-policy') || '', /style-src[^;]*'unsafe-inline'/);
+    assert.equal(directive('style-src'), "style-src 'self'");
     assert.match(res.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
     assert.match(res.headers.get('strict-transport-security') || '', /max-age=31536000/);
   });
