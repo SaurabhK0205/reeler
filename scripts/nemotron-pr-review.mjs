@@ -20,8 +20,8 @@ const REPO = process.env.GITHUB_REPOSITORY;
 const BASE_REF = process.env.GITHUB_BASE_REF || 'staging';
 
 if (!NVIDIA_API_KEY) {
-  console.log('Notice: NVIDIA_API_KEY secret is not configured. Skipping Nemotron automated PR review.');
-  process.exit(0);
+  console.error('NVIDIA_API_KEY secret is required for the blocking Nemotron automated PR review.');
+  process.exit(1);
 }
 
 if (!GITHUB_TOKEN || !PR_NUMBER || !REPO) {
@@ -111,7 +111,7 @@ async function runReview() {
           'Authorization': `Bearer ${NVIDIA_API_KEY}`,
           'Content-Type': 'application/json'
         },
-        signal: AbortSignal.timeout(75000),
+        signal: AbortSignal.timeout(180000),
         body: JSON.stringify({
           model: modelName,
           messages: [
@@ -144,6 +144,12 @@ async function runReview() {
     process.exit(1);
   }
 
+  const verdict = reviewBody.match(/\*\*Verdict\*\*:\s*\[?(APPROVE|REQUEST_CHANGES|COMMENT)\]?/i)?.[1]?.toUpperCase();
+  if (!verdict) {
+    console.error('Nemotron review did not include a recognized verdict.');
+    process.exit(1);
+  }
+
   // Sanitize any stray em-dashes if generated
   reviewBody = reviewBody.replace(/—/g, ' - ');
 
@@ -165,6 +171,11 @@ async function runReview() {
   if (!postCommentRes.ok) {
     const commentErr = await postCommentRes.text();
     console.error(`Failed to post comment to PR #${PR_NUMBER}:`, commentErr);
+    process.exit(1);
+  }
+
+  if (verdict !== 'APPROVE') {
+    console.error(`Nemotron verdict is ${verdict}; blocking pull request checks.`);
     process.exit(1);
   }
 
