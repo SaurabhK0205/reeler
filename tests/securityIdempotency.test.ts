@@ -30,7 +30,7 @@ import {
 } from '../src/services/vaultAuthService.ts';
 import { apiRouter, resetApiRateLimitersForTesting } from '../src/api/router.ts';
 import { resetFeedMetaResolverStateForTests } from '../src/services/reelMetadataResolver.ts';
-import { createApp } from '../src/server.ts';
+import { createApp, resolveListenHost } from '../src/server.ts';
 import { MetaInstagramBotService } from '../src/services/metaInstagramBotService.ts';
 import { Repository } from '../src/db/repository.ts';
 
@@ -66,6 +66,37 @@ async function withServer<T>(
   }
 }
 
+test('Security - local development server binds loopback while hosted server remains externally reachable', () => {
+  const envKeys = [
+    'NODE_ENV',
+    'APP_ENV',
+    'RENDER',
+    'RENDER_EXTERNAL_URL',
+    'FLY_APP_NAME',
+    'HEROKU_APP_ID',
+    'DYNO',
+    'RAILWAY_ENVIRONMENT',
+    'VERCEL',
+    'AWS_EXECUTION_ENV',
+    'ECS_CONTAINER_METADATA_URI',
+    'KUBERNETES_SERVICE_HOST',
+  ];
+  const original = new Map(envKeys.map((key) => [key, process.env[key]]));
+  try {
+    for (const key of envKeys) delete process.env[key];
+    process.env.NODE_ENV = 'development';
+    assert.equal(resolveListenHost(), '127.0.0.1');
+
+    process.env.NODE_ENV = 'production';
+    assert.equal(resolveListenHost(), '0.0.0.0');
+  } finally {
+    for (const [key, value] of original) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test('Security - safeStringEqual performs constant-time comparison across lengths and UTF-8 strings', () => {
   assert.equal(safeStringEqual('abc123', 'abc123'), true);
   assert.equal(safeStringEqual('abc123', 'abc124'), false);
@@ -90,6 +121,14 @@ test('Security - securityHeadersMiddleware sets CSP, nosniff, frame deny, and HS
     assert.equal(res.headers.get('cross-origin-opener-policy'), 'same-origin');
     assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin');
     assert.match(res.headers.get('content-security-policy') || '', /script-src 'self'/);
+    const csp = res.headers.get('content-security-policy') || '';
+    const directive = (name: string) =>
+      csp.split(';').map((value) => value.trim()).find((value) => value.startsWith(`${name} `)) || '';
+    assert.equal(
+      directive('img-src'),
+      "img-src 'self' data: blob: https://cdninstagram.com https://*.cdninstagram.com https://fbcdn.net https://*.fbcdn.net https://fbsbx.com https://*.fbsbx.com",
+    );
+    assert.equal(directive('style-src'), "style-src 'self'");
     assert.match(res.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
     assert.match(res.headers.get('strict-transport-security') || '', /max-age=31536000/);
   });

@@ -20,8 +20,8 @@ const REPO = process.env.GITHUB_REPOSITORY;
 const BASE_REF = process.env.GITHUB_BASE_REF || 'staging';
 
 if (!NVIDIA_API_KEY) {
-  console.log('Notice: NVIDIA_API_KEY secret is not configured. Skipping Nemotron automated PR review.');
-  process.exit(0);
+  console.error('NVIDIA_API_KEY secret is required for the blocking Nemotron automated PR review.');
+  process.exit(1);
 }
 
 if (!GITHUB_TOKEN || !PR_NUMBER || !REPO) {
@@ -74,6 +74,14 @@ AUDIT CRITERIA:
 4. SCHEMA INTEGRITY:
    - If any column or table is added/altered in supabase/migrations/, verify that root schema.sql is updated within the same change.
 
+5. BLOCKING REVIEW GATES:
+   - Gemini and Nemotron are mandatory approval gates. Missing API keys, provider errors, timeouts, malformed verdicts, and non-APPROVE verdicts must fail their checks.
+   - Do not recommend continue-on-error, warn-only behavior, or a manual bypass. Delaying merges during reviewer outages is an intentional repository policy.
+
+6. INSTAGRAM CDN HOST COVERAGE:
+   - The application intentionally permits Instagram media hosts under cdninstagram.com and fbcdn.net, plus Messenger image hosts under fbsbx.com. Existing host validation tests cover nested CDN subdomains.
+   - CSP host wildcards cover subdomains at any depth. Report missing image hosts only when evidence shows a required, valid host outside these suffixes.
+
 OUTPUT FORMAT:
 Provide a clear, formatted GitHub Markdown review:
 ### NVIDIA Nemotron 3 Ultra 550B Deep Reasoning Audit
@@ -111,7 +119,7 @@ async function runReview() {
           'Authorization': `Bearer ${NVIDIA_API_KEY}`,
           'Content-Type': 'application/json'
         },
-        signal: AbortSignal.timeout(75000),
+        signal: AbortSignal.timeout(180000),
         body: JSON.stringify({
           model: modelName,
           messages: [
@@ -144,6 +152,12 @@ async function runReview() {
     process.exit(1);
   }
 
+  const verdict = reviewBody.match(/\*\*Verdict\*\*:\s*\[?(APPROVE|REQUEST_CHANGES|COMMENT)\]?/i)?.[1]?.toUpperCase();
+  if (!verdict) {
+    console.error('Nemotron review did not include a recognized verdict.');
+    process.exit(1);
+  }
+
   // Sanitize any stray em-dashes if generated
   reviewBody = reviewBody.replace(/—/g, ' - ');
 
@@ -165,6 +179,11 @@ async function runReview() {
   if (!postCommentRes.ok) {
     const commentErr = await postCommentRes.text();
     console.error(`Failed to post comment to PR #${PR_NUMBER}:`, commentErr);
+    process.exit(1);
+  }
+
+  if (verdict !== 'APPROVE') {
+    console.error(`Nemotron verdict is ${verdict}; blocking pull request checks.`);
     process.exit(1);
   }
 
