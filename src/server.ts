@@ -24,6 +24,14 @@ export interface CreateAppOptions {
 }
 
 /**
+ * Keeps the unauthenticated local-development vault fallback reachable only from this machine.
+ * Hosted deployments must listen on all interfaces for the platform's reverse proxy.
+ */
+export function resolveListenHost(): string {
+  return isHostedOrProductionEnvironment() ? '0.0.0.0' : '127.0.0.1';
+}
+
+/**
  * Builds the configured Express application without binding a port or starting background workers.
  */
 export function createApp(options: CreateAppOptions = {}): express.Express {
@@ -396,7 +404,7 @@ if (isDirectExecution) {
   const app = createApp();
 
   const PORT = config.server.port;
-  const server = app.listen(PORT, () => {
+  const server = app.listen(PORT, resolveListenHost(), () => {
     console.log('================================================================');
     console.log(`Reeler (Instagram Saved Reels Tracker) running on http://localhost:${PORT}`);
     console.log('================================================================');

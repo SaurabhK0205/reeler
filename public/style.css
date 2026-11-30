@@ -53,6 +53,10 @@
   --ink-muted: #94a3b8;
   --ink-subtle: #8493a8;
   --ink-inverse: #010102;
+  --legal-body: #e4e6eb;
+  --legal-meta: #8a8d95;
+  --legal-copy: #b0b3b8;
+  --accent-legal-link: #7b86f2;
 
   /* Semantic Accents */
   --accent-linear: #5e6ad2;
@@ -4471,4 +4475,120 @@ kbd {
   .vault-gate-card {
     animation: none;
   }
+}
+
+
+/* Legal pages */
+body.legal-page {
+  background-color: var(--canvas);
+  color: var(--legal-body);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  line-height: 1.6;
+  margin: 0;
+  padding: 0;
+}
+
+.legal-container {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 48px 24px 80px;
+}
+
+.legal-header {
+  border-bottom: 1px solid var(--hairline);
+  padding-bottom: 24px;
+  margin-bottom: 32px;
+}
+
+.legal-title {
+  font-size: 32px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  margin: 0 0 12px;
+}
+
+.legal-meta {
+  font-size: 14px;
+  color: var(--legal-meta);
+}
+
+.legal-section {
+  margin-bottom: 32px;
+}
+
+.legal-section h2 {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  margin-top: 24px;
+  margin-bottom: 12px;
+}
+
+.legal-section p,
+.legal-section li {
+  font-size: 15px;
+  color: var(--legal-copy);
+}
+
+.legal-section ol,
+.legal-section ul {
+  padding-left: 20px;
+}
+
+.legal-section li {
+  margin-bottom: 8px;
+}
+
+.card-step {
+  background: var(--surface-card);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 18px 20px;
+  margin-bottom: 16px;
+}
+
+.card-step h3 {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  margin: 0 0 8px;
+}
+
+.card-step p {
+  margin: 0;
+  font-size: 14px;
+  color: var(--legal-copy);
+}
+
+.legal-footer {
+  border-top: 1px solid var(--hairline);
+  padding-top: 24px;
+  margin-top: 48px;
+  font-size: 13px;
+  color: var(--ink-muted);
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.legal-footer a {
+  color: var(--accent-legal-link);
+  text-decoration: none;
+}
+
+.legal-footer a:hover {
+  text-decoration: underline;
+}
+
+.legal-note {
+  color: var(--legal-meta);
+}
+
+.shortcuts-message-cta {
+  text-decoration: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
 }
