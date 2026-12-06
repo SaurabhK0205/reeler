@@ -2,16 +2,32 @@ name: AI Code Reviewers
 
 on:
   pull_request:
-    types: [opened, reopened, ready_for_review, synchronize]
+    types: [opened, reopened, ready_for_review, review_requested, synchronize]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ai-code-review-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
+  fork_gatekeeper:
+    name: Fork PR Authorization Gatekeeper
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Gate External Fork PR
+        run: |
+          echo "Error: Automated AI reviews with repository secrets are restricted to same-repository pull requests."
+          echo "External fork PRs require manual maintainer review."
+          exit 1
+
   gemini_review:
     name: Gemini Code Auditor
-    if: github.event.sender.type != 'Bot'
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.sender.type != 'Bot'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -32,15 +48,22 @@ jobs:
       - name: Run Gemini PR Review
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          SAMBANOVA_API_KEY: ${{ secrets.SAMBANOVA_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GITHUB_BASE_REF: ${{ github.base_ref }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: node scripts/gemini-pr-review.mjs
 
   nemotron_review:
     name: NVIDIA Nemotron 3 Ultra 550B Auditor
-    if: github.event.sender.type != 'Bot'
+    if: >-
+      !cancelled() &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.sender.type != 'Bot'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -61,8 +84,12 @@ jobs:
       - name: Run Nemotron PR Review
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          SAMBANOVA_API_KEY: ${{ secrets.SAMBANOVA_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GITHUB_BASE_REF: ${{ github.base_ref }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: node scripts/nemotron-pr-review.mjs
