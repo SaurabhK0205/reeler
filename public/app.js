@@ -1169,8 +1169,6 @@ function setCreatorsExpanded(expanded) {
   }
 }
 
-const CHIP_REMOVE_SVG = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>';
-
 /**
  * Formats an active date preset into concise chip text matching filter select labels.
  * @param {string} preset
@@ -1344,7 +1342,26 @@ function renderActiveFilterChips() {
     btn.dataset.filterKey = item.key;
     btn.setAttribute('aria-label', item.ariaLabel);
     btn.title = item.title;
-    btn.innerHTML = `<span class="chip-label">${escapeHtml(item.label)}</span>${CHIP_REMOVE_SVG}`;
+    btn.replaceChildren(
+      el('span', { className: 'chip-label', text: item.label }),
+      svgEl(
+        {
+          width: 11,
+          height: 11,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          'stroke-width': '2.2',
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+          'aria-hidden': 'true',
+        },
+        [
+          ['line', { x1: '18', y1: '6', x2: '6', y2: '18' }],
+          ['line', { x1: '6', y1: '6', x2: '18', y2: '18' }],
+        ]
+      )
+    );
     btn.addEventListener('click', (e) => removeSingleFilter(item.key, e.detail === 0));
     activeFilterChips.appendChild(btn);
   });
@@ -1433,15 +1450,20 @@ function renderInitialSkeletons() {
   if (state.viewMode === 'grid') {
     if (!reelsGrid || reelsGrid.children.length > 0) return;
     const count = window.innerWidth <= 600 ? 4 : 8;
-    reelsGrid.innerHTML = Array.from({ length: count }, () => `
-      <div class="vault-skeleton-card" aria-hidden="true">
-        <div class="skeleton-poster"></div>
-        <div class="skeleton-details">
-          <div class="skeleton-line skeleton-line-short"></div>
-          <div class="skeleton-line skeleton-line-long"></div>
-        </div>
-      </div>
-    `).join('');
+    const cards = Array.from({ length: count }, () =>
+      el(
+        'div',
+        { className: 'vault-skeleton-card', attrs: { 'aria-hidden': 'true' } },
+        el('div', { className: 'skeleton-poster' }),
+        el(
+          'div',
+          { className: 'skeleton-details' },
+          el('div', { className: 'skeleton-line skeleton-line-short' }),
+          el('div', { className: 'skeleton-line skeleton-line-long' })
+        )
+      )
+    );
+    reelsGrid.replaceChildren(...cards);
     return;
   }
 
@@ -1450,27 +1472,38 @@ function renderInitialSkeletons() {
     if (reelsTableContainer) reelsTableContainer.classList.remove('is-empty-state');
     if (reelsTableState) reelsTableState.hidden = true;
     const rowCount = window.innerWidth <= 680 ? 4 : 6;
-    reelsTableBody.innerHTML = Array.from({ length: rowCount }, () => `
-      <tr class="table-row table-skeleton-row" aria-hidden="true">
-        <td class="table-rank"><div class="skeleton-bar skeleton-bar-xs"></div></td>
-        <td class="table-creator-td">
-          <div class="table-creator-cell">
-            <div class="skeleton-avatar"></div>
-            <div class="skeleton-bar skeleton-bar-sm"></div>
-          </div>
-        </td>
-        <td class="table-caption-cell"><div class="skeleton-bar skeleton-bar-lg"></div></td>
-        <td class="table-date-cell"><div class="skeleton-bar skeleton-bar-sm"></div></td>
-        <td class="table-status-td"><div class="skeleton-bar skeleton-bar-pill"></div></td>
-        <td class="table-actions-td">
-          <div class="table-actions-cell">
-            <div class="skeleton-btn"></div>
-            <div class="skeleton-btn"></div>
-            <div class="skeleton-btn"></div>
-          </div>
-        </td>
-      </tr>
-    `).join('');
+    const rows = Array.from({ length: rowCount }, () =>
+      el(
+        'tr',
+        { className: 'table-row table-skeleton-row', attrs: { 'aria-hidden': 'true' } },
+        el('td', { className: 'table-rank' }, el('div', { className: 'skeleton-bar skeleton-bar-xs' })),
+        el(
+          'td',
+          { className: 'table-creator-td' },
+          el(
+            'div',
+            { className: 'table-creator-cell' },
+            el('div', { className: 'skeleton-avatar' }),
+            el('div', { className: 'skeleton-bar skeleton-bar-sm' })
+          )
+        ),
+        el('td', { className: 'table-caption-cell' }, el('div', { className: 'skeleton-bar skeleton-bar-lg' })),
+        el('td', { className: 'table-date-cell' }, el('div', { className: 'skeleton-bar skeleton-bar-sm' })),
+        el('td', { className: 'table-status-td' }, el('div', { className: 'skeleton-bar skeleton-bar-pill' })),
+        el(
+          'td',
+          { className: 'table-actions-td' },
+          el(
+            'div',
+            { className: 'table-actions-cell' },
+            el('div', { className: 'skeleton-btn' }),
+            el('div', { className: 'skeleton-btn' }),
+            el('div', { className: 'skeleton-btn' })
+          )
+        )
+      )
+    );
+    reelsTableBody.replaceChildren(...rows);
   }
 }
 
@@ -1529,7 +1562,11 @@ function applyViewMode(mode, shouldSyncUrl = true, persistPreference = true) {
  */
 function renderDbBadge(variant, fullLabel, shortLabel) {
   dbBadge.className = `nav-badge ${variant}`;
-  dbBadge.innerHTML = `<span class="badge-dot" aria-hidden="true"></span><span class="badge-label badge-label-full">${escapeHtml(fullLabel)}</span><span class="badge-label badge-label-short" aria-hidden="true">${escapeHtml(shortLabel)}</span>`;
+  dbBadge.replaceChildren(
+    el('span', { className: 'badge-dot', attrs: { 'aria-hidden': 'true' } }),
+    el('span', { className: 'badge-label badge-label-full', text: fullLabel }),
+    el('span', { className: 'badge-label badge-label-short', attrs: { 'aria-hidden': 'true' }, text: shortLabel })
+  );
 }
 
 /**
@@ -2002,28 +2039,32 @@ function renderFetchErrorState(errorDetail) {
   resultsCount.textContent = 'Could not load tracked items.';
   paginationBar.classList.add('is-hidden');
 
-  const safeDetail = escapeHtml(errorDetail);
-  const resetBtnHtml = hasActiveFilters()
-    ? '<button type="button" class="nav-btn nav-btn-secondary" data-action="reset-all-filters">Reset Filters</button>'
-    : '';
-  const errorHtml = `
-    <div class="vault-error-state" role="alert">
-      <div class="empty-title-text">Couldn&rsquo;t Load Tracked Items</div>
-      <div class="empty-desc-text">The vault query failed (${safeDetail}). Your current search and filters are preserved.</div>
-      <div class="state-actions-row">
-        <button type="button" class="nav-btn nav-btn-primary" data-action="retry-fetch">Retry Query</button>
-        ${resetBtnHtml}
-      </div>
-    </div>
-  `;
+  const showResetBtn = hasActiveFilters();
+  const buildErrorNode = () =>
+    el(
+      'div',
+      { className: 'vault-error-state', attrs: { role: 'alert' } },
+      el('div', { className: 'empty-title-text', text: 'Couldn\u2019t Load Tracked Items' }),
+      el('div', {
+        className: 'empty-desc-text',
+        text: `The vault query failed (${errorDetail}). Your current search and filters are preserved.`,
+      }),
+      el(
+        'div',
+        { className: 'state-actions-row' },
+        el('button', { className: 'nav-btn nav-btn-primary', text: 'Retry Query', attrs: { type: 'button', 'data-action': 'retry-fetch' } }),
+        showResetBtn &&
+          el('button', { className: 'nav-btn nav-btn-secondary', text: 'Reset Filters', attrs: { type: 'button', 'data-action': 'reset-all-filters' } })
+      )
+    );
 
-  reelsGrid.innerHTML = errorHtml;
-  reelsTableBody.innerHTML = '';
+  reelsGrid.replaceChildren(buildErrorNode());
+  reelsTableBody.replaceChildren();
   if (reelsTable) reelsTable.hidden = true;
   if (reelsTableContainer) reelsTableContainer.classList.add('is-empty-state');
   if (reelsTableState) {
     reelsTableState.hidden = false;
-    reelsTableState.innerHTML = errorHtml;
+    reelsTableState.replaceChildren(buildErrorNode());
   }
 
   vaultContainerEl?.querySelectorAll('[data-action="retry-fetch"]').forEach((btn) => {
@@ -2058,20 +2099,6 @@ function getReelDisplayDate(reel) {
     labelPrefix: 'Saved',
     iso: reel.saved_at || reel.first_detected_at || reel.taken_at || '',
   };
-}
-
-const CHECK_ICON_SVG = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>';
-const UNCHECKED_ICON_SVG = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle></svg>';
-
-/**
- * Returns crisp inner markup for the Watched toggle pill (Bookmark/Later badge owns Watch Later separately).
- * @param {string} status
- * @returns {string}
- */
-function renderStatusPillContent(status) {
-  return status === 'watched'
-    ? `${CHECK_ICON_SVG}<span>Watched</span>`
-    : `${UNCHECKED_ICON_SVG}<span>Mark Watched</span>`;
 }
 
 /**
@@ -2190,14 +2217,12 @@ function createGridCard(reel, rankNum) {
   const touchCueLabel = (isPost || thumbMeta.isClips === false) ? 'Open' : 'Watch';
   const creatorId = reel.creator?.id ? String(reel.creator.id) : '';
   const isCreatorFiltered = Boolean(creatorId && state.filters.creatorId === creatorId);
-  const creatorFilterTitle = escapeHtml(
-    creatorId
-      ? (isCreatorFiltered ? `Showing ${creatorFilterSubject} (click to clear filter)` : `Filter vault by ${creatorFilterSubject}`)
-      : `Unattributed ${itemWord} (creator filter unavailable)`
-  );
-  const creatorFilterAria = escapeHtml(
-    isCreatorFiltered ? `Clear creator filter ${creatorFilterSubject}` : `Filter items by ${creatorFilterSubject}`
-  );
+  const creatorFilterTitleText = creatorId
+    ? (isCreatorFiltered ? `Showing ${creatorFilterSubject} (click to clear filter)` : `Filter vault by ${creatorFilterSubject}`)
+    : `Unattributed ${itemWord} (creator filter unavailable)`;
+  const creatorFilterAriaText = isCreatorFiltered
+    ? `Clear creator filter ${creatorFilterSubject}`
+    : `Filter items by ${creatorFilterSubject}`;
 
   const card = document.createElement('article');
   card.className = `vault-poster-card ${hasRealThumbnail ? 'has-thumbnail' : 'is-monogram'}`;
@@ -2206,81 +2231,155 @@ function createGridCard(reel, rankNum) {
   card.setAttribute('data-source', isBotSent ? 'bot' : 'instagram');
 
   const hasDateLabel = Boolean(dateFormatted && dateFormatted !== 'Unknown');
-  const monogramTitleHtml = creatorInfo.isAttributedName
-    ? `<div class="art-creator-handle">${safeCreator}</div>`
+  const monogramTitleNode = creatorInfo.isAttributedName
+    ? el('div', { className: 'art-creator-handle', text: creatorInfo.displayText })
     : (cleanCaption
-      ? `<div class="art-caption-preview">${escapeHtml(cleanCaption)}</div>`
+      ? el('div', { className: 'art-caption-preview', text: cleanCaption })
       : (hasDateLabel
-        ? `<div class="art-creator-handle">${escapeHtml(`${dateInfo.labelPrefix} ${dateFormatted}`)}</div>`
-        : ''));
+        ? el('div', { className: 'art-creator-handle', text: `${dateInfo.labelPrefix} ${dateFormatted}` })
+        : null));
 
-  const monogramArtHtml = `
-    <div class="monochrome-poster-art"${hasRealThumbnail ? ' aria-hidden="true"' : ''}>
-      <div class="art-center-block">
-        <div class="art-monogram-circle" aria-hidden="true">${initial}</div>
-        ${monogramTitleHtml}
-        <div class="art-poster-kind">${posterKindLabel}</div>
-      </div>
-      <div class="poster-bottom-scrim"></div>
-    </div>
-  `;
+  const monogramArtNode = el(
+    'div',
+    { className: 'monochrome-poster-art', attrs: hasRealThumbnail ? { 'aria-hidden': 'true' } : undefined },
+    el(
+      'div',
+      { className: 'art-center-block' },
+      el('div', { className: 'art-monogram-circle', attrs: { 'aria-hidden': 'true' }, text: initial }),
+      monogramTitleNode,
+      el('div', { className: 'art-poster-kind', text: posterKindLabel })
+    ),
+    el('div', { className: 'poster-bottom-scrim' })
+  );
 
-  const imageLayerHtml = hasRealThumbnail
-    ? `
-      <img class="poster-actual-img" src="${escapeHtml(cleanThumbnail)}" referrerpolicy="no-referrer" alt="${escapeHtml(posterAltText)}" loading="lazy" />
-      <div class="poster-top-scrim"></div>
-      <div class="poster-bottom-scrim"></div>
-    `
-    : '';
+  const mediaBoxChildren = [monogramArtNode];
+  if (hasRealThumbnail) {
+    mediaBoxChildren.push(
+      el('img', {
+        className: 'poster-actual-img',
+        attrs: {
+          src: cleanThumbnail,
+          referrerpolicy: 'no-referrer',
+          alt: posterAltText,
+          loading: 'lazy',
+        },
+      }),
+      el('div', { className: 'poster-top-scrim' }),
+      el('div', { className: 'poster-bottom-scrim' })
+    );
+  }
 
-  card.innerHTML = `
-    <div class="poster-media-box">
-      ${monogramArtHtml}
-      ${imageLayerHtml}
-      <button type="button" class="poster-play-trigger" aria-label="Open ${itemWord} #${rankNum}${creatorInfo.isAttributedName ? ` by ${safeAriaTarget}` : ''} in fullscreen feed">
-        <span class="play-hover-trigger" aria-hidden="true">
-          <span class="play-icon-box">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <polygon points="5 3 19 12 5 21 5 3"></polygon>
-            </svg>
-          </span>
-        </span>
-        <span class="poster-cue-monogram" aria-hidden="true">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <polygon points="6 4 20 12 6 20 6 4"></polygon>
-          </svg>
-        </span>
-        <span class="poster-cue-thumb" aria-hidden="true">${touchCueLabel}</span>
-      </button>
-      <div class="card-header-overlay">
-        <div class="card-header-badges">
-          <span class="rank-tag" aria-hidden="true">#${rankNum}</span>
-          <span class="media-type-badge ${badgeClass}">${badgeLabel}</span>
-        </div>
-        <button type="button" class="card-bookmark-btn ${isWatchLater ? 'active' : ''}" title="${cardLaterTitle}" aria-label="${cardLaterAria}" aria-pressed="${isWatchLater}"${isPending ? ' disabled aria-busy="true"' : ''}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="${isWatchLater ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
-          </svg>
-        </button>
-      </div>
-    </div>
-    <div class="card-details-box">
-      <div class="card-creator-row">
-        <button type="button" class="card-creator-filter-btn ${isCreatorFiltered ? 'is-active' : ''}" data-action="filter-creator" title="${creatorFilterTitle}" aria-label="${creatorFilterAria}" aria-pressed="${isCreatorFiltered}"${creatorId ? '' : ' disabled'}><span class="handle-text">${safeCreator}</span></button>
-      </div>
-      <div class="card-caption-line">${safeCaption}</div>
-      <div class="card-footer-meta">
-        <div class="card-meta-left">
-          <span class="card-date-label">${dateInfo.labelPrefix} ${dateFormatted}</span>
-          ${sourcePillHtml}
-          <span class="card-later-badge"${isWatchLater ? '' : ' hidden'}>Later</span>
-        </div>
-        <button type="button" class="status-pill-toggle ${isWatched ? 'status-pill-watched' : 'status-pill-unwatched'}" data-id="${reel.id}" title="${pillTitle}" aria-label="${pillAria}" aria-pressed="${isWatched}"${isPending ? ' disabled aria-busy="true"' : ''}>
-          ${renderStatusPillContent(effectiveStatus)}
-        </button>
-      </div>
-    </div>
-  `;
+  mediaBoxChildren.push(
+    el(
+      'button',
+      {
+        className: 'poster-play-trigger',
+        attrs: {
+          type: 'button',
+          'aria-label': `Open ${itemWord} #${rankNum}${creatorInfo.isAttributedName ? ` by ${ariaTarget}` : ''} in fullscreen feed`,
+        },
+      },
+      el(
+        'span',
+        { className: 'play-hover-trigger', attrs: { 'aria-hidden': 'true' } },
+        el(
+          'span',
+          { className: 'play-icon-box' },
+          svgEl({ width: 16, height: 16, viewBox: '0 0 24 24', fill: 'currentColor', 'aria-hidden': 'true' }, [
+            ['polygon', { points: '5 3 19 12 5 21 5 3' }],
+          ])
+        )
+      ),
+      el(
+        'span',
+        { className: 'poster-cue-monogram', attrs: { 'aria-hidden': 'true' } },
+        svgEl({ width: 13, height: 13, viewBox: '0 0 24 24', fill: 'currentColor', 'aria-hidden': 'true' }, [
+          ['polygon', { points: '6 4 20 12 6 20 6 4' }],
+        ])
+      ),
+      el('span', { className: 'poster-cue-thumb', attrs: { 'aria-hidden': 'true' }, text: touchCueLabel })
+    ),
+    el(
+      'div',
+      { className: 'card-header-overlay' },
+      el(
+        'div',
+        { className: 'card-header-badges' },
+        el('span', { className: 'rank-tag', attrs: { 'aria-hidden': 'true' }, text: `#${rankNum}` }),
+        el('span', { className: `media-type-badge ${badgeClass}`, text: badgeLabel })
+      ),
+      el(
+        'button',
+        {
+          className: `card-bookmark-btn ${isWatchLater ? 'active' : ''}`,
+          attrs: {
+            type: 'button',
+            title: getLaterButtonTitle(effectiveStatus, 'card'),
+            'aria-label': getLaterButtonAriaLabel(effectiveStatus, ariaTarget, 'card'),
+            'aria-pressed': String(isWatchLater),
+            disabled: isPending ? true : undefined,
+            'aria-busy': isPending ? 'true' : undefined,
+          },
+        },
+        createBookmarkSvg(13, isWatchLater)
+      )
+    )
+  );
+
+  card.replaceChildren(
+    el('div', { className: 'poster-media-box' }, ...mediaBoxChildren),
+    el(
+      'div',
+      { className: 'card-details-box' },
+      el(
+        'div',
+        { className: 'card-creator-row' },
+        el(
+          'button',
+          {
+            className: `card-creator-filter-btn ${isCreatorFiltered ? 'is-active' : ''}`,
+            attrs: {
+              type: 'button',
+              'data-action': 'filter-creator',
+              title: creatorFilterTitleText,
+              'aria-label': creatorFilterAriaText,
+              'aria-pressed': String(isCreatorFiltered),
+              disabled: creatorId ? undefined : true,
+            },
+          },
+          el('span', { className: 'handle-text', text: creatorInfo.displayText })
+        )
+      ),
+      el('div', { className: 'card-caption-line', text: rawCaption }),
+      el(
+        'div',
+        { className: 'card-footer-meta' },
+        el(
+          'div',
+          { className: 'card-meta-left' },
+          el('span', { className: 'card-date-label', text: `${dateInfo.labelPrefix} ${dateFormatted}` }),
+          isBotSent && el('span', { className: 'card-source-pill is-bot', text: 'Bot' }),
+          el('span', { className: 'card-later-badge', text: 'Later', attrs: { hidden: isWatchLater ? undefined : true } })
+        ),
+        el(
+          'button',
+          {
+            className: `status-pill-toggle ${isWatched ? 'status-pill-watched' : 'status-pill-unwatched'}`,
+            attrs: {
+              type: 'button',
+              'data-id': reel.id,
+              title: getStatusPillTitle(effectiveStatus),
+              'aria-label': getStatusPillAriaLabel(effectiveStatus, ariaTarget),
+              'aria-pressed': String(isWatched),
+              disabled: isPending ? true : undefined,
+              'aria-busy': isPending ? 'true' : undefined,
+            },
+          },
+          ...createStatusPillNodes(effectiveStatus)
+        )
+      )
+    )
+  );
 
   const posterPlayTrigger = card.querySelector('.poster-play-trigger');
   posterPlayTrigger.addEventListener('click', () => {
@@ -2428,38 +2527,141 @@ function createTableRow(reel, rankNum) {
     ? `Pub ${dateFormatted}`
     : `${dateInfo.labelPrefix} ${dateFormatted}`;
 
-  row.innerHTML = `
-    <td class="table-rank"><div class="table-rank-wrap"><span>#${rankNum}</span><span class="media-type-badge ${badgeClass}">${badgeLabel}</span></div></td>
-    <td class="table-creator-td">
-      <div class="table-creator-cell">
-        <div class="table-creator-avatar" aria-hidden="true">${initial}</div>
-        <button type="button" class="table-creator-filter-btn ${isCreatorFiltered ? 'is-active' : ''}" data-action="filter-creator" title="${creatorFilterTitle}" aria-label="${creatorFilterAria}" aria-pressed="${isCreatorFiltered}"${creatorId ? '' : ' disabled'}><span class="handle-text">${safeCreator}</span></button>
-      </div>
-    </td>
-    <td class="table-caption-cell"><div class="table-caption-clamp" title="${safeCaption}">${safeCaption}</div></td>
-    <td class="table-date-cell"><div class="table-date-wrap"><span class="table-date-text">${escapeHtml(tableDateLabel)}</span>${sourcePillHtml}</div></td>
-    <td class="table-status-td">
-      <div class="table-status-group">
-        <span class="table-later-badge"${isWatchLater ? '' : ' hidden'}>Later</span>
-        <button type="button" class="status-pill-toggle ${isWatched ? 'status-pill-watched' : 'status-pill-unwatched'}" data-id="${reel.id}" title="${pillTitle}" aria-label="${pillAria}" aria-pressed="${isWatched}"${isPending ? ' disabled aria-busy="true"' : ''}>
-          ${renderStatusPillContent(effectiveStatus)}
-        </button>
-      </div>
-    </td>
-    <td class="table-actions-td">
-      <div class="table-actions-cell">
-        <button type="button" class="table-action-icon-btn btn-table-play" title="Open ${badgeLabel} in Feed" aria-label="Open ${itemWord}${creatorInfo.isAttributedName ? ` by ${safeAriaTarget}` : ''} in feed">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
-        </button>
-        <button type="button" class="table-action-icon-btn btn-table-bookmark ${isWatchLater ? 'active' : ''}" title="${listLaterTitle}" aria-label="${listLaterAria}" aria-pressed="${isWatchLater}"${isPending ? ' disabled aria-busy="true"' : ''}>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="${isWatchLater ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
-        </button>
-        <a class="table-action-icon-btn" href="${safeReelUrl}" target="_blank" rel="noopener noreferrer" title="Open ${badgeLabel} on Instagram" aria-label="Open ${itemWord}${creatorInfo.isAttributedName ? ` by ${safeAriaTarget}` : ''} on Instagram">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
-        </a>
-      </div>
-    </td>
-  `;
+  const creatorFilterTitleText = creatorId
+    ? (isCreatorFiltered ? `Showing ${creatorFilterSubject} (click to clear filter)` : `Filter vault by ${creatorFilterSubject}`)
+    : `Unattributed ${itemWord} (creator filter unavailable)`;
+  const creatorFilterAriaText = isCreatorFiltered
+    ? `Clear creator filter ${creatorFilterSubject}`
+    : `Filter items by ${creatorFilterSubject}`;
+  const cleanReelUrl = sanitizeExternalHref(reel.reel_url, 'https://www.instagram.com/');
+
+  row.replaceChildren(
+    el(
+      'td',
+      { className: 'table-rank' },
+      el(
+        'div',
+        { className: 'table-rank-wrap' },
+        el('span', { text: `#${rankNum}` }),
+        el('span', { className: `media-type-badge ${badgeClass}`, text: badgeLabel })
+      )
+    ),
+    el(
+      'td',
+      { className: 'table-creator-td' },
+      el(
+        'div',
+        { className: 'table-creator-cell' },
+        el('div', { className: 'table-creator-avatar', attrs: { 'aria-hidden': 'true' }, text: initial }),
+        el(
+          'button',
+          {
+            className: `table-creator-filter-btn ${isCreatorFiltered ? 'is-active' : ''}`,
+            attrs: {
+              type: 'button',
+              'data-action': 'filter-creator',
+              title: creatorFilterTitleText,
+              'aria-label': creatorFilterAriaText,
+              'aria-pressed': String(isCreatorFiltered),
+              disabled: creatorId ? undefined : true,
+            },
+          },
+          el('span', { className: 'handle-text', text: creatorInfo.displayText })
+        )
+      )
+    ),
+    el(
+      'td',
+      { className: 'table-caption-cell' },
+      el('div', { className: 'table-caption-clamp', text: rawCaption, attrs: { title: rawCaption } })
+    ),
+    el(
+      'td',
+      { className: 'table-date-cell' },
+      el(
+        'div',
+        { className: 'table-date-wrap' },
+        el('span', { className: 'table-date-text', text: tableDateLabel }),
+        isBotSent && el('span', { className: 'card-source-pill is-bot', text: 'Bot' })
+      )
+    ),
+    el(
+      'td',
+      { className: 'table-status-td' },
+      el(
+        'div',
+        { className: 'table-status-group' },
+        el('span', { className: 'table-later-badge', text: 'Later', attrs: { hidden: isWatchLater ? undefined : true } }),
+        el(
+          'button',
+          {
+            className: `status-pill-toggle ${isWatched ? 'status-pill-watched' : 'status-pill-unwatched'}`,
+            attrs: {
+              type: 'button',
+              'data-id': reel.id,
+              title: getStatusPillTitle(effectiveStatus),
+              'aria-label': getStatusPillAriaLabel(effectiveStatus, ariaTarget),
+              'aria-pressed': String(isWatched),
+              disabled: isPending ? true : undefined,
+              'aria-busy': isPending ? 'true' : undefined,
+            },
+          },
+          ...createStatusPillNodes(effectiveStatus)
+        )
+      )
+    ),
+    el(
+      'td',
+      { className: 'table-actions-td' },
+      el(
+        'div',
+        { className: 'table-actions-cell' },
+        el(
+          'button',
+          {
+            className: 'table-action-icon-btn btn-table-play',
+            attrs: {
+              type: 'button',
+              title: `Open ${badgeLabel} in Feed`,
+              'aria-label': `Open ${itemWord}${creatorInfo.isAttributedName ? ` by ${ariaTarget}` : ''} in feed`,
+            },
+          },
+          svgEl({ width: 12, height: 12, viewBox: '0 0 24 24', fill: 'currentColor', 'aria-hidden': 'true' }, [
+            ['polygon', { points: '5 3 19 12 5 21 5 3' }],
+          ])
+        ),
+        el(
+          'button',
+          {
+            className: `table-action-icon-btn btn-table-bookmark ${isWatchLater ? 'active' : ''}`,
+            attrs: {
+              type: 'button',
+              title: getLaterButtonTitle(effectiveStatus, 'list'),
+              'aria-label': getLaterButtonAriaLabel(effectiveStatus, ariaTarget, 'list'),
+              'aria-pressed': String(isWatchLater),
+              disabled: isPending ? true : undefined,
+              'aria-busy': isPending ? 'true' : undefined,
+            },
+          },
+          createBookmarkSvg(12, isWatchLater)
+        ),
+        el(
+          'a',
+          {
+            className: 'table-action-icon-btn',
+            attrs: {
+              href: cleanReelUrl,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              title: `Open ${badgeLabel} on Instagram`,
+              'aria-label': `Open ${itemWord}${creatorInfo.isAttributedName ? ` by ${ariaTarget}` : ''} on Instagram`,
+            },
+          },
+          createExternalLinkSvg(12)
+        )
+      )
+    )
+  );
 
   row.addEventListener('click', (e) => {
     if (e.target.closest('a') || e.target.closest('button')) return;
@@ -2527,96 +2729,174 @@ function renderReels(options = {}) {
     }
     let emptyTitle = 'Your Vault Is Empty';
     let emptyDesc = 'You scroll through 1,000 reels a day. DM any reel or post to @er_reel_er on Instagram, or import saved_posts.json to keep the ones worth revisiting.';
-    let emptyActionHtml = '<button type="button" class="nav-btn nav-btn-primary" data-action="empty-import">Import saved_posts.json</button>';
+    let emptyAction = { label: 'Import saved_posts.json', action: 'empty-import' };
 
     if (subFiltersActive) {
       emptyTitle = `No Matching ${typeLabels.titlePlural}`;
       emptyDesc = `No ${typeLabels.scopedPlural} match the active category, type, creator, date, status, or keyword filters.`;
-      emptyActionHtml = '<button type="button" class="nav-btn nav-btn-primary" data-action="reset-all-filters">Reset Filters</button>';
+      emptyAction = { label: 'Reset Filters', action: 'reset-all-filters' };
     } else if (state.filters.source === 'bot') {
       emptyTitle = 'No Bot-Sent Items Yet';
       emptyDesc = 'DM any Reel or Post link to @er_reel_er on Instagram to track it here with Watch Later reminders, without adding it to your Instagram Saved collection.';
-      emptyActionHtml = filtersActive
-        ? '<button type="button" class="nav-btn nav-btn-primary" data-action="reset-all-filters">Show All Items</button>'
-        : emptyActionHtml;
+      if (filtersActive) {
+        emptyAction = { label: 'Show All Items', action: 'reset-all-filters' };
+      }
     } else if (state.filters.source === 'instagram') {
       emptyTitle = 'No Saved on IG Items Yet';
       emptyDesc = 'Import Instagram’s saved_posts.json export to populate your Instagram Saved collection. Re-import exports anytime to sync new saves.';
-      emptyActionHtml = '<button type="button" class="nav-btn nav-btn-primary" data-action="empty-import">Import saved_posts.json</button>';
+      emptyAction = { label: 'Import saved_posts.json', action: 'empty-import' };
     }
 
-    let emptyHtml;
-    if (isVaultEmpty) {
-      emptyHtml = `
-        <div class="vault-empty-state ftue-onboarding-card">
-          <div class="ftue-hero-badge">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="2" y="2" width="20" height="20" rx="5" ry="5"></rect>
-              <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z"></path>
-              <line x1="17.5" y1="6.5" x2="17.51" y2="6.5"></line>
-            </svg>
-            <span>Welcome to Reeler</span>
-          </div>
-          <div class="empty-title-text ftue-title">Your Private Vault is Ready</div>
-          <div class="empty-desc-text ftue-desc">
-            You scroll through hundreds of reels every day. Save the ones that actually inspire or teach you, organized automatically with creator tags, captions, and reminders.
-          </div>
-          <div class="ftue-steps-grid">
-            <div class="ftue-step-card">
-              <div class="ftue-step-num">1</div>
-              <div class="ftue-step-content">
-                <div class="ftue-step-title">Share Any Reel</div>
-                <div class="ftue-step-text">Tap Share on any Instagram Reel or Post you want to remember.</div>
-              </div>
-            </div>
-            <div class="ftue-step-card">
-              <div class="ftue-step-num">2</div>
-              <div class="ftue-step-content">
-                <div class="ftue-step-title">DM @er_reel_er</div>
-                <div class="ftue-step-text">Send the link directly to our bot in your Instagram DMs.</div>
-              </div>
-            </div>
-            <div class="ftue-step-card">
-              <div class="ftue-step-num">3</div>
-              <div class="ftue-step-content">
-                <div class="ftue-step-title">Indexed Instantly</div>
-                <div class="ftue-step-text">Your reel appears here with instant search, creator tags, and reminders.</div>
-              </div>
-            </div>
-          </div>
-          <div class="state-actions-row ftue-actions-row">
-            <a href="https://www.instagram.com/er_reel_er/" target="_blank" rel="noopener noreferrer" class="nav-btn nav-btn-primary ftue-btn">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
-              Message @er_reel_er
-            </a>
-            <button type="button" class="nav-btn nav-btn-secondary ftue-btn" data-action="empty-import">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
-              Import saved_posts.json
-            </button>
-            <button type="button" class="nav-btn nav-btn-ghost ftue-btn" data-action="copy-bot-handle">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
-              Copy Bot Handle
-            </button>
-          </div>
-        </div>
-      `;
-    } else {
-      emptyHtml = `
-        <div class="vault-empty-state">
-          <div class="empty-title-text">${emptyTitle}</div>
-          <div class="empty-desc-text">${emptyDesc}</div>
-          <div class="state-actions-row">
-            ${emptyActionHtml}
-          </div>
-        </div>
-      `;
-    }
-    reelsGrid.innerHTML = emptyHtml;
+    const buildFtueStep = (num, title, text) =>
+      el(
+        'div',
+        { className: 'ftue-step-card' },
+        el('div', { className: 'ftue-step-num', text: String(num) }),
+        el(
+          'div',
+          { className: 'ftue-step-content' },
+          el('div', { className: 'ftue-step-title', text: title }),
+          el('div', { className: 'ftue-step-text', text })
+        )
+      );
+
+    const buildEmptyNode = () => {
+      if (isVaultEmpty) {
+        return el(
+          'div',
+          { className: 'vault-empty-state ftue-onboarding-card' },
+          el(
+            'div',
+            { className: 'ftue-hero-badge' },
+            svgEl(
+              {
+                width: 18,
+                height: 18,
+                viewBox: '0 0 24 24',
+                fill: 'none',
+                stroke: 'currentColor',
+                'stroke-width': '2',
+                'stroke-linecap': 'round',
+                'stroke-linejoin': 'round',
+                'aria-hidden': 'true',
+              },
+              [
+                ['rect', { x: '2', y: '2', width: '20', height: '20', rx: '5', ry: '5' }],
+                ['path', { d: 'M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z' }],
+                ['line', { x1: '17.5', y1: '6.5', x2: '17.51', y2: '6.5' }],
+              ]
+            ),
+            el('span', { text: 'Welcome to Reeler' })
+          ),
+          el('div', { className: 'empty-title-text ftue-title', text: 'Your Private Vault is Ready' }),
+          el('div', {
+            className: 'empty-desc-text ftue-desc',
+            text: 'You scroll through hundreds of reels every day. Save the ones that actually inspire or teach you, organized automatically with creator tags, captions, and reminders.',
+          }),
+          el(
+            'div',
+            { className: 'ftue-steps-grid' },
+            buildFtueStep(1, 'Share Any Reel', 'Tap Share on any Instagram Reel or Post you want to remember.'),
+            buildFtueStep(2, 'DM @er_reel_er', 'Send the link directly to our bot in your Instagram DMs.'),
+            buildFtueStep(3, 'Indexed Instantly', 'Your reel appears here with instant search, creator tags, and reminders.')
+          ),
+          el(
+            'div',
+            { className: 'state-actions-row ftue-actions-row' },
+            el(
+              'a',
+              {
+                className: 'nav-btn nav-btn-primary ftue-btn',
+                attrs: { href: 'https://www.instagram.com/er_reel_er/', target: '_blank', rel: 'noopener noreferrer' },
+              },
+              svgEl(
+                {
+                  width: 15,
+                  height: 15,
+                  viewBox: '0 0 24 24',
+                  fill: 'none',
+                  stroke: 'currentColor',
+                  'stroke-width': '2',
+                  'stroke-linecap': 'round',
+                  'stroke-linejoin': 'round',
+                  'aria-hidden': 'true',
+                },
+                [['path', { d: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z' }]]
+              ),
+              'Message @er_reel_er'
+            ),
+            el(
+              'button',
+              { className: 'nav-btn nav-btn-secondary ftue-btn', attrs: { type: 'button', 'data-action': 'empty-import' } },
+              svgEl(
+                {
+                  width: 15,
+                  height: 15,
+                  viewBox: '0 0 24 24',
+                  fill: 'none',
+                  stroke: 'currentColor',
+                  'stroke-width': '2',
+                  'stroke-linecap': 'round',
+                  'stroke-linejoin': 'round',
+                  'aria-hidden': 'true',
+                },
+                [
+                  ['path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }],
+                  ['polyline', { points: '17 8 12 3 7 8' }],
+                  ['line', { x1: '12', y1: '3', x2: '12', y2: '15' }],
+                ]
+              ),
+              'Import saved_posts.json'
+            ),
+            el(
+              'button',
+              { className: 'nav-btn nav-btn-ghost ftue-btn', attrs: { type: 'button', 'data-action': 'copy-bot-handle' } },
+              svgEl(
+                {
+                  width: 15,
+                  height: 15,
+                  viewBox: '0 0 24 24',
+                  fill: 'none',
+                  stroke: 'currentColor',
+                  'stroke-width': '2',
+                  'stroke-linecap': 'round',
+                  'stroke-linejoin': 'round',
+                  'aria-hidden': 'true',
+                },
+                [
+                  ['rect', { x: '9', y: '9', width: '13', height: '13', rx: '2', ry: '2' }],
+                  ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }],
+                ]
+              ),
+              'Copy Bot Handle'
+            )
+          )
+        );
+      }
+
+      return el(
+        'div',
+        { className: 'vault-empty-state' },
+        el('div', { className: 'empty-title-text', text: emptyTitle }),
+        el('div', { className: 'empty-desc-text', text: emptyDesc }),
+        el(
+          'div',
+          { className: 'state-actions-row' },
+          el('button', {
+            className: 'nav-btn nav-btn-primary',
+            text: emptyAction.label,
+            attrs: { type: 'button', 'data-action': emptyAction.action },
+          })
+        )
+      );
+    };
+
+    reelsGrid.replaceChildren(buildEmptyNode());
     if (reelsTable) reelsTable.hidden = true;
     if (reelsTableContainer) reelsTableContainer.classList.add('is-empty-state');
     if (reelsTableState) {
       reelsTableState.hidden = false;
-      reelsTableState.innerHTML = emptyHtml;
+      reelsTableState.replaceChildren(buildEmptyNode());
     }
 
     vaultContainerEl?.querySelectorAll('[data-action="reset-all-filters"]').forEach((btn) => {
@@ -2688,7 +2968,6 @@ function syncCatalogReelStatus(reelId, newStatus) {
   const ariaTarget = creatorInfo.isAttributedName ? creatorInfo.accessibleName : `this ${itemWord}`;
   const pillTitle = getStatusPillTitle(newStatus);
   const pillAria = getStatusPillAriaLabel(newStatus, ariaTarget);
-  const pillHtml = renderStatusPillContent(newStatus);
 
   const card = reelsGrid.querySelector(`.vault-poster-card[data-id="${escapedId}"]`);
   if (card) {
@@ -2708,7 +2987,7 @@ function syncCatalogReelStatus(reelId, newStatus) {
     const pill = card.querySelector('.status-pill-toggle');
     if (pill) {
       pill.className = `status-pill-toggle ${isWatched ? 'status-pill-watched' : 'status-pill-unwatched'}`;
-      pill.innerHTML = pillHtml;
+      pill.replaceChildren(...createStatusPillNodes(newStatus));
       pill.setAttribute('title', pillTitle);
       pill.setAttribute('aria-label', pillAria);
       pill.setAttribute('aria-pressed', String(isWatched));
@@ -2733,7 +3012,7 @@ function syncCatalogReelStatus(reelId, newStatus) {
     const pill = row.querySelector('.status-pill-toggle');
     if (pill) {
       pill.className = `status-pill-toggle ${isWatched ? 'status-pill-watched' : 'status-pill-unwatched'}`;
-      pill.innerHTML = pillHtml;
+      pill.replaceChildren(...createStatusPillNodes(newStatus));
       pill.setAttribute('title', pillTitle);
       pill.setAttribute('aria-label', pillAria);
       pill.setAttribute('aria-pressed', String(isWatched));
@@ -4082,78 +4361,206 @@ function createFeedSlide(reel, index) {
   slide.setAttribute('data-index', String(index));
   slide.inert = index !== state.currentFeedIndex;
 
-  slide.innerHTML = `
-    <div class="reel-stage-wrapper">
-      <div class="reel-media-slot">
-        <div class="reel-media-viewport">
-          <div class="reel-monogram-underlay" aria-hidden="true">
-            <div class="feed-monogram-circle">${initial}</div>
-            <div class="feed-monogram-handle">${creatorInfo.isAttributedName ? safeCreator : feedMonogramFallback}</div>
-          </div>
-          <div class="reel-probe-indicator" aria-hidden="true">
-            <span class="reel-probe-spinner"></span>
-            <span>Preparing player...</span>
-          </div>
-          <div class="reel-embed-fallback" hidden>
-            <p class="reel-fallback-msg">Instagram embed did not load in this frame.</p>
-            <div class="reel-embed-fallback-actions">
-              <button type="button" class="nav-btn nav-btn-secondary" data-action="retry-embed">Retry Embed</button>
-              <a href="${safeReelUrl}" target="_blank" rel="noopener noreferrer" class="nav-btn nav-btn-primary">Open on Instagram</a>
-            </div>
-          </div>
-          <button type="button" class="feed-focus-player-btn" data-action="focus-embed-player" disabled>${isPost ? 'Focus Instagram post embed' : 'Focus video player'}</button>
-          <!-- Boundary-Masked Clean Iframe Container (Zero white Instagram chrome) -->
-          <div class="reel-iframe-container" id="feed-iframe-box-${reel.id}"></div>
-        </div>
+  const cleanReelUrl = sanitizeExternalHref(reel.reel_url, 'https://www.instagram.com/');
+  const cleanCreatorHref = getSafeCreatorProfileHref(reel.creator, reel.reel_url);
+  const creatorLinkTitleText = creatorInfo.hasPublicHandle
+    ? `Open ${creatorInfo.displayText}'s profile on Instagram`
+    : (creatorInfo.isAttributedName
+      ? `Open ${creatorInfo.displayText}'s ${itemWord} on Instagram`
+      : `Open ${itemWord} on Instagram`);
 
-        <!-- Adaptive Action Rail (Right Side on Desktop / Horizontal Strip on Compact) -->
-        <div class="reel-actions-rail">
-          <div class="rail-action-item">
-            <button type="button" class="rail-action-btn ${isWatched ? 'active-watched' : ''}" data-action="feed-toggle-watched" title="${escapeHtml(getStatusPillTitle(effectiveStatus))} (w)" aria-label="${escapeHtml(getStatusPillTitle(effectiveStatus))}" aria-pressed="${isWatched}"${isPending ? ' disabled aria-busy="true"' : ''}>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
-            </button>
-            <span class="rail-action-sublabel">Watched</span>
-          </div>
-
-          <div class="rail-action-item">
-            <button type="button" class="rail-action-btn ${isWatchLater ? 'active-later' : ''}" data-action="feed-toggle-later" title="${escapeHtml(getLaterButtonTitle(effectiveStatus, 'feed'))}" aria-label="${escapeHtml(getLaterButtonAriaLabel(effectiveStatus, ariaTarget, 'feed'))}" aria-pressed="${isWatchLater}"${isPending ? ' disabled aria-busy="true"' : ''}>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="${isWatchLater ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
-            </button>
-            <span class="rail-action-sublabel">Later</span>
-          </div>
-
-          <div class="rail-action-item">
-            <button type="button" class="rail-action-btn" data-action="feed-copy-link" title="Copy ${itemBadgeTitle} Link (c)" aria-label="Copy ${itemBadgeTitle} Link">
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
-            </button>
-            <span class="rail-action-sublabel copy-label">Copy</span>
-          </div>
-
-          <div class="rail-action-item">
-            <a href="${safeReelUrl}" target="_blank" rel="noopener noreferrer" class="rail-action-btn" title="Open on Instagram" aria-label="Open in Instagram">
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
-            </a>
-            <span class="rail-action-sublabel">Open</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Overlay / Docked Details -->
-      <div class="reel-overlay-content">
-        <div class="reel-overlay-creator">
-          <div class="reel-creator-avatar" aria-hidden="true">${initial}</div>
-          <div class="reel-creator-meta">
-            <a href="${safeCreatorHref}" target="_blank" rel="noopener noreferrer" class="reel-creator-handle" title="${creatorLinkTitle}"><span class="handle-text">${safeCreator}</span></a>
-            <span class="reel-saved-badge">${dateInfo.labelPrefix} ${dateFormatted}${feedSourcePill}</span>
-          </div>
-        </div>
-        <div class="reel-caption-wrap" id="caption-wrap-${reel.id}">
-          <p class="reel-caption-text">${escapeHtml(captionText)}</p>
-          ${captionText.length > 90 ? '<button type="button" class="reel-caption-toggle" data-action="toggle-caption" aria-label="Expand caption" aria-expanded="false">more</button>' : ''}
-        </div>
-      </div>
-    </div>
-  `;
+  slide.replaceChildren(
+    el(
+      'div',
+      { className: 'reel-stage-wrapper' },
+      el(
+        'div',
+        { className: 'reel-media-slot' },
+        el(
+          'div',
+          { className: 'reel-media-viewport' },
+          el(
+            'div',
+            { className: 'reel-monogram-underlay', attrs: { 'aria-hidden': 'true' } },
+            el('div', { className: 'feed-monogram-circle', text: initial }),
+            el('div', {
+              className: 'feed-monogram-handle',
+              text: creatorInfo.isAttributedName ? creatorInfo.displayText : feedMonogramFallback,
+            })
+          ),
+          el(
+            'div',
+            { className: 'reel-probe-indicator', attrs: { 'aria-hidden': 'true' } },
+            el('span', { className: 'reel-probe-spinner' }),
+            el('span', { text: 'Preparing player...' })
+          ),
+          el(
+            'div',
+            { className: 'reel-embed-fallback', attrs: { hidden: true } },
+            el('p', { className: 'reel-fallback-msg', text: 'Instagram embed did not load in this frame.' }),
+            el(
+              'div',
+              { className: 'reel-embed-fallback-actions' },
+              el('button', {
+                className: 'nav-btn nav-btn-secondary',
+                text: 'Retry Embed',
+                attrs: { type: 'button', 'data-action': 'retry-embed' },
+              }),
+              el('a', {
+                className: 'nav-btn nav-btn-primary',
+                text: 'Open on Instagram',
+                attrs: { href: cleanReelUrl, target: '_blank', rel: 'noopener noreferrer' },
+              })
+            )
+          ),
+          el('button', {
+            className: 'feed-focus-player-btn',
+            text: isPost ? 'Focus Instagram post embed' : 'Focus video player',
+            attrs: { type: 'button', 'data-action': 'focus-embed-player', disabled: true },
+          }),
+          el('div', { className: 'reel-iframe-container', attrs: { id: `feed-iframe-box-${reel.id}` } })
+        ),
+        el(
+          'div',
+          { className: 'reel-actions-rail' },
+          el(
+            'div',
+            { className: 'rail-action-item' },
+            el(
+              'button',
+              {
+                className: `rail-action-btn ${isWatched ? 'active-watched' : ''}`,
+                attrs: {
+                  type: 'button',
+                  'data-action': 'feed-toggle-watched',
+                  title: `${getStatusPillTitle(effectiveStatus)} (w)`,
+                  'aria-label': getStatusPillTitle(effectiveStatus),
+                  'aria-pressed': String(isWatched),
+                  disabled: isPending ? true : undefined,
+                  'aria-busy': isPending ? 'true' : undefined,
+                },
+              },
+              svgEl(
+                {
+                  width: 18,
+                  height: 18,
+                  viewBox: '0 0 24 24',
+                  fill: 'none',
+                  stroke: 'currentColor',
+                  'stroke-width': '2.2',
+                  'aria-hidden': 'true',
+                },
+                [['polyline', { points: '20 6 9 17 4 12' }]]
+              )
+            ),
+            el('span', { className: 'rail-action-sublabel', text: 'Watched' })
+          ),
+          el(
+            'div',
+            { className: 'rail-action-item' },
+            el(
+              'button',
+              {
+                className: `rail-action-btn ${isWatchLater ? 'active-later' : ''}`,
+                attrs: {
+                  type: 'button',
+                  'data-action': 'feed-toggle-later',
+                  title: getLaterButtonTitle(effectiveStatus, 'feed'),
+                  'aria-label': getLaterButtonAriaLabel(effectiveStatus, ariaTarget, 'feed'),
+                  'aria-pressed': String(isWatchLater),
+                  disabled: isPending ? true : undefined,
+                  'aria-busy': isPending ? 'true' : undefined,
+                },
+              },
+              createBookmarkSvg(18, isWatchLater)
+            ),
+            el('span', { className: 'rail-action-sublabel', text: 'Later' })
+          ),
+          el(
+            'div',
+            { className: 'rail-action-item' },
+            el(
+              'button',
+              {
+                className: 'rail-action-btn',
+                attrs: {
+                  type: 'button',
+                  'data-action': 'feed-copy-link',
+                  title: `Copy ${itemBadgeTitle} Link (c)`,
+                  'aria-label': `Copy ${itemBadgeTitle} Link`,
+                },
+              },
+              svgEl(
+                { width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'aria-hidden': 'true' },
+                [
+                  ['rect', { x: '9', y: '9', width: '13', height: '13', rx: '2', ry: '2' }],
+                  ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }],
+                ]
+              )
+            ),
+            el('span', { className: 'rail-action-sublabel copy-label', text: 'Copy' })
+          ),
+          el(
+            'div',
+            { className: 'rail-action-item' },
+            el(
+              'a',
+              {
+                className: 'rail-action-btn',
+                attrs: {
+                  href: cleanReelUrl,
+                  target: '_blank',
+                  rel: 'noopener noreferrer',
+                  title: 'Open on Instagram',
+                  'aria-label': 'Open in Instagram',
+                },
+              },
+              createExternalLinkSvg(17)
+            ),
+            el('span', { className: 'rail-action-sublabel', text: 'Open' })
+          )
+        )
+      ),
+      el(
+        'div',
+        { className: 'reel-overlay-content' },
+        el(
+          'div',
+          { className: 'reel-overlay-creator' },
+          el('div', { className: 'reel-creator-avatar', attrs: { 'aria-hidden': 'true' }, text: initial }),
+          el(
+            'div',
+            { className: 'reel-creator-meta' },
+            el(
+              'a',
+              {
+                className: 'reel-creator-handle',
+                attrs: { href: cleanCreatorHref, target: '_blank', rel: 'noopener noreferrer', title: creatorLinkTitleText },
+              },
+              el('span', { className: 'handle-text', text: creatorInfo.displayText })
+            ),
+            el(
+              'span',
+              { className: 'reel-saved-badge' },
+              `${dateInfo.labelPrefix} ${dateFormatted}`,
+              isBotSent && el('span', { className: 'feed-source-pill is-bot', text: 'Sent to Bot' })
+            )
+          )
+        ),
+        el(
+          'div',
+          { className: 'reel-caption-wrap', attrs: { id: `caption-wrap-${reel.id}` } },
+          el('p', { className: 'reel-caption-text', text: captionText }),
+          captionText.length > 90 &&
+            el('button', {
+              className: 'reel-caption-toggle',
+              text: 'more',
+              attrs: { type: 'button', 'data-action': 'toggle-caption', 'aria-label': 'Expand caption', 'aria-expanded': 'false' },
+            })
+        )
+      )
+    )
+  );
 
   if (hasRealThumbnail) {
     setSlidePosterUrl(slide, reel, cleanThumbnail, { recordRatio: true });
@@ -4719,6 +5126,126 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/**
+ * Creates a DOM element with optional className, textContent, attributes, and children.
+ * @param {string} tag
+ * @param {{ className?: string, text?: string, attrs?: Record<string, string | number | boolean | null | undefined> }} [opts]
+ * @param {...(Node | string | null | undefined | false)} children
+ * @returns {HTMLElement}
+ */
+function el(tag, opts = {}, ...children) {
+  const node = document.createElement(tag);
+  if (opts.className) node.className = opts.className;
+  if (opts.text !== undefined) node.textContent = opts.text;
+  if (opts.attrs) {
+    for (const [key, val] of Object.entries(opts.attrs)) {
+      if (val !== undefined && val !== null && val !== false) {
+        node.setAttribute(key, val === true ? '' : String(val));
+      }
+    }
+  }
+  for (const child of children) {
+    if (child !== undefined && child !== null && child !== false) {
+      node.append(typeof child === 'string' ? document.createTextNode(child) : child);
+    }
+  }
+  return node;
+}
+
+/**
+ * Creates an SVG element cleanly using createElementNS.
+ * @param {Record<string, string | number>} svgAttrs
+ * @param {Array<[string, Record<string, string | number>]>} shapes
+ * @returns {SVGSVGElement}
+ */
+function svgEl(svgAttrs, shapes) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  for (const [key, val] of Object.entries(svgAttrs)) {
+    svg.setAttribute(key, String(val));
+  }
+  for (const [shapeTag, attrs] of shapes) {
+    const shape = document.createElementNS(SVG_NS, shapeTag);
+    for (const [key, val] of Object.entries(attrs)) {
+      shape.setAttribute(key, String(val));
+    }
+    svg.appendChild(shape);
+  }
+  return svg;
+}
+
+function createBookmarkSvg(size, filled) {
+  return svgEl(
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 24 24',
+      fill: filled ? 'currentColor' : 'none',
+      stroke: 'currentColor',
+      'stroke-width': '2',
+      'aria-hidden': 'true',
+    },
+    [['path', { d: 'M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z' }]]
+  );
+}
+
+function createExternalLinkSvg(size) {
+  return svgEl(
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '2',
+      'aria-hidden': 'true',
+    },
+    [
+      ['path', { d: 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6' }],
+      ['polyline', { points: '15 3 21 3 21 9' }],
+      ['line', { x1: '10', y1: '14', x2: '21', y2: '3' }],
+    ]
+  );
+}
+
+function createStatusPillNodes(status) {
+  if (status === 'watched') {
+    return [
+      svgEl(
+        {
+          width: 11,
+          height: 11,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          'stroke-width': '2.5',
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+          'aria-hidden': 'true',
+        },
+        [['polyline', { points: '20 6 9 17 4 12' }]]
+      ),
+      el('span', { text: 'Watched' }),
+    ];
+  }
+  return [
+    svgEl(
+      {
+        width: 11,
+        height: 11,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        'stroke-width': '2',
+        'aria-hidden': 'true',
+      },
+      [['circle', { cx: '12', cy: '12', r: '9' }]]
+    ),
+    el('span', { text: 'Mark Watched' }),
+  ];
+}
+
 /**
  * Decodes raw &amp; HTML entities in media URLs and enforces HTTP/HTTPS scheme safety.
  * @param {string} url
@@ -4778,12 +5305,40 @@ function showToast(message, type = 'info', options = {}) {
   toast.className = `vault-toast vault-toast-${type}`;
   toast.setAttribute('role', isError ? 'alert' : 'status');
   toast.setAttribute('aria-live', isError ? 'assertive' : 'polite');
-  toast.innerHTML = `
-    <span class="toast-dot" aria-hidden="true"></span>
-    <span class="toast-msg">${escapeHtml(message).replace(/\n/g, '<br>')}</span>
-    ${hasAction ? `<button type="button" class="toast-action-btn">${escapeHtml(options.actionLabel)}</button>` : ''}
-    ${isError ? '<button type="button" class="toast-dismiss-btn" aria-label="Dismiss error notice"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>' : ''}
-  `;
+  const msgEl = el('span', { className: 'toast-msg' });
+  const lines = String(message).split('\n');
+  lines.forEach((line, idx) => {
+    if (idx > 0) msgEl.appendChild(document.createElement('br'));
+    msgEl.appendChild(document.createTextNode(line));
+  });
+
+  toast.replaceChildren(
+    el('span', { className: 'toast-dot', attrs: { 'aria-hidden': 'true' } }),
+    msgEl,
+    hasAction && el('button', { className: 'toast-action-btn', text: options.actionLabel, attrs: { type: 'button' } }),
+    isError &&
+      el(
+        'button',
+        { className: 'toast-dismiss-btn', attrs: { type: 'button', 'aria-label': 'Dismiss error notice' } },
+        svgEl(
+          {
+            width: 14,
+            height: 14,
+            viewBox: '0 0 24 24',
+            fill: 'none',
+            stroke: 'currentColor',
+            'stroke-width': '2',
+            'stroke-linecap': 'round',
+            'stroke-linejoin': 'round',
+            'aria-hidden': 'true',
+          },
+          [
+            ['line', { x1: '18', y1: '6', x2: '6', y2: '18' }],
+            ['line', { x1: '6', y1: '6', x2: '18', y2: '18' }],
+          ]
+        )
+      )
+  );
   toastContainer.appendChild(toast);
   requestAnimationFrame(() => toast.classList.add('visible'));
 
@@ -5399,8 +5954,8 @@ function setupEventListeners() {
       return;
     }
 
-    const originalContent = importBtn.innerHTML;
-    importBtn.innerHTML = '<span>Importing...</span>';
+    const originalNodes = Array.from(importBtn.childNodes);
+    importBtn.replaceChildren(el('span', { text: 'Importing...' }));
     importBtn.disabled = true;
 
     try {
@@ -5448,7 +6003,7 @@ function setupEventListeners() {
       showToast(`Import failed: ${err.message}`, 'error');
     } finally {
       archiveFileInput.value = '';
-      importBtn.innerHTML = originalContent;
+      importBtn.replaceChildren(...originalNodes);
       importBtn.disabled = false;
     }
   });
