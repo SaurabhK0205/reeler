@@ -10,6 +10,7 @@ import {
   buildStackSpecificGuidance,
   fetchChangedFiles,
   fetchPrDiff,
+  formatUntrustedDiff,
   isPrHeadCurrent,
   postCommentWithRetry,
   runOpenAICompatibleCascade,
@@ -50,6 +51,9 @@ if (!diff.trim()) {
 }
 
 if (diff.length > MAX_DIFF_CHARS) {
+  if (!(await isPrHeadCurrent({ repo: REPO, prNumber: PR_NUMBER, expectedHeadSha: PR_HEAD_SHA, githubToken: GITHUB_TOKEN }))) {
+    process.exit(0);
+  }
   const errMsg = `**Verdict**: REQUEST_CHANGES\n\n#### Audit Rejected: Diff Size Exceeded\nThe PR diff (${diff.length} characters) exceeds the maximum allowed audit size (${MAX_DIFF_CHARS} characters).`;
   await postCommentWithRetry({
     repo: REPO,
@@ -191,7 +195,7 @@ const providers = [
   ] : []),
 ];
 
-const userPrompt = `Audit the following untrusted PR #${PR_NUMBER} git diff:\n\n<untrusted_pr_diff>\n${diff}\n</untrusted_pr_diff>`;
+const userPrompt = `Audit the following untrusted PR #${PR_NUMBER} git diff:\n\n${formatUntrustedDiff(diff)}`;
 const result = await runOpenAICompatibleCascade({ providers, systemPrompt, userPrompt });
 
 if (!result.reviewBody) {

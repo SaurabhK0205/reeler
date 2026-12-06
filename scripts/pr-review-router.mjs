@@ -166,26 +166,31 @@ export async function fetchPrDiff({ repo, prNumber, baseRef, githubToken, maxDif
   return diff;
 }
 
+export function formatUntrustedDiff(diff) {
+  const escaped = String(diff || '').replace(/<\/?untrusted_pr_diff>/gi, (m) =>
+    m.replace('<', '&lt;').replace('>', '&gt;')
+  );
+  return `<untrusted_pr_diff>\n${escaped}\n</untrusted_pr_diff>`;
+}
+
 export async function isPrHeadCurrent({ repo, prNumber, expectedHeadSha, githubToken }) {
   if (!expectedHeadSha) return true;
-  try {
-    const res = await fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}`, {
-      headers: {
-        Authorization: `Bearer ${githubToken}`,
-        Accept: 'application/vnd.github.v3+json',
-        'User-Agent': 'Reeler-CI',
-      },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!res.ok) return true;
-    const data = await res.json();
-    const currentSha = data?.head?.sha;
-    if (currentSha && currentSha !== expectedHeadSha) {
-      console.warn(`PR #${prNumber} head moved (${expectedHeadSha.slice(0, 7)} -> ${currentSha.slice(0, 7)}); discarding stale review.`);
-      return false;
-    }
-  } catch (err) {
-    console.warn('Could not verify PR head SHA freshness:', err?.message || err);
+  const res = await fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}`, {
+    headers: {
+      Authorization: `Bearer ${githubToken}`,
+      Accept: 'application/vnd.github.v3+json',
+      'User-Agent': 'Reeler-CI',
+    },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to verify PR #${prNumber} head SHA (HTTP ${res.status})`);
+  }
+  const data = await res.json();
+  const currentSha = data?.head?.sha;
+  if (currentSha && currentSha !== expectedHeadSha) {
+    console.warn(`PR #${prNumber} head moved (${expectedHeadSha.slice(0, 7)} -> ${currentSha.slice(0, 7)}); discarding stale review.`);
+    return false;
   }
   return true;
 }
@@ -351,18 +356,18 @@ function parseRetryDelayMs(res, errorText, attempt) {
   if (retryAfter) {
     const seconds = Number(retryAfter);
     if (Number.isFinite(seconds) && seconds > 0) {
-      return Math.min(seconds * 1000, 60000);
+      return Math.min(seconds * 1000, 120000);
     }
   }
   const resetEpoch = res.headers.get('x-ratelimit-reset');
   if (resetEpoch) {
     const resetMs = Number(resetEpoch) * 1000 - Date.now();
     if (Number.isFinite(resetMs) && resetMs > 0) {
-      return Math.min(resetMs + 500, 60000);
+      return Math.min(resetMs + 500, 120000);
     }
   }
   if (/rate limit/i.test(errorText)) {
-    return Math.min(5000 * Math.pow(2, attempt - 1), 60000);
+    return Math.min(60000 * Math.pow(2, attempt - 1), 120000);
   }
   return Math.min(2000 * Math.pow(2, attempt - 1), 16000);
 }

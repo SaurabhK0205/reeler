@@ -15,6 +15,7 @@ import {
   extractVerdict,
   fetchChangedFiles,
   fetchPrDiff,
+  formatUntrustedDiff,
   isPrHeadCurrent,
   postCommentWithRetry,
   runOpenAICompatibleCascade,
@@ -56,6 +57,9 @@ if (!diff.trim()) {
 }
 
 if (diff.length > MAX_DIFF_CHARS) {
+  if (!(await isPrHeadCurrent({ repo: REPO, prNumber: PR_NUMBER, expectedHeadSha: PR_HEAD_SHA, githubToken: GITHUB_TOKEN }))) {
+    process.exit(0);
+  }
   const errMsg = `**Verdict**: REQUEST_CHANGES\n\n#### Audit Rejected: Diff Size Exceeded\nThe PR diff (${diff.length} characters) exceeds the maximum allowed audit size (${MAX_DIFF_CHARS} characters).`;
   await postCommentWithRetry({
     repo: REPO,
@@ -122,7 +126,7 @@ Followed by:
 (List specific actionable findings with file paths and line numbers, or state "No critical issues detected. Production standards satisfied." if clean.)
 `;
 
-const userPrompt = `Audit the following untrusted PR #${PR_NUMBER} git diff:\n\n<untrusted_pr_diff>\n${diff}\n</untrusted_pr_diff>`;
+const userPrompt = `Audit the following untrusted PR #${PR_NUMBER} git diff:\n\n${formatUntrustedDiff(diff)}`;
 
 async function tryGeminiModels() {
   if (!GEMINI_API_KEY) return { reviewBody: null, provider: null, verdict: null, lastError: 'GEMINI_API_KEY missing' };
