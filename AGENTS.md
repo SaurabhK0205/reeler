@@ -121,6 +121,7 @@ Follow GRAVITAS invariants for implementation, debugging, refactoring, review, a
      The PR must receive a clean `Verdict: APPROVE` before merging.
    - **Qodo PR-Agent**: Runs automated review and handles on-demand `/review` and `/ask` comment commands.
    - **CodeRabbit**: Operates under `.coderabbit.yaml`. Note that under CodeRabbit's open-source plan, repositories with fewer than 10 stars or PRs targeting non-default branches (`staging`) report `SKIPPED` in GitHub Actions. To trigger a review on demand, comment `@coderabbitai review` on the PR. If CodeRabbit runs and raises findings, address valid points, reply to the thread, and resolve before merging.
+   - **Sourcery**: Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, carry on without it.
    - **No tight polling loops**: Never run tight sleep loops in the terminal polling GitHub Actions status. Always use asynchronous timers.
 9. **Watch Later Queue & Reminder Invariants**:
    - `queue`, `reminders`, and `upcoming` commands must return exclusively active future upcoming reminders (`next_reminder_at > now`). Items with null or passed reminder timestamps must never be included.

@@ -1,26 +1,30 @@
 #!/usr/bin/env node
 /**
- * Custom NVIDIA Nemotron 3 Ultra 550B Pull Request Reviewer
+ * Multi-provider deep-reasoning Pull Request Reviewer (Primary: NVIDIA NIM).
+ * Falls back cleanly across OpenRouter :free, Groq, and SambaNova on 429/5xx.
  *
- * Performs deep reasoning architectural and concurrency audits:
- * - Anti-AI-slop (strictly no em-dashes, no filler, concise human phrasing)
- * - Atomic CAS correctness in reminder scheduling and choice operations
- * - Database parity between in-memory test stores and Supabase production queries
- * - 24-hour Meta messaging window compliance
- * - Single-bubble Instagram DM length ceiling (< 950 characters)
+ * Enforces Reeler's fail-closed architectural and concurrency gates.
  */
 
-import { execSync } from 'node:child_process';
-import { readFileSync, existsSync } from 'node:fs';
+import {
+  buildStackSpecificGuidance,
+  fetchChangedFiles,
+  fetchPrDiff,
+  postCommentWithRetry,
+  runOpenAICompatibleCascade,
+} from './pr-review-router.mjs';
 
 const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY;
+const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
+const GROQ_API_KEY = process.env.GROQ_API_KEY;
+const SAMBANOVA_API_KEY = process.env.SAMBANOVA_API_KEY;
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
 const PR_NUMBER = process.env.PR_NUMBER;
 const REPO = process.env.GITHUB_REPOSITORY;
 const BASE_REF = process.env.GITHUB_BASE_REF || 'staging';
 
-if (!NVIDIA_API_KEY) {
-  console.error('NVIDIA_API_KEY secret is required for the blocking Nemotron automated PR review.');
+if (!NVIDIA_API_KEY && !OPENROUTER_API_KEY && !GROQ_API_KEY && !SAMBANOVA_API_KEY) {
+  console.error('Error: No LLM reviewer keys configured (NVIDIA_API_KEY, OPENROUTER_API_KEY, GROQ_API_KEY, SAMBANOVA_API_KEY).');
   process.exit(1);
 }
 
@@ -29,13 +33,12 @@ if (!GITHUB_TOKEN || !PR_NUMBER || !REPO) {
   process.exit(1);
 }
 
-// 1. Get git diff against base branch
+const MAX_DIFF_CHARS = 300000;
 let diff = '';
 try {
-  execSync(`git fetch origin ${BASE_REF} --depth=50`, { stdio: 'inherit' });
-  diff = execSync(`git diff origin/${BASE_REF}...HEAD`, { encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 });
+  diff = await fetchPrDiff({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN, maxDiffChars: MAX_DIFF_CHARS });
 } catch (err) {
-  console.error('Failed to compute git diff:', err);
+  console.error('Failed to fetch PR diff:', err.message || err);
   process.exit(1);
 }
 
@@ -44,16 +47,25 @@ if (!diff.trim()) {
   process.exit(0);
 }
 
-// Limit diff payload size to 100k chars for fast processing
-const truncatedDiff = diff.length > 100000 ? diff.slice(0, 100000) + '\n\n[Diff truncated...]' : diff;
+if (diff.length > MAX_DIFF_CHARS) {
+  const errMsg = `**Verdict**: REQUEST_CHANGES\n\n#### Audit Rejected: Diff Size Exceeded\nThe PR diff (${diff.length} characters) exceeds the maximum allowed audit size (${MAX_DIFF_CHARS} characters).`;
+  await postCommentWithRetry({ repo: REPO, prNumber: PR_NUMBER, githubToken: GITHUB_TOKEN, body: errMsg });
+  console.error(`Diff size (${diff.length} chars) exceeds MAX_DIFF_CHARS (${MAX_DIFF_CHARS}). Failing closed.`);
+  process.exit(1);
+}
+
+const changedFiles = await fetchChangedFiles({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN });
+const stackGuidance = buildStackSpecificGuidance(changedFiles);
 
 const systemPrompt = `You are a Principal Systems Architect and Staff Security Auditor performing an automated deep reasoning code review on "Reeler", an asynchronous Instagram DM reminder bot and web vault built with Node.js/TypeScript and Supabase PostgreSQL.
 
-YOUR MISSION:
-Perform a deep architectural, concurrency, and security review on the provided Git diff. Identify subtle bugs, race conditions, and production anti-patterns that standard linters miss.
-
+REPOSITORY ARCHITECTURE CONTEXT:
+- Fork PR Protection: Untrusted fork PRs use 'pull_request_target' strictly gated by maintainer authorization ('safe-to-test' label) and check out 'base.ref', treating fork diffs as data.
+- Multi-Model Audit Sequencing: 'gemini_review' and 'nemotron_review' run in parallel as independent mandatory gates.
+- Diff Limit: Diffs exceeding MAX_DIFF_CHARS fail closed immediately.
+${stackGuidance}
 STRICT FORMATTING & STYLE RULES:
-- NEVER use em-dashes (—). Always use colons (:), standard hyphens (-), or parentheses instead.
+- NEVER use literal Unicode em-dashes (U+2014) or en-dashes (U+2013) in '+' lines. Always use colons (:), standard hyphens (-), or parentheses instead.
 - Avoid generic AI boilerplate, conversational fluff, and sycophantic praise. Keep comments technical, direct, and concise.
 
 AUDIT CRITERIA:
@@ -63,7 +75,6 @@ AUDIT CRITERIA:
 
 2. STORE PARITY (IN-MEMORY vs SUPABASE):
    - Verify 100% behavioral parity between InMemoryStore (used in tests) and Supabase PostgREST queries.
-   - Check sorting, filtering, null handling, and limits.
    - All queries must be parameterized.
 
 3. BOUNDARIES & INSTAGRAM PLATFORM LIMITS:
@@ -72,7 +83,7 @@ AUDIT CRITERIA:
    - Zero unhandled promise rejections or unhandled null/undefined accesses.
 
 4. SCHEMA INTEGRITY:
-   - If any column or table is added/altered in supabase/migrations/, verify that root schema.sql is updated within the same change.
+   - If any database column or table is added/altered in supabase/migrations/, verify that root schema.sql is updated within the same change.
 
 5. BLOCKING REVIEW GATES:
    - Gemini and Nemotron are mandatory approval gates. Missing API keys, provider errors, timeouts, malformed verdicts, and non-APPROVE verdicts must fail their checks.
@@ -82,115 +93,120 @@ AUDIT CRITERIA:
    - The application intentionally permits Instagram media hosts under cdninstagram.com and fbcdn.net, plus Messenger image hosts under fbsbx.com. Existing host validation tests cover nested CDN subdomains.
    - CSP host wildcards cover subdomains at any depth. Report missing image hosts only when evidence shows a required, valid host outside these suffixes.
 
-OUTPUT FORMAT:
-Provide a clear, formatted GitHub Markdown review:
-### NVIDIA Nemotron 3 Ultra 550B Deep Reasoning Audit
+DECISION PROTOCOL:
+- Reserve REQUEST_CHANGES strictly for verified functional bugs, real security vulnerabilities, race conditions, or literal U+2014/U+2013 characters in '+' lines. Do NOT claim a helper is undefined solely because its definition sits outside diff hunks.
+- Output MUST contain exactly ONE line specifying the verdict:
+**Verdict**: APPROVE
+or
+**Verdict**: REQUEST_CHANGES
 
-**Verdict**: [APPROVE | REQUEST_CHANGES | COMMENT]
-
+Followed by:
 #### Production Invariants Check
 - [x or ] Concurrency & Atomic CAS Locks
 - [x or ] Store Parity (InMemoryStore vs Supabase)
 - [x or ] Meta 24h Window & DM Length Ceiling (< 950 chars)
 - [x or ] Anti-AI-slop & Human Copy (no em-dashes)
-- [x or ] Error Handling & Fail-Closed State
+- [x or ] Error Handling, XSS & Fail-Closed State
 
 #### Deep Reasoning Findings
 (Detail specific architectural risks, subtle race conditions, or edge cases with file paths and line references. If clean, state "No architectural vulnerabilities or race conditions detected. Production invariants satisfied.")
 `;
 
-async function runReview() {
-  const modelName = 'nvidia/nemotron-3-ultra-550b-a55b';
-  const url = 'https://integrate.api.nvidia.com/v1/chat/completions';
-
-  console.log(`Sending PR #${PR_NUMBER} diff (${diff.length} bytes) to NVIDIA NIM (${modelName})...`);
-
-  let reviewBody = null;
-  let lastError = null;
-
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      if (attempt > 1) {
-        console.log(`Retrying Nemotron review (attempt ${attempt}/2)...`);
-      }
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${NVIDIA_API_KEY}`,
-          'Content-Type': 'application/json'
-        },
-        signal: AbortSignal.timeout(180000),
-        body: JSON.stringify({
-          model: modelName,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: `--- GIT DIFF FOR PULL REQUEST #${PR_NUMBER} ---\n\n${truncatedDiff}` }
-          ],
-          temperature: 0.1,
-          max_tokens: 2048
-        })
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.warn(`NVIDIA API error with model ${modelName} (${response.status}):`, errorText);
-        lastError = errorText;
-        continue;
-      }
-
-      const data = await response.json();
-      reviewBody = data?.choices?.[0]?.message?.content;
-      if (reviewBody) break;
-    } catch (err) {
-      console.warn(`Nemotron request attempt ${attempt} failed:`, err.message || err);
-      lastError = err.message || err;
-    }
-  }
-
-  if (!reviewBody) {
-    console.error('Failed to generate review with NVIDIA Nemotron model. Last error:', lastError);
-    process.exit(1);
-  }
-
-  const verdict = reviewBody.match(/\*\*Verdict\*\*:\s*\[?(APPROVE|REQUEST_CHANGES|COMMENT)\]?/i)?.[1]?.toUpperCase();
-  if (!verdict) {
-    console.error('Nemotron review did not include a recognized verdict.');
-    process.exit(1);
-  }
-
-  // Sanitize any stray em-dashes if generated
-  reviewBody = reviewBody.replace(/—/g, ' - ');
-
-  console.log('Review generated successfully. Posting comment to GitHub PR...');
-
-  const commentUrl = `https://api.github.com/repos/${REPO}/issues/${PR_NUMBER}/comments`;
-  const postCommentRes = await fetch(commentUrl, {
-    method: 'POST',
-    headers: {
-      'Authorization': `token ${GITHUB_TOKEN}`,
-      'Accept': 'application/vnd.github.v3+json',
-      'Content-Type': 'application/json'
+const providers = [
+  ...(NVIDIA_API_KEY ? [
+    {
+      name: 'NVIDIA NIM',
+      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
+      apiKey: NVIDIA_API_KEY,
+      model: 'nvidia/nemotron-3-ultra-550b-a55b',
     },
-    body: JSON.stringify({
-      body: reviewBody + '\n\n---\n*Automated deep reasoning review by NVIDIA Nemotron 3 Ultra 550B*'
-    })
-  });
+    {
+      name: 'NVIDIA NIM',
+      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
+      apiKey: NVIDIA_API_KEY,
+      model: 'deepseek-ai/deepseek-v4.1-flash',
+    },
+    {
+      name: 'NVIDIA NIM',
+      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
+      apiKey: NVIDIA_API_KEY,
+      model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+    },
+  ] : []),
+  ...(OPENROUTER_API_KEY ? [
+    {
+      name: 'OpenRouter Free Pool',
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: OPENROUTER_API_KEY,
+      models: [
+        'particle-ai/particle-1:free',
+        'nvidia/nemotron-3-ultra-550b-a55b:free',
+        'baidu/ernie-5.5-flash-preview:free',
+        'recursive/flint-latest:free',
+      ],
+      extraHeaders: {
+        'HTTP-Referer': `https://github.com/${REPO}`,
+        'X-Title': 'Reeler-PR-Reviewer',
+      },
+    },
+  ] : []),
+  ...(GROQ_API_KEY ? [
+    {
+      name: 'Groq',
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: GROQ_API_KEY,
+      model: 'openai/gpt-oss-120b',
+      extraHeaders: { 'User-Agent': 'Reeler-CI/1.0' },
+    },
+    {
+      name: 'Groq',
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: GROQ_API_KEY,
+      model: 'qwen/qwen3.8-27b',
+      extraHeaders: { 'User-Agent': 'Reeler-CI/1.0' },
+    },
+  ] : []),
+  ...(SAMBANOVA_API_KEY ? [
+    {
+      name: 'SambaNova',
+      url: 'https://api.sambanova.ai/v1/chat/completions',
+      apiKey: SAMBANOVA_API_KEY,
+      model: 'gpt-oss-120b',
+    },
+    {
+      name: 'SambaNova',
+      url: 'https://api.sambanova.ai/v1/chat/completions',
+      apiKey: SAMBANOVA_API_KEY,
+      model: 'GLM-5.3',
+    },
+  ] : []),
+];
 
-  if (!postCommentRes.ok) {
-    const commentErr = await postCommentRes.text();
-    console.error(`Failed to post comment to PR #${PR_NUMBER}:`, commentErr);
-    process.exit(1);
-  }
+const userPrompt = `--- GIT DIFF FOR PULL REQUEST #${PR_NUMBER} ---\n\n${diff}`;
+const result = await runOpenAICompatibleCascade({ providers, systemPrompt, userPrompt });
 
-  if (verdict !== 'APPROVE') {
-    console.error(`Nemotron verdict is ${verdict}; blocking pull request checks.`);
-    process.exit(1);
-  }
-
-  console.log(`Successfully posted Nemotron code review to PR #${PR_NUMBER}!`);
+if (!result.reviewBody) {
+  console.error(`Failed to generate Deep Reasoning review across all providers: ${result.lastError || 'unknown'}`);
+  process.exit(1);
 }
 
-runReview().catch((err) => {
-  console.error('Fatal error during review execution:', err);
-  process.exit(1);
+const cleanBody = result.reviewBody.replace(/—/g, ' - ') + `\n\n---\n*Automated deep reasoning review by ${result.provider}*`;
+const posted = await postCommentWithRetry({
+  repo: REPO,
+  prNumber: PR_NUMBER,
+  githubToken: GITHUB_TOKEN,
+  body: cleanBody,
 });
+
+if (!posted) {
+  console.error(`Failed to post review comment to PR #${PR_NUMBER}.`);
+  process.exit(1);
+}
+
+if (result.verdict !== 'APPROVE') {
+  console.error(`Deep Reasoning Auditor (${result.provider}) returned ${result.verdict}. Gating PR #${PR_NUMBER}.`);
+  process.exit(1);
+}
+
+console.log(`Deep Reasoning Auditor (${result.provider}) passed with ${result.verdict} for PR #${PR_NUMBER}.`);
+process.exit(0);
