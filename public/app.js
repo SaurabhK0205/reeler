@@ -5141,7 +5141,10 @@ function el(tag, opts = {}, ...children) {
   if (opts.text !== undefined) node.textContent = opts.text;
   if (opts.attrs) {
     for (const [key, val] of Object.entries(opts.attrs)) {
-      if (val !== undefined && val !== null && val !== false) {
+      if (val === undefined || val === null) continue;
+      if (key.startsWith('aria-')) {
+        node.setAttribute(key, String(val));
+      } else if (val !== false) {
         node.setAttribute(key, val === true ? '' : String(val));
       }
     }
