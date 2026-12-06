@@ -1,7 +1,8 @@
 /**
  * Shared multi-provider PR review router for GitHub Actions.
- * Supports SSE streaming with per-chunk idle timeouts, <think> stripping,
- * Reeler stack-specific review guidance, and free-tier provider failover.
+ * Supports SSE streaming with first-chunk & inter-chunk idle timeouts,
+ * <think> stripping, Reeler stack-specific guidance, idempotent comment posting,
+ * and free-tier provider failover.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -86,57 +87,65 @@ export function extractVerdict(text) {
   return { verdict: single, reason: null };
 }
 
-export function fetchChangedFiles({ repo, prNumber, baseRef, githubToken }) {
+export async function fetchChangedFiles({ repo, prNumber, baseRef, githubToken }) {
   try {
-    const eventName = process.env.GITHUB_EVENT_NAME || 'pull_request';
-    if (eventName !== 'pull_request_target') {
-      const out = execFileSync('git', ['diff', '--name-only', `${baseRef}...HEAD`], {
-        encoding: 'utf-8',
-        maxBuffer: 2 * 1024 * 1024,
-      });
-      const files = out.split('\n').map((s) => s.trim()).filter(Boolean);
-      if (files.length > 0) return files;
-    }
+    const out = execFileSync('git', ['diff', '--name-only', `origin/${baseRef}...HEAD`], {
+      encoding: 'utf-8',
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    const files = out.split('\n').map((s) => s.trim()).filter(Boolean);
+    if (files.length > 0) return files;
   } catch {
-    // Fall back to GitHub API below
+    // Fall back to paginated GitHub API below
   }
 
-  return fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}/files?per_page=100`, {
-    headers: {
-      Authorization: `Bearer ${githubToken}`,
-      Accept: 'application/vnd.github.v3+json',
-      'User-Agent': 'Reeler-CI',
-    },
-    signal: AbortSignal.timeout(15000),
-  })
-    .then((res) => (res.ok ? res.json() : []))
-    .then((items) => (Array.isArray(items) ? items.map((i) => i.filename).filter(Boolean) : []))
-    .catch(() => []);
+  const allFiles = [];
+  let nextUrl = `https://api.github.com/repos/${repo}/pulls/${prNumber}/files?per_page=100`;
+  while (nextUrl) {
+    const res = await fetch(nextUrl, {
+      headers: {
+        Authorization: `Bearer ${githubToken}`,
+        Accept: 'application/vnd.github.v3+json',
+        'User-Agent': 'Reeler-CI',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to fetch changed files (HTTP ${res.status})`);
+    }
+    const items = await res.json();
+    if (Array.isArray(items)) {
+      for (const item of items) {
+        if (item?.filename) allFiles.push(item.filename);
+      }
+    }
+    const linkHeader = res.headers.get('link') || '';
+    const nextMatch = linkHeader.match(/<([^>]+)>;\s*rel="next"/i);
+    nextUrl = nextMatch ? nextMatch[1] : null;
+  }
+  return allFiles;
 }
 
 export async function fetchPrDiff({ repo, prNumber, baseRef, githubToken, maxDiffChars = 300000 }) {
-  const eventName = process.env.GITHUB_EVENT_NAME || 'pull_request';
   let diff = '';
 
-  if (eventName !== 'pull_request_target') {
-    try {
-      execFileSync('git', ['fetch', 'origin', `${baseRef}:${baseRef}`, '--depth=100'], { stdio: 'inherit' });
-      for (const ctxLines of [20, 10, 3]) {
-        const candidate = execFileSync('git', ['diff', `-U${ctxLines}`, `${baseRef}...HEAD`], {
-          encoding: 'utf-8',
-          maxBuffer: 10 * 1024 * 1024,
-        });
-        diff = candidate;
-        if (candidate.length <= maxDiffChars) {
-          console.log(`Using local git diff with -U${ctxLines} context (${candidate.length} bytes)`);
-          break;
-        }
-        console.warn(`git diff -U${ctxLines} (${candidate.length} chars) exceeds ${maxDiffChars}; narrowing context.`);
+  try {
+    execFileSync('git', ['fetch', 'origin', `${baseRef}`, '--depth=100'], { stdio: 'inherit' });
+    for (const ctxLines of [20, 10, 3]) {
+      const candidate = execFileSync('git', ['diff', `-U${ctxLines}`, `origin/${baseRef}...HEAD`], {
+        encoding: 'utf-8',
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      diff = candidate;
+      if (candidate.length <= maxDiffChars) {
+        console.log(`Using local git diff with -U${ctxLines} context (${candidate.length} bytes)`);
+        break;
       }
-    } catch (gitErr) {
-      console.warn('Local git diff failed, falling back to GitHub API diff:', gitErr.message || gitErr);
-      diff = '';
+      console.warn(`git diff -U${ctxLines} (${candidate.length} chars) exceeds ${maxDiffChars}; narrowing context.`);
     }
+  } catch (gitErr) {
+    console.warn('Local git diff failed, falling back to GitHub API diff:', gitErr.message || gitErr);
+    diff = '';
   }
 
   if (!diff.trim()) {
@@ -157,13 +166,37 @@ export async function fetchPrDiff({ repo, prNumber, baseRef, githubToken, maxDif
   return diff;
 }
 
-async function readWithIdleTimeout(reader, idleTimeoutMs) {
+export async function isPrHeadCurrent({ repo, prNumber, expectedHeadSha, githubToken }) {
+  if (!expectedHeadSha) return true;
+  try {
+    const res = await fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}`, {
+      headers: {
+        Authorization: `Bearer ${githubToken}`,
+        Accept: 'application/vnd.github.v3+json',
+        'User-Agent': 'Reeler-CI',
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return true;
+    const data = await res.json();
+    const currentSha = data?.head?.sha;
+    if (currentSha && currentSha !== expectedHeadSha) {
+      console.warn(`PR #${prNumber} head moved (${expectedHeadSha.slice(0, 7)} -> ${currentSha.slice(0, 7)}); discarding stale review.`);
+      return false;
+    }
+  } catch (err) {
+    console.warn('Could not verify PR head SHA freshness:', err?.message || err);
+  }
+  return true;
+}
+
+async function readWithIdleTimeout(reader, timeoutMs) {
   let timer = null;
   try {
     return await Promise.race([
       reader.read(),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`SSE stream idle timeout (${idleTimeoutMs}ms)`)), idleTimeoutMs);
+        timer = setTimeout(() => reject(new Error(`SSE stream idle timeout (${timeoutMs}ms)`)), timeoutMs);
       }),
     ]);
   } finally {
@@ -175,16 +208,17 @@ export async function callOpenAICompatibleStream({
   url,
   apiKey,
   model,
-  models = null,
   systemPrompt,
   userPrompt,
   maxTokens = 12288,
+  firstChunkTimeoutMs = 90000,
   idleTimeoutMs = 30000,
   overallTimeoutMs = 180000,
   extraHeaders = {},
 }) {
   const effectiveMaxTokens = Math.max(8192, maxTokens);
   const body = {
+    model,
     messages: [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
@@ -193,11 +227,6 @@ export async function callOpenAICompatibleStream({
     max_tokens: effectiveMaxTokens,
     stream: true,
   };
-  if (Array.isArray(models) && models.length > 0) {
-    body.models = models;
-  } else {
-    body.model = model;
-  }
 
   const controller = new AbortController();
   const overallTimer = setTimeout(() => controller.abort(new Error(`Overall timeout (${overallTimeoutMs}ms)`)), overallTimeoutMs);
@@ -225,8 +254,7 @@ export async function callOpenAICompatibleStream({
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
     if (!response.body || (contentType.includes('application/json') && !contentType.includes('text/event-stream'))) {
       const data = await response.json();
-      const msg = data?.choices?.[0]?.message;
-      const raw = msg?.content || msg?.reasoning_content || '';
+      const raw = data?.choices?.[0]?.message?.content || '';
       return stripThinkBlocks(raw);
     }
 
@@ -234,12 +262,14 @@ export async function callOpenAICompatibleStream({
     const decoder = new TextDecoder();
     let sseBuffer = '';
     let contentText = '';
-    let reasoningText = '';
+    let hasReceivedChunk = false;
 
     try {
       while (true) {
-        const { done, value } = await readWithIdleTimeout(reader, idleTimeoutMs);
+        const timeoutMs = hasReceivedChunk ? idleTimeoutMs : firstChunkTimeoutMs;
+        const { done, value } = await readWithIdleTimeout(reader, timeoutMs);
         if (done) break;
+        hasReceivedChunk = true;
 
         sseBuffer += decoder.decode(value, { stream: true });
         if (sseBuffer.length > 1024 * 1024) {
@@ -263,18 +293,13 @@ export async function callOpenAICompatibleStream({
           if (typeof delta?.content === 'string') {
             contentText += delta.content;
           }
-          if (typeof delta?.reasoning_content === 'string') {
-            reasoningText += delta.reasoning_content;
-          }
         }
       }
     } finally {
       reader.cancel().catch(() => {});
     }
 
-    const strippedContent = stripThinkBlocks(contentText);
-    if (strippedContent) return strippedContent;
-    return stripThinkBlocks(reasoningText);
+    return stripThinkBlocks(contentText);
   } finally {
     clearTimeout(overallTimer);
     if (controller.signal.aborted) {
@@ -287,17 +312,17 @@ export async function runOpenAICompatibleCascade({ providers, systemPrompt, user
   let lastError = null;
   for (const p of providers) {
     if (!p?.apiKey) continue;
-    const label = Array.isArray(p.models) ? `${p.name} (${p.models.join(', ')})` : `${p.name} (${p.model})`;
+    const label = `${p.name} (${p.model})`;
     console.log(`Sending PR diff to ${label}...`);
     try {
       const text = await callOpenAICompatibleStream({
         url: p.url,
         apiKey: p.apiKey,
         model: p.model,
-        models: p.models,
         systemPrompt,
         userPrompt,
         maxTokens: p.maxTokens ?? 12288,
+        firstChunkTimeoutMs: p.firstChunkTimeoutMs ?? 90000,
         idleTimeoutMs: p.idleTimeoutMs ?? 30000,
         overallTimeoutMs: p.overallTimeoutMs ?? 180000,
         extraHeaders: p.extraHeaders || {},
@@ -321,9 +346,59 @@ export async function runOpenAICompatibleCascade({ providers, systemPrompt, user
   return { reviewBody: null, provider: null, verdict: null, lastError };
 }
 
-export async function postCommentWithRetry({ repo, prNumber, githubToken, body, maxAttempts = 4 }) {
+function parseRetryDelayMs(res, errorText, attempt) {
+  const retryAfter = res.headers.get('retry-after');
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(seconds * 1000, 60000);
+    }
+  }
+  const resetEpoch = res.headers.get('x-ratelimit-reset');
+  if (resetEpoch) {
+    const resetMs = Number(resetEpoch) * 1000 - Date.now();
+    if (Number.isFinite(resetMs) && resetMs > 0) {
+      return Math.min(resetMs + 500, 60000);
+    }
+  }
+  if (/rate limit/i.test(errorText)) {
+    return Math.min(5000 * Math.pow(2, attempt - 1), 60000);
+  }
+  return Math.min(2000 * Math.pow(2, attempt - 1), 16000);
+}
+
+async function hasExistingMarkerComment({ repo, prNumber, githubToken, marker }) {
+  if (!marker) return false;
+  try {
+    const res = await fetch(`https://api.github.com/repos/${repo}/issues/${prNumber}/comments?per_page=30&direction=desc`, {
+      headers: {
+        Authorization: `Bearer ${githubToken}`,
+        Accept: 'application/vnd.github.v3+json',
+        'User-Agent': 'Reeler-CI',
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return false;
+    const comments = await res.json();
+    return Array.isArray(comments) && comments.some((c) => typeof c?.body === 'string' && c.body.includes(marker));
+  } catch {
+    return false;
+  }
+}
+
+export async function postCommentWithRetry({ repo, prNumber, githubToken, body, marker = '', maxAttempts = 4 }) {
+  const taggedBody = marker ? `${body}\n${marker}` : body;
   const url = `https://api.github.com/repos/${repo}/issues/${prNumber}/comments`;
+
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (attempt > 1 && marker) {
+      const alreadyPosted = await hasExistingMarkerComment({ repo, prNumber, githubToken, marker });
+      if (alreadyPosted) {
+        console.log(`Review comment (${marker}) already exists on PR #${prNumber}; skipping duplicate POST.`);
+        return true;
+      }
+    }
+
     try {
       const ghRes = await fetch(url, {
         method: 'POST',
@@ -333,7 +408,7 @@ export async function postCommentWithRetry({ repo, prNumber, githubToken, body, 
           'User-Agent': 'Reeler-CI',
         },
         signal: AbortSignal.timeout(15000),
-        body: JSON.stringify({ body }),
+        body: JSON.stringify({ body: taggedBody }),
       });
 
       if (ghRes.ok) {
@@ -344,8 +419,17 @@ export async function postCommentWithRetry({ repo, prNumber, githubToken, body, 
       const errorText = await ghRes.text();
       console.warn(`GitHub API error posting comment (attempt ${attempt}/${maxAttempts}, HTTP ${ghRes.status}):`, errorText);
 
-      const isTransient = ghRes.status === 429 || ghRes.status >= 500;
+      const isRateLimited403 =
+        ghRes.status === 403 &&
+        (ghRes.headers.get('x-ratelimit-remaining') === '0' ||
+          Boolean(ghRes.headers.get('retry-after')) ||
+          /rate limit/i.test(errorText));
+      const isTransient = ghRes.status === 429 || ghRes.status >= 500 || isRateLimited403;
       if (!isTransient || attempt === maxAttempts) return false;
+
+      const delayMs = parseRetryDelayMs(ghRes, errorText, attempt);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      continue;
     } catch (err) {
       console.warn(`Network error posting comment (attempt ${attempt}/${maxAttempts}):`, err.message || err);
       if (attempt === maxAttempts) return false;
