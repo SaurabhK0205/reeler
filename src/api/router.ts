@@ -275,6 +275,7 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, re
     verification = await verifyOtpDurable(req.body.code);
   } catch (err: any) {
     console.error('[Auth] Durable OTP verification failed:', err?.message || err);
+    await releaseOtpAttemptDurable(req.otpRateLimitAttemptId).catch(() => {});
     res.status(503).json({
       error: 'AUTH_UNAVAILABLE',
       message: 'Authentication service temporarily unavailable. Please try again.',

@@ -104,7 +104,10 @@ export function createOtp(session: VaultUserSession, ttlMs: number = OTP_DEFAULT
     if (attempts > 100) {
       throw new Error('Failed to generate unique OTP code due to high concurrency');
     }
-  } while (pendingOtps.has(code));
+  } while (
+    pendingOtps.has(code) ||
+    Array.from(pendingOtps.values()).some((item) => item.previous?.code === code)
+  );
 
   const now = Date.now();
   const issuanceId = crypto.randomUUID();
@@ -247,6 +250,9 @@ export async function rollbackOtpDurable(
     const currentCode = principalToOtp.get(principalKey);
     const currentRecord = currentCode ? pendingOtps.get(currentCode) : undefined;
     if (!currentRecord || currentRecord.issuanceId !== issuanceId) {
+      if (currentRecord?.previous?.issuanceId === issuanceId) {
+        delete currentRecord.previous;
+      }
       return { status: 'superseded' };
     }
     pendingOtps.delete(currentCode!);
@@ -735,6 +741,7 @@ export async function revokeTokensForSenderDurable(senderId: string, revokedAtMs
   if (!trimmed) return 0;
   const targetMs =
     typeof revokedAtMs === 'number' && Number.isFinite(revokedAtMs) ? revokedAtMs : Date.now();
+  revokedSenderTimestamps.set(trimmed, Math.max(revokedSenderTimestamps.get(trimmed) ?? 0, targetMs));
 
   if (isSupabaseConfigured()) {
     const targetIso = new Date(targetMs).toISOString();
@@ -787,10 +794,10 @@ export async function isTokenRevokedForSenderDurable(senderId: string, issuedAt?
 
   const revokedMs = Date.parse((data as { revoked_at: string }).revoked_at);
   if (!Number.isFinite(revokedMs)) return true;
-  const prev = revokedSenderTimestamps.get(trimmed) ?? 0;
-  revokedSenderTimestamps.set(trimmed, Math.max(prev, revokedMs));
+  const effectiveRevokedMs = Math.max(revokedSenderTimestamps.get(trimmed) ?? 0, revokedMs);
+  revokedSenderTimestamps.set(trimmed, effectiveRevokedMs);
   if (!issuedAt || !Number.isFinite(issuedAt)) return true;
-  return issuedAt <= revokedMs;
+  return issuedAt <= effectiveRevokedMs;
 }
 
 /**

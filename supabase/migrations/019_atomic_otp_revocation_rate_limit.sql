@@ -15,6 +15,10 @@ ALTER TABLE public.vault_otps
 CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_otps_issuance_id
   ON public.vault_otps (issuance_id);
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_otps_prev_code_hash
+  ON public.vault_otps (prev_code_hash)
+  WHERE prev_code_hash IS NOT NULL;
+
 CREATE OR REPLACE FUNCTION public.issue_vault_otp(
   p_code_hash TEXT,
   p_principal_key TEXT,
@@ -45,10 +49,19 @@ BEGIN
   ) INTO v_has_existing;
 
   IF NOT v_has_existing THEN
+    -- Serialize global capacity check across distinct principals
+    PERFORM pg_advisory_xact_lock(hashtext('vault_otp_global_capacity'));
+    DELETE FROM public.vault_otps WHERE expires_at <= now();
     SELECT count(*)::INTEGER INTO v_active_count FROM public.vault_otps;
     IF v_active_count >= GREATEST(1, COALESCE(p_max_pending, 500)) THEN
       RAISE EXCEPTION 'OTP_CAPACITY_REACHED' USING ERRCODE = 'P0001';
     END IF;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.vault_otps WHERE prev_code_hash = p_code_hash
+  ) THEN
+    RAISE EXCEPTION 'OTP_HASH_COLLISION' USING ERRCODE = '23505';
   END IF;
 
   INSERT INTO public.vault_otps (
@@ -111,6 +124,16 @@ BEGIN
   FOR UPDATE;
 
   IF NOT FOUND THEN
+    -- If this failed issuance was stashed as prev_issuance_id on a newer OTP, clear it so a later rollback never restores an undelivered code
+    UPDATE public.vault_otps
+    SET
+      prev_code_hash = NULL,
+      prev_issuance_id = NULL,
+      prev_role = NULL,
+      prev_sender_id = NULL,
+      prev_expires_at = NULL
+    WHERE principal_key = p_principal_key
+      AND prev_issuance_id = p_issuance_id;
     RETURN 'superseded';
   END IF;
 

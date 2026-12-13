@@ -1047,7 +1047,8 @@ test('VaultAuth Durable Hardening - issuance-scoped rollback, monotonic revocati
   const origIgUser = process.env.INSTAGRAM_USER_ID;
   const origFetch = globalThis.fetch;
 
-  let rpcHandler: (rpcName: string, body: any) => Response = () =>
+  type RpcBody = Record<string, unknown>;
+  let rpcHandler: (rpcName: string, body: RpcBody) => Response = () =>
     new Response(JSON.stringify(null), { status: 200, headers: { 'Content-Type': 'application/json' } });
 
   try {
@@ -1062,7 +1063,7 @@ test('VaultAuth Durable Hardening - issuance-scoped rollback, monotonic revocati
       const target = String(url);
       if (target.startsWith('https://mock-reeler-test.supabase.co/rest/v1/rpc/')) {
         const rpcName = target.split('/rpc/')[1].split('?')[0];
-        const parsed = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : {};
+        const parsed: RpcBody = typeof init?.body === 'string' && init.body ? (JSON.parse(init.body) as RpcBody) : {};
         return rpcHandler(rpcName, parsed);
       }
       if (target.startsWith('https://mock-reeler-test.supabase.co/rest/v1/vault_token_revocations')) {
@@ -1072,7 +1073,8 @@ test('VaultAuth Durable Hardening - issuance-scoped rollback, monotonic revocati
     }) as typeof fetch;
 
     // 1. Rollback distinguishes rolled_back, superseded, and genuine DB error
-    rpcHandler = (name) => {
+    let observedRollbackArgs: RpcBody | null = null;
+    rpcHandler = (name, body) => {
       if (name === 'issue_vault_otp') {
         return new Response(JSON.stringify('11111111-1111-4111-8111-111111111111'), {
           status: 200,
@@ -1080,6 +1082,7 @@ test('VaultAuth Durable Hardening - issuance-scoped rollback, monotonic revocati
         });
       }
       if (name === 'rollback_vault_otp') {
+        observedRollbackArgs = body;
         return new Response(JSON.stringify('superseded'), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -1091,6 +1094,10 @@ test('VaultAuth Durable Hardening - issuance-scoped rollback, monotonic revocati
     assert.equal(issued.issuanceId, '11111111-1111-4111-8111-111111111111');
     const rbSuperseded = await rollbackOtpDurable(issued.principalKey, issued.issuanceId);
     assert.equal(rbSuperseded.status, 'superseded');
+    assert.deepEqual(observedRollbackArgs, {
+      p_principal_key: issued.principalKey,
+      p_issuance_id: issued.issuanceId,
+    });
 
     // Genuine rollback DB error must propagate through both rollbackOtpDurable and requestOtpForUsername
     rpcHandler = (name) => {
@@ -1173,27 +1180,32 @@ test('VaultAuth Durable Hardening - issuance-scoped rollback, monotonic revocati
       return new Response(JSON.stringify(null), { status: 200, headers: { 'Content-Type': 'application/json' } });
     };
 
+    interface MockRateLimitResponse {
+      status: (c: number) => MockRateLimitResponse;
+      json: (b: { error?: string }) => void;
+      setHeader: () => void;
+    }
     let rlStatus = 200;
-    let rlJson: any = null;
+    let rlJson: { error?: string } | null = null;
     let rlNextCalled = false;
-    const rlReq: any = { method: 'POST', url: '/auth/otp/verify', ip: '203.0.113.9', headers: {} };
-    const rlRes: any = {
+    const rlReq = { method: 'POST', url: '/auth/otp/verify', ip: '203.0.113.9', headers: {} } as unknown as import('express').Request;
+    const rlRes: MockRateLimitResponse = {
       status: (c: number) => {
         rlStatus = c;
         return rlRes;
       },
-      json: (b: any) => {
+      json: (b: { error?: string }) => {
         rlJson = b;
       },
       setHeader: () => {},
     };
     await new Promise<void>((resolve) => {
       const origJson = rlRes.json;
-      rlRes.json = (b: any) => {
+      rlRes.json = (b: { error?: string }) => {
         origJson(b);
         resolve();
       };
-      otpVerifyRateLimiter(rlReq, rlRes, () => {
+      otpVerifyRateLimiter(rlReq, rlRes as unknown as import('express').Response, () => {
         rlNextCalled = true;
         resolve();
       });

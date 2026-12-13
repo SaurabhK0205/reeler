@@ -28,8 +28,17 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
     return;
   }
 
-  // Provision full schema cleanly in an isolated test database
+  // Provision full schema cleanly in an isolated test database and verify migration 019 applies idempotently
   await execFileAsync('psql', [TEST_DB_URL, '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-f', 'schema.sql']);
+  await execFileAsync('psql', [
+    TEST_DB_URL,
+    '-X',
+    '-q',
+    '-v',
+    'ON_ERROR_STOP=1',
+    '-f',
+    'supabase/migrations/019_atomic_otp_revocation_rate_limit.sql',
+  ]);
 
   const tag = `pgtest_${Date.now()}`;
   const creatorId = await runPsql(`
@@ -136,16 +145,41 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
     );
     assert.strictEqual(stillSurviving, survivingIssuance, 'Newer OTP must remain intact after stale rollback');
 
-    // 5.3 Two simultaneous rollback attempts for the surviving issuance: only one rolls back
+    // 5.3 Two simultaneous rollback attempts for the surviving issuance: since staleIssuance failed in 5.2,
+    // rolling back survivingIssuance must NOT restore staleIssuance (row is deleted)
     const [rb1, rb2] = await Promise.all([
       runPsql(`SELECT public.rollback_vault_otp('user:same_${tag}', '${survivingIssuance}'::uuid);`),
       runPsql(`SELECT public.rollback_vault_otp('user:same_${tag}', '${survivingIssuance}'::uuid);`),
     ]);
     assert.deepStrictEqual([rb1, rb2].sort(), ['rolled_back', 'superseded']);
-    const afterRbIssuance = await runPsql(
-      `SELECT issuance_id FROM public.vault_otps WHERE principal_key = 'user:same_${tag}';`
+    const afterSameRbCount = Number(
+      await runPsql(`SELECT count(*) FROM public.vault_otps WHERE principal_key = 'user:same_${tag}';`)
     );
-    assert.strictEqual(afterRbIssuance, staleIssuance, 'Rollback of replacement restores prior unconsumed issuance');
+    assert.strictEqual(afterSameRbCount, 0, 'Failed superseded issuance must not be restored when later issuance rolls back');
+
+    // 5.3b When an unfailed prior OTP is replaced and the replacement fails delivery, rollback restores prior code_hash & issuance_id
+    const priorIss = await runPsql(
+      `SELECT public.issue_vault_otp('h_prior_ok_${tag}', 'user:prior_ok_${tag}', 'user', 'prior_ok_${tag}', 600, 500);`
+    );
+    const nextIss = await runPsql(
+      `SELECT public.issue_vault_otp('h_next_fail_${tag}', 'user:prior_ok_${tag}', 'user', 'prior_ok_${tag}', 600, 500);`
+    );
+    const nextRb = await runPsql(
+      `SELECT public.rollback_vault_otp('user:prior_ok_${tag}', '${nextIss}'::uuid);`
+    );
+    assert.strictEqual(nextRb, 'rolled_back');
+    const afterRbRow = await runPsql(
+      `SELECT issuance_id || '|' || code_hash FROM public.vault_otps WHERE principal_key = 'user:prior_ok_${tag}';`
+    );
+    assert.strictEqual(
+      afterRbRow,
+      `${priorIss}|h_prior_ok_${tag}`,
+      'Rollback of replacement must restore both prior issuance_id and code_hash'
+    );
+    const consumedRestoredSender = await runPsql(
+      `SELECT sender_id FROM public.consume_vault_otp('h_prior_ok_${tag}');`
+    );
+    assert.strictEqual(consumedRestoredSender, `prior_ok_${tag}`, 'Restored prior OTP must be consumable');
 
     // Fresh principal with no prior OTP is completely deleted on rollback
     const freshIss = await runPsql(
@@ -285,10 +319,19 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
     // 7.3 Successful verification releasing ONLY its own attempt_id preserves other 4 in-flight/failed attempts
     const released = await runPsql(`SELECT public.release_rate_limit_attempt('${parsedFive[0].attemptId}'::uuid);`);
     assert.strictEqual(released, 't');
-    const remainingAttempts = Number(
-      await runPsql(`SELECT count(*) FROM public.vault_rate_limit_attempts WHERE bucket_key = '${rlBucket}';`)
+    const remainingIdsRaw = await runPsql(
+      `SELECT id FROM public.vault_rate_limit_attempts WHERE bucket_key = '${rlBucket}' ORDER BY id;`
     );
-    assert.strictEqual(remainingAttempts, 4, 'Releasing one successful attempt must preserve the other 4 attempts');
+    const remainingIds = remainingIdsRaw ? remainingIdsRaw.split('\n').filter(Boolean) : [];
+    const expectedRemainingIds = parsedFive
+      .slice(1)
+      .map((r) => r.attemptId)
+      .sort();
+    assert.deepStrictEqual(
+      remainingIds,
+      expectedRemainingIds,
+      'Releasing one successful attempt must delete only that attempt_id and preserve the other 4'
+    );
 
     // 7.4 Expired rate-limit windows are cleaned up on next reservation
     await runPsql(`
