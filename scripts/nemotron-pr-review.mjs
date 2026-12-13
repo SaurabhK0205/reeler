@@ -137,12 +137,7 @@ const providers = [
       url: 'https://integrate.api.nvidia.com/v1/chat/completions',
       apiKey: NVIDIA_API_KEY,
       model: 'nvidia/nemotron-3-ultra-550b-a55b',
-    },
-    {
-      name: 'NVIDIA NIM',
-      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
-      apiKey: NVIDIA_API_KEY,
-      model: 'deepseek-ai/deepseek-v4.1-flash',
+      overallTimeoutMs: 240000,
     },
     {
       name: 'NVIDIA NIM',
