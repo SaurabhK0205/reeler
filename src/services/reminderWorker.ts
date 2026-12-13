@@ -151,13 +151,15 @@ export class ReminderWorker {
       console.log('[ReminderWorker] Legacy DM scraper not configured. Relying on Meta Webhooks for inbound messages.');
     }
 
-    // 2. Loop for dispatching due reminders and checking 10-minute awaiting choice windows
+    // 2. Loop for dispatching due reminders, draining durable webhook inbox, and checking 10-minute awaiting choice windows
     console.log('[ReminderWorker] Starting reminder dispatcher and choice scheduler...');
     this.checkDueReminders().catch((err) => console.error('[ReminderWorker] Reminder dispatch error:', err.message));
     this.checkAwaitingChoices().catch((err) => console.error('[ReminderWorker] Choice check error:', err.message));
+    this.metaBot.drainWebhookInbox().catch((err) => console.error('[ReminderWorker] Webhook inbox drain error:', err.message));
     this.reminderInterval = setInterval(() => {
       this.checkDueReminders().catch((err) => console.error('[ReminderWorker] Reminder dispatch error:', err.message));
       this.checkAwaitingChoices().catch((err) => console.error('[ReminderWorker] Choice check error:', err.message));
+      this.metaBot.drainWebhookInbox().catch((err) => console.error('[ReminderWorker] Webhook inbox drain error:', err.message));
     }, 3000);
   }
 

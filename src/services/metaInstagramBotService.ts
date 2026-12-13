@@ -1343,6 +1343,187 @@ export class MetaInstagramBotService {
     }
   }
 
+  private lastInboxCleanupAt = 0;
+  private isDrainingInbox = false;
+
+  /**
+   * Validates incoming webhook structure and derives a stable deduplication key.
+   */
+  extractWebhookInboxMetadata(body: unknown): {
+    valid: boolean;
+    reason?: string;
+    objectType?: string;
+    senderId?: string | null;
+    messageId?: string | null;
+    eventKey?: string;
+  } {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return { valid: false, reason: 'Webhook payload must be a JSON object' };
+    }
+    const obj = body as Record<string, any>;
+    if (obj.object !== 'instagram' && obj.object !== 'page') {
+      return { valid: false, reason: `Unsupported webhook object: ${String(obj.object || 'missing')}` };
+    }
+    if (!Array.isArray(obj.entry)) {
+      return { valid: false, reason: 'Webhook payload entry must be an array' };
+    }
+
+    const mids: string[] = [];
+    let firstSenderId: string | null = null;
+
+    for (const entry of obj.entry) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (Array.isArray(entry.messaging)) {
+        for (const evt of entry.messaging) {
+          if (!evt || typeof evt !== 'object') continue;
+          if (!firstSenderId && typeof evt.sender?.id === 'string' && !evt.message?.is_echo) {
+            firstSenderId = evt.sender.id;
+          }
+          const mid = evt.message?.mid ?? evt.postback?.mid;
+          if (typeof mid === 'string' && mid.trim()) {
+            mids.push(mid.trim());
+          }
+        }
+      }
+      if (Array.isArray(entry.changes)) {
+        for (const ch of entry.changes) {
+          const val = ch?.value;
+          if (!val || typeof val !== 'object') continue;
+          if (!firstSenderId && typeof val.sender?.id === 'string' && !val.message?.is_echo) {
+            firstSenderId = val.sender.id;
+          }
+          const mid = val.message?.mid ?? val.postback?.mid;
+          if (typeof mid === 'string' && mid.trim()) {
+            mids.push(mid.trim());
+          }
+        }
+      }
+    }
+
+    const uniqueMids = Array.from(new Set(mids));
+    const eventKey =
+      uniqueMids.length > 0
+        ? `mid:${uniqueMids.join(',')}`
+        : `sha256:${crypto.createHash('sha256').update(JSON.stringify(obj)).digest('hex')}`;
+
+    return {
+      valid: true,
+      objectType: obj.object,
+      senderId: firstSenderId,
+      messageId: uniqueMids[0] ?? null,
+      eventKey,
+    };
+  }
+
+  /**
+   * Validates and durably persists an incoming Meta webhook event before returning HTTP 200.
+   */
+  async ingestAndPersistWebhook(body: unknown): Promise<{
+    valid: boolean;
+    reason?: string;
+    inserted?: boolean;
+    eventId?: string;
+    eventKey?: string;
+  }> {
+    const meta = this.extractWebhookInboxMetadata(body);
+    if (!meta.valid || !meta.eventKey || !meta.objectType) {
+      return { valid: false, reason: meta.reason || 'Malformed webhook payload' };
+    }
+
+    const { inserted, record } = await Repository.enqueueWebhookEvent({
+      eventKey: meta.eventKey,
+      objectType: meta.objectType,
+      senderId: meta.senderId,
+      messageId: meta.messageId,
+      payload: body,
+    });
+
+    console.log(
+      JSON.stringify({
+        level: 'info',
+        component: 'meta_webhook_inbox',
+        event: inserted ? 'webhook_persisted' : 'webhook_duplicate_ignored',
+        eventId: record.id,
+        eventKey: record.event_key,
+        objectType: record.object_type,
+        sender: record.sender_id ? redactSenderId(record.sender_id) : null,
+      })
+    );
+
+    return {
+      valid: true,
+      inserted,
+      eventId: record.id,
+      eventKey: record.event_key,
+    };
+  }
+
+  /**
+   * Drains pending/recoverable webhook events from durable storage and updates processing outcomes.
+   */
+  async drainWebhookInbox(limit = 10): Promise<{ processed: number; failed: number }> {
+    if (this.isDrainingInbox) return { processed: 0, failed: 0 };
+    this.isDrainingInbox = true;
+    let processed = 0;
+    let failed = 0;
+
+    try {
+      const events = await Repository.claimPendingWebhookEvents(limit, 120);
+      for (const evt of events) {
+        if (!evt.claim_token) continue;
+        const startMs = Date.now();
+        try {
+          await this.handleWebhookPayload(evt.payload);
+          await Repository.markWebhookEventProcessed(evt.id, evt.claim_token);
+          processed++;
+          console.log(
+            JSON.stringify({
+              level: 'info',
+              component: 'meta_webhook_inbox',
+              event: 'webhook_processed',
+              eventId: evt.id,
+              objectType: evt.object_type,
+              sender: evt.sender_id ? redactSenderId(evt.sender_id) : null,
+              attempt: evt.attempts,
+              durationMs: Date.now() - startMs,
+            })
+          );
+        } catch (err: any) {
+          failed++;
+          const outcome = await Repository.markWebhookEventFailed(
+            evt.id,
+            evt.claim_token,
+            err?.message || String(err)
+          ).catch(() => 'not_owner' as const);
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              component: 'meta_webhook_inbox',
+              event: 'webhook_processing_failed',
+              eventId: evt.id,
+              objectType: evt.object_type,
+              sender: evt.sender_id ? redactSenderId(evt.sender_id) : null,
+              attempt: evt.attempts,
+              outcome,
+              errorMessage: err?.message || String(err),
+              durationMs: Date.now() - startMs,
+            })
+          );
+        }
+      }
+
+      // Periodically prune processed/dead-letter records older than 7 days
+      if (Date.now() - this.lastInboxCleanupAt > 60 * 60 * 1000) {
+        this.lastInboxCleanupAt = Date.now();
+        await Repository.cleanupProcessedWebhookEvents().catch(() => {});
+      }
+    } finally {
+      this.isDrainingInbox = false;
+    }
+
+    return { processed, failed };
+  }
+
   /**
    * Handles incoming webhook event payload from Meta Graph API
    */
