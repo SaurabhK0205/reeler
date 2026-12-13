@@ -5,6 +5,7 @@ import { test } from 'node:test';
 
 const execFileAsync = promisify(execFile);
 const TEST_DB_URL = process.env.TEST_DATABASE_URL?.trim();
+const REQUIRE_PG_TESTS = process.env.REQUIRE_PG_TESTS === 'true';
 
 async function runPsql(sql: string): Promise<string> {
   if (!TEST_DB_URL) {
@@ -20,6 +21,9 @@ async function runPsql(sql: string): Promise<string> {
 
 test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATABASE_URL)', async (t) => {
   if (!TEST_DB_URL) {
+    if (REQUIRE_PG_TESTS) {
+      throw new Error('REQUIRE_PG_TESTS=true but TEST_DATABASE_URL is not configured');
+    }
     t.skip('Set TEST_DATABASE_URL to an isolated test PostgreSQL database to run real PG concurrency tests');
     return;
   }
@@ -103,21 +107,213 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
     const otpWinners = [otpA, otpB].filter((r) => r.length > 0);
     assert.strictEqual(otpWinners.length, 1, 'consume_vault_otp must only allow one concurrent consumer');
 
-    // 5. Concurrent rate-limit counter increments atomically without lost updates
-    const [rlA, rlB, rlC] = await Promise.all([
-      runPsql(`SELECT attempt_count FROM public.record_rate_limit_attempt('otp_verify:${tag}', 300);`),
-      runPsql(`SELECT attempt_count FROM public.record_rate_limit_attempt('otp_verify:${tag}', 300);`),
-      runPsql(`SELECT attempt_count FROM public.record_rate_limit_attempt('otp_verify:${tag}', 300);`),
+    // ==========================================================================
+    // 5. OTP Issuance & Rollback Concurrency Tests (10 scenarios)
+    // ==========================================================================
+
+    // 5.1 Two simultaneous OTP requests for the same principal
+    const [issA, issB] = await Promise.all([
+      runPsql(`SELECT public.issue_vault_otp('h_same_a_${tag}', 'user:same_${tag}', 'user', 'same_${tag}', 600, 500);`),
+      runPsql(`SELECT public.issue_vault_otp('h_same_b_${tag}', 'user:same_${tag}', 'user', 'same_${tag}', 600, 500);`),
     ]);
-    const counts = [Number(rlA), Number(rlB), Number(rlC)].sort((a, b) => a - b);
-    assert.deepStrictEqual(counts, [1, 2, 3], 'Concurrent rate-limit attempts must increment atomically to 1, 2, 3');
+    assert.ok(issA && issB && issA !== issB, 'Each concurrent OTP issuance must get a distinct issuance_id');
+    const sameCount = Number(
+      await runPsql(`SELECT count(*) FROM public.vault_otps WHERE principal_key = 'user:same_${tag}';`)
+    );
+    assert.strictEqual(sameCount, 1, 'Exactly one active OTP row must exist for the principal');
+    const survivingIssuance = await runPsql(
+      `SELECT issuance_id FROM public.vault_otps WHERE principal_key = 'user:same_${tag}';`
+    );
+    const staleIssuance = survivingIssuance === issA ? issB : issA;
+
+    // 5.2 Failed delivery after a newer OTP has been issued: stale rollback must NOT overwrite newer OTP
+    const staleRbResult = await runPsql(
+      `SELECT public.rollback_vault_otp('user:same_${tag}', '${staleIssuance}'::uuid);`
+    );
+    assert.strictEqual(staleRbResult, 'superseded', 'Stale issuance rollback must return superseded');
+    const stillSurviving = await runPsql(
+      `SELECT issuance_id FROM public.vault_otps WHERE principal_key = 'user:same_${tag}';`
+    );
+    assert.strictEqual(stillSurviving, survivingIssuance, 'Newer OTP must remain intact after stale rollback');
+
+    // 5.3 Two simultaneous rollback attempts for the surviving issuance: only one rolls back
+    const [rb1, rb2] = await Promise.all([
+      runPsql(`SELECT public.rollback_vault_otp('user:same_${tag}', '${survivingIssuance}'::uuid);`),
+      runPsql(`SELECT public.rollback_vault_otp('user:same_${tag}', '${survivingIssuance}'::uuid);`),
+    ]);
+    assert.deepStrictEqual([rb1, rb2].sort(), ['rolled_back', 'superseded']);
+    const afterRbIssuance = await runPsql(
+      `SELECT issuance_id FROM public.vault_otps WHERE principal_key = 'user:same_${tag}';`
+    );
+    assert.strictEqual(afterRbIssuance, staleIssuance, 'Rollback of replacement restores prior unconsumed issuance');
+
+    // Fresh principal with no prior OTP is completely deleted on rollback
+    const freshIss = await runPsql(
+      `SELECT public.issue_vault_otp('h_fresh_rb_${tag}', 'user:fresh_rb_${tag}', 'user', 'fresh_rb_${tag}', 600, 500);`
+    );
+    const freshRb = await runPsql(
+      `SELECT public.rollback_vault_otp('user:fresh_rb_${tag}', '${freshIss}'::uuid);`
+    );
+    assert.strictEqual(freshRb, 'rolled_back');
+    const afterFreshRbCount = Number(
+      await runPsql(`SELECT count(*) FROM public.vault_otps WHERE principal_key = 'user:fresh_rb_${tag}';`)
+    );
+    assert.strictEqual(afterFreshRbCount, 0, 'Rolled back fresh OTP must be deleted from DB');
+
+    // 5.4 Two simultaneous OTP requests for different principals
+    const [diffA, diffB] = await Promise.all([
+      runPsql(`SELECT public.issue_vault_otp('h_diff_a_${tag}', 'user:diff_a_${tag}', 'user', 'diff_a_${tag}', 600, 500);`),
+      runPsql(`SELECT public.issue_vault_otp('h_diff_b_${tag}', 'user:diff_b_${tag}', 'user', 'diff_b_${tag}', 600, 500);`),
+    ]);
+    assert.ok(diffA && diffB && diffA !== diffB);
+    const diffCount = Number(
+      await runPsql(`SELECT count(*) FROM public.vault_otps WHERE principal_key IN ('user:diff_a_${tag}', 'user:diff_b_${tag}');`)
+    );
+    assert.strictEqual(diffCount, 2);
+
+    // 5.5 Failed delivery after previous OTP was already consumed: rollback must NOT restore consumed OTP
+    const consumedSender = await runPsql(`SELECT sender_id FROM public.consume_vault_otp('h_diff_a_${tag}');`);
+    assert.strictEqual(consumedSender, `diff_a_${tag}`);
+    const afterConsumeRb = await runPsql(
+      `SELECT public.rollback_vault_otp('user:diff_a_${tag}', '${diffA}'::uuid);`
+    );
+    assert.strictEqual(afterConsumeRb, 'superseded');
+    const restoredCount = Number(
+      await runPsql(`SELECT count(*) FROM public.vault_otps WHERE principal_key = 'user:diff_a_${tag}';`)
+    );
+    assert.strictEqual(restoredCount, 0, 'Consumed OTP must remain consumed and never be restored');
+
+    // 5.6 OTP consumption racing with OTP replacement
+    const raceIss1 = await runPsql(
+      `SELECT public.issue_vault_otp('h_race_1_${tag}', 'user:race_${tag}', 'user', 'race_${tag}', 600, 500);`
+    );
+    assert.ok(raceIss1);
+    const [raceConsume, raceReplace] = await Promise.all([
+      runPsql(`SELECT sender_id FROM public.consume_vault_otp('h_race_1_${tag}');`),
+      runPsql(`SELECT public.issue_vault_otp('h_race_2_${tag}', 'user:race_${tag}', 'user', 'race_${tag}', 600, 500);`),
+    ]);
+    assert.ok(raceReplace.length > 0, 'Replacement issuance must succeed');
+    if (raceConsume.length > 0) {
+      // Old code was consumed before replacement; old code cannot be consumed a second time
+      const replayOld = await runPsql(`SELECT sender_id FROM public.consume_vault_otp('h_race_1_${tag}');`);
+      assert.strictEqual(replayOld, '');
+    }
+    const newCodeActive = Number(
+      await runPsql(`SELECT count(*) FROM public.vault_otps WHERE code_hash = 'h_race_2_${tag}';`)
+    );
+    assert.strictEqual(newCodeActive, 1, 'New replacement OTP must be present after race');
+
+    // 5.7 Expired OTP cleanup & capacity enforcement
+    await runPsql(`
+      INSERT INTO public.vault_otps (code_hash, principal_key, role, sender_id, expires_at)
+      VALUES ('h_exp_${tag}', 'user:exp_${tag}', 'user', 'exp_${tag}', now() - interval '1 minute');
+    `);
+    const afterExpCleanup = await runPsql(
+      `SELECT public.issue_vault_otp('h_cap_ok_${tag}', 'user:cap_ok_${tag}', 'user', 'cap_ok_${tag}', 600, 500);`
+    );
+    assert.ok(afterExpCleanup);
+    const expExists = Number(await runPsql(`SELECT count(*) FROM public.vault_otps WHERE code_hash = 'h_exp_${tag}';`));
+    assert.strictEqual(expExists, 0, 'Expired OTP rows must be cleaned up during issuance');
+
+    // 5.8 Database failure during OTP issuance (capacity reached & constraint error)
+    await assert.rejects(
+      runPsql(`SELECT public.issue_vault_otp('h_overcap_${tag}', 'user:overcap_${tag}', 'user', 'overcap_${tag}', 600, 1);`),
+      /OTP_CAPACITY_REACHED/
+    );
+
+    // 5.9 Database failure during rollback (invalid UUID surfaces DB error instead of 'superseded')
+    await assert.rejects(
+      runPsql(`SELECT public.rollback_vault_otp('user:cap_ok_${tag}', 'not-a-uuid'::uuid);`),
+      /invalid input syntax for type uuid/
+    );
+
+    // ==========================================================================
+    // 6. Monotonic Token Revocation Tests
+    // ==========================================================================
+    const revSender = `rev_${tag}`;
+    const tOlder = '2026-01-01T10:00:00.000Z';
+    const tNewer = '2026-01-01T12:00:00.000Z';
+
+    // 6.1 Concurrent revocations preserve greatest timestamp
+    const [revR1, revR2] = await Promise.all([
+      runPsql(`SELECT public.revoke_vault_tokens_for_sender('${revSender}', '${tOlder}'::timestamptz);`),
+      runPsql(`SELECT public.revoke_vault_tokens_for_sender('${revSender}', '${tNewer}'::timestamptz);`),
+    ]);
+    assert.ok(revR1 && revR2);
+
+    // 6.2 Older timestamp attempting to overwrite newer timestamp
+    const revAfterOlder = await runPsql(
+      `SELECT extract(epoch from public.revoke_vault_tokens_for_sender('${revSender}', '${tOlder}'::timestamptz))::bigint;`
+    );
+    const expectedNewerEpoch = Math.floor(Date.parse(tNewer) / 1000);
+    assert.strictEqual(Number(revAfterOlder), expectedNewerEpoch, 'Older revocation timestamp must not overwrite newer timestamp');
+
+    const persistedEpoch = Number(
+      await runPsql(`SELECT extract(epoch from revoked_at)::bigint FROM public.vault_token_revocations WHERE sender_id = '${revSender}';`)
+    );
+    assert.strictEqual(persistedEpoch, expectedNewerEpoch, 'Persisted revocation timestamp must remain the greatest timestamp');
+
+    // ==========================================================================
+    // 7. Ledger-Based Concurrent Rate Limiting Tests
+    // ==========================================================================
+    const rlBucket = `otp_verify:pg_${tag}`;
+
+    // 7.1 Five concurrent verification attempts must all be allowed (1..5)
+    const fiveResults = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        runPsql(`SELECT allowed || '|' || COALESCE(attempt_id::TEXT, '') || '|' || attempt_count FROM public.reserve_rate_limit_attempt('${rlBucket}', 300, 5);`)
+      )
+    );
+    const parsedFive = fiveResults.map((line) => {
+      const [allowed, attemptId, countStr] = line.split('|');
+      return { allowed: allowed === 'true' || allowed === 't', attemptId, count: Number(countStr) };
+    });
+    assert.ok(parsedFive.every((r) => r.allowed && r.attemptId.length > 0), 'All 5 concurrent attempts must be allowed');
+    assert.deepStrictEqual(
+      parsedFive.map((r) => r.count).sort((a, b) => a - b),
+      [1, 2, 3, 4, 5]
+    );
+
+    // 7.2 Sixth concurrent attempt must be rejected
+    const sixthLine = await runPsql(
+      `SELECT allowed || '|' || COALESCE(attempt_id::TEXT, '') || '|' || attempt_count FROM public.reserve_rate_limit_attempt('${rlBucket}', 300, 5);`
+    );
+    const [sixthAllowed, sixthId] = sixthLine.split('|');
+    assert.ok(sixthAllowed === 'false' || sixthAllowed === 'f', '6th attempt must be rejected');
+    assert.strictEqual(sixthId, '', 'Rejected attempt must not insert an attempt_id');
+
+    // 7.3 Successful verification releasing ONLY its own attempt_id preserves other 4 in-flight/failed attempts
+    const released = await runPsql(`SELECT public.release_rate_limit_attempt('${parsedFive[0].attemptId}'::uuid);`);
+    assert.strictEqual(released, 't');
+    const remainingAttempts = Number(
+      await runPsql(`SELECT count(*) FROM public.vault_rate_limit_attempts WHERE bucket_key = '${rlBucket}';`)
+    );
+    assert.strictEqual(remainingAttempts, 4, 'Releasing one successful attempt must preserve the other 4 attempts');
+
+    // 7.4 Expired rate-limit windows are cleaned up on next reservation
+    await runPsql(`
+      UPDATE public.vault_rate_limit_attempts
+      SET expires_at = now() - interval '5 seconds'
+      WHERE bucket_key = '${rlBucket}';
+    `);
+    const afterExpiryLine = await runPsql(
+      `SELECT allowed || '|' || attempt_count FROM public.reserve_rate_limit_attempt('${rlBucket}', 300, 5);`
+    );
+    assert.strictEqual(afterExpiryLine, 'true|1', 'Expired rate-limit attempts must be cleaned up atomically');
+
+    // 7.5 DB error during reservation/release surfaces explicitly
+    await assert.rejects(
+      runPsql(`SELECT public.release_rate_limit_attempt('bad-uuid'::uuid);`),
+      /invalid input syntax for type uuid/
+    );
   } finally {
     await runPsql(`
       DELETE FROM public.saved_reels WHERE creator_id = '${creatorId}';
       DELETE FROM public.creators WHERE id = '${creatorId}';
       DELETE FROM public.webhook_events WHERE event_key = 'mid:${tag}';
-      DELETE FROM public.vault_otps WHERE principal_key = 'user:sender_${tag}';
-      DELETE FROM public.vault_rate_limits WHERE bucket_key = 'otp_verify:${tag}';
+      DELETE FROM public.vault_otps WHERE principal_key LIKE 'user:%${tag}';
+      DELETE FROM public.vault_token_revocations WHERE sender_id = 'rev_${tag}';
+      DELETE FROM public.vault_rate_limit_attempts WHERE bucket_key LIKE 'otp_verify:%${tag}';
     `).catch(() => {});
   }
 });
