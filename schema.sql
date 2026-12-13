@@ -171,7 +171,7 @@ CREATE INDEX IF NOT EXISTS idx_sender_preferences_sender_id
 -- 3b. Durable Webhook Events Inbox
 -- ==============================================================================
 CREATE TABLE IF NOT EXISTS public.webhook_events (
-  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   event_key TEXT UNIQUE NOT NULL,
   object_type TEXT NOT NULL,
   sender_id TEXT,
@@ -251,6 +251,7 @@ BEGIN
   END IF;
 
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.webhook_events TO service_role;
     GRANT EXECUTE ON FUNCTION public.search_reels(TEXT) TO service_role;
   END IF;
 END $$;

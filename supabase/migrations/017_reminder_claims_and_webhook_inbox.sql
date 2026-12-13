@@ -45,7 +45,7 @@ CREATE INDEX IF NOT EXISTS idx_saved_reels_due_reminders
 -- 2. webhook_events: durable Meta webhook inbox for persist-before-200 ingestion
 -- ==============================================================================
 CREATE TABLE IF NOT EXISTS public.webhook_events (
-  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   event_key TEXT UNIQUE NOT NULL,
   object_type TEXT NOT NULL,
   sender_id TEXT,
@@ -82,5 +82,9 @@ BEGIN
 
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
     REVOKE ALL ON public.webhook_events FROM authenticated;
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.webhook_events TO service_role;
   END IF;
 END $$;
