@@ -1,6 +1,37 @@
 export type WatchStatus = 'unwatched' | 'watched' | 'watch_later';
 export type SavedMediaType = 'reel' | 'post';
 export type SavedCollectionSource = 'instagram' | 'bot';
+export type ReminderDeliveryStatus =
+  | 'idle'
+  | 'scheduled'
+  | 'due'
+  | 'dispatching'
+  | 'delivered'
+  | 'window_blocked'
+  | 'retry_scheduled'
+  | 'failed'
+  | 'ambiguous';
+
+export type WebhookEventStatus = 'pending' | 'processing' | 'processed' | 'failed' | 'dead_letter';
+
+export interface WebhookEventRecord {
+  id: string;
+  event_key: string;
+  object_type: string;
+  sender_id?: string | null;
+  message_id?: string | null;
+  payload: unknown;
+  status: WebhookEventStatus;
+  attempts: number;
+  next_attempt_at: string;
+  claimed_at?: string | null;
+  claim_expires_at?: string | null;
+  claim_token?: string | null;
+  last_error?: string | null;
+  processed_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
 
 export interface Creator {
   id: string;
@@ -35,6 +66,13 @@ export interface SavedReel {
   last_reminded_at?: string | null;
   next_reminder_at?: string | null;
   awaiting_reminder_choice_until?: string | null;
+  reminder_delivery_status?: ReminderDeliveryStatus | null;
+  reminder_claim_token?: string | null;
+  reminder_claimed_at?: string | null;
+  reminder_claim_expires_at?: string | null;
+  reminder_attempt_count?: number | null;
+  reminder_last_error_category?: string | null;
+  reminder_last_error?: string | null;
   is_saved_on_instagram?: boolean;
   instagram_sender_id?: string | null;
   is_unavailable: boolean;

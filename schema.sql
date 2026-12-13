@@ -53,6 +53,13 @@ CREATE TABLE IF NOT EXISTS public.saved_reels (
   last_reminded_at TIMESTAMPTZ,
   next_reminder_at TIMESTAMPTZ,
   awaiting_reminder_choice_until TIMESTAMPTZ DEFAULT NULL,
+  reminder_delivery_status TEXT NOT NULL DEFAULT 'idle' CHECK (reminder_delivery_status IN ('idle', 'scheduled', 'due', 'dispatching', 'delivered', 'window_blocked', 'retry_scheduled', 'failed', 'ambiguous')),
+  reminder_claim_token TEXT,
+  reminder_claimed_at TIMESTAMPTZ,
+  reminder_claim_expires_at TIMESTAMPTZ,
+  reminder_attempt_count INTEGER NOT NULL DEFAULT 0,
+  reminder_last_error_category TEXT,
+  reminder_last_error TEXT,
   is_saved_on_instagram BOOLEAN NOT NULL DEFAULT true,
   telegram_chat_id TEXT,
   instagram_sender_id TEXT,
@@ -125,6 +132,10 @@ CREATE INDEX IF NOT EXISTS idx_saved_reels_awaiting_choice
   ON public.saved_reels(awaiting_reminder_choice_until)
   WHERE awaiting_reminder_choice_until IS NOT NULL;
 
+CREATE INDEX IF NOT EXISTS idx_saved_reels_due_reminders
+  ON public.saved_reels(watch_status, next_reminder_at, reminder_delivery_status, reminder_claim_expires_at)
+  WHERE watch_status = 'watch_later' AND next_reminder_at IS NOT NULL;
+
 -- Multi-User & Channel Indexes
 CREATE INDEX IF NOT EXISTS idx_reels_instagram_sender_id
   ON public.saved_reels(instagram_sender_id);
@@ -157,6 +168,37 @@ CREATE INDEX IF NOT EXISTS idx_sender_preferences_sender_id
   ON public.sender_preferences(sender_id);
 
 -- ==============================================================================
+-- 3b. Durable Webhook Events Inbox
+-- ==============================================================================
+CREATE TABLE IF NOT EXISTS public.webhook_events (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  event_key TEXT UNIQUE NOT NULL,
+  object_type TEXT NOT NULL,
+  sender_id TEXT,
+  message_id TEXT,
+  payload JSONB NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'processing', 'processed', 'failed', 'dead_letter')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  claimed_at TIMESTAMPTZ,
+  claim_expires_at TIMESTAMPTZ,
+  claim_token TEXT,
+  last_error TEXT,
+  processed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_events_pending
+  ON public.webhook_events (status, next_attempt_at, claim_expires_at)
+  WHERE status IN ('pending', 'failed', 'processing');
+
+CREATE INDEX IF NOT EXISTS idx_webhook_events_cleanup
+  ON public.webhook_events (status, processed_at)
+  WHERE status IN ('processed', 'dead_letter');
+
+-- ==============================================================================
 -- 4. Helper Function: Search Reels by Keyword across Caption and Creator
 -- ==============================================================================
 CREATE OR REPLACE FUNCTION public.search_reels(query_text TEXT)
@@ -184,6 +226,7 @@ $$ LANGUAGE plpgsql STABLE;
 ALTER TABLE public.creators ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.saved_reels ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sender_preferences ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.webhook_events ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM PUBLIC;
 
@@ -195,6 +238,7 @@ BEGIN
     REVOKE ALL ON public.creators FROM anon;
     REVOKE ALL ON public.saved_reels FROM anon;
     REVOKE ALL ON public.sender_preferences FROM anon;
+    REVOKE ALL ON public.webhook_events FROM anon;
     REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM anon;
   END IF;
 
@@ -202,6 +246,7 @@ BEGIN
     REVOKE ALL ON public.creators FROM authenticated;
     REVOKE ALL ON public.saved_reels FROM authenticated;
     REVOKE ALL ON public.sender_preferences FROM authenticated;
+    REVOKE ALL ON public.webhook_events FROM authenticated;
     REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM authenticated;
   END IF;
 

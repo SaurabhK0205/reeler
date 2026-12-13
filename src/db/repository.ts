@@ -7,11 +7,14 @@ import type {
   LibraryStats,
   WatchStatus,
   DateFilterPreset,
-  BatchReelsResult
+  BatchReelsResult,
+  ReminderDeliveryStatus,
+  WebhookEventRecord,
+  WebhookEventStatus
 } from '../types.ts';
 import { classifySavedMediaType } from '../utils/mediaType.ts';
 import { isPlaceholderCreator } from '../utils/reelMessages.ts';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { resolveTimeZone } from '../utils/timezone.ts';
 import { getSupabase, isSupabaseConfigured } from './client.ts';
 import { revokeTokensForSender, clearTokenRevocationsForTesting } from '../services/vaultAuthService.ts';
@@ -138,6 +141,7 @@ class InMemoryStore {
   creators: Map<string, Creator> = new Map();
   reels: Map<string, SavedReel> = new Map();
   latestAdditionReelIdBySender: Map<string, string> = new Map();
+  webhookEvents: Map<string, WebhookEventRecord> = new Map();
 
   async upsertCreator(data: {
     instagram_user_id: string;
@@ -2042,10 +2046,30 @@ export class Repository {
 
   static async getReelsDueForReminder(): Promise<SavedReel[]> {
     const now = new Date().toISOString();
+    const claimableStatuses: ReminderDeliveryStatus[] = [
+      'idle',
+      'scheduled',
+      'due',
+      'delivered',
+      'retry_scheduled',
+      'dispatching',
+    ];
 
     if (!isSupabaseConfigured()) {
       return Array.from(memoryStore.reels.values())
-        .filter(r => r.watch_status === 'watch_later' && r.next_reminder_at && r.next_reminder_at <= now)
+        .filter((r) => {
+          if (r.watch_status !== 'watch_later' || !r.next_reminder_at || r.next_reminder_at > now) {
+            return false;
+          }
+          const status = r.reminder_delivery_status || 'idle';
+          if (!claimableStatuses.includes(status)) {
+            return false;
+          }
+          if (r.reminder_claim_expires_at && r.reminder_claim_expires_at > now) {
+            return false;
+          }
+          return true;
+        })
         .map(r => ({ ...r, creator: memoryStore.creators.get(r.creator_id) }));
     }
 
@@ -2054,13 +2078,210 @@ export class Repository {
       .from('saved_reels')
       .select('*, creator:creators(*)')
       .eq('watch_status', 'watch_later')
-      .lte('next_reminder_at', now);
+      .lte('next_reminder_at', now)
+      .in('reminder_delivery_status', claimableStatuses)
+      .or(`reminder_claim_expires_at.is.null,reminder_claim_expires_at.lte.${now}`);
 
     if (error) {
       throw new Error(`Failed to fetch reminder due reels: ${error.message}`);
     }
 
     return (data || []) as SavedReel[];
+  }
+
+  /**
+   * Atomically acquires a time-bounded lease for dispatching a due reminder.
+   * Only one worker instance can acquire the claim while the lease is active;
+   * expired leases are automatically recoverable after worker crashes.
+   */
+  static async claimDueReminder(
+    id: string,
+    expectedNextReminderAt: string,
+    leaseSeconds = 120
+  ): Promise<{ claimed: boolean; claimToken?: string; reel?: SavedReel }> {
+    const nowMs = Date.now();
+    const claimedAt = new Date(nowMs).toISOString();
+    const claimExpiresAt = new Date(nowMs + Math.max(10, leaseSeconds) * 1000).toISOString();
+    const claimToken = randomUUID();
+    const claimableStatuses: ReminderDeliveryStatus[] = [
+      'idle',
+      'scheduled',
+      'due',
+      'delivered',
+      'retry_scheduled',
+      'dispatching',
+    ];
+
+    if (!isSupabaseConfigured()) {
+      const reel = memoryStore.reels.get(id);
+      if (!reel || reel.watch_status !== 'watch_later' || !reel.next_reminder_at) {
+        return { claimed: false };
+      }
+      const dueMs = new Date(reel.next_reminder_at).getTime();
+      const expMs = new Date(expectedNextReminderAt).getTime();
+      if (Number.isNaN(dueMs) || Number.isNaN(expMs) || dueMs !== expMs || dueMs > nowMs) {
+        return { claimed: false };
+      }
+      const status = reel.reminder_delivery_status || 'idle';
+      if (!claimableStatuses.includes(status)) {
+        return { claimed: false };
+      }
+      if (reel.reminder_claim_expires_at && reel.reminder_claim_expires_at > claimedAt) {
+        return { claimed: false };
+      }
+
+      reel.reminder_delivery_status = 'dispatching';
+      reel.reminder_claim_token = claimToken;
+      reel.reminder_claimed_at = claimedAt;
+      reel.reminder_claim_expires_at = claimExpiresAt;
+      reel.reminder_attempt_count = (reel.reminder_attempt_count || 0) + 1;
+      reel.updated_at = claimedAt;
+      return {
+        claimed: true,
+        claimToken,
+        reel: { ...reel, creator: memoryStore.creators.get(reel.creator_id) },
+      };
+    }
+
+    const supabase = getSupabase();
+    const { data: current, error: fetchErr } = await supabase
+      .from('saved_reels')
+      .select('reminder_attempt_count')
+      .eq('id', id)
+      .maybeSingle();
+    if (fetchErr) {
+      throw new Error(`Failed to inspect reminder claim state: ${fetchErr.message}`);
+    }
+    if (!current) {
+      return { claimed: false };
+    }
+
+    const nextAttemptCount = ((current as { reminder_attempt_count?: number }).reminder_attempt_count || 0) + 1;
+    const { data, error } = await supabase
+      .from('saved_reels')
+      .update({
+        reminder_delivery_status: 'dispatching',
+        reminder_claim_token: claimToken,
+        reminder_claimed_at: claimedAt,
+        reminder_claim_expires_at: claimExpiresAt,
+        reminder_attempt_count: nextAttemptCount,
+        updated_at: claimedAt,
+      })
+      .eq('id', id)
+      .eq('watch_status', 'watch_later')
+      .eq('next_reminder_at', expectedNextReminderAt)
+      .in('reminder_delivery_status', claimableStatuses)
+      .or(`reminder_claim_expires_at.is.null,reminder_claim_expires_at.lte.${claimedAt}`)
+      .select('*, creator:creators(*)');
+
+    if (error) {
+      throw new Error(`Failed to claim due reminder: ${error.message}`);
+    }
+
+    if (!Array.isArray(data) || data.length === 0) {
+      return { claimed: false };
+    }
+
+    return {
+      claimed: true,
+      claimToken,
+      reel: data[0] as SavedReel,
+    };
+  }
+
+  /**
+   * Releases an active reminder claim without advancing delivery count (e.g., if skipped before send).
+   */
+  static async releaseReminderClaim(
+    id: string,
+    claimToken: string,
+    status: ReminderDeliveryStatus = 'scheduled'
+  ): Promise<boolean> {
+    const now = new Date().toISOString();
+    if (!isSupabaseConfigured()) {
+      const reel = memoryStore.reels.get(id);
+      if (!reel || reel.reminder_claim_token !== claimToken) return false;
+      reel.reminder_delivery_status = status;
+      reel.reminder_claim_token = null;
+      reel.reminder_claimed_at = null;
+      reel.reminder_claim_expires_at = null;
+      reel.updated_at = now;
+      return true;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('saved_reels')
+      .update({
+        reminder_delivery_status: status,
+        reminder_claim_token: null,
+        reminder_claimed_at: null,
+        reminder_claim_expires_at: null,
+        updated_at: now,
+      })
+      .eq('id', id)
+      .eq('reminder_claim_token', claimToken)
+      .select('id');
+
+    if (error) {
+      throw new Error(`Failed to release reminder claim: ${error.message}`);
+    }
+    return Array.isArray(data) && data.length > 0;
+  }
+
+  /**
+   * Records a non-delivered reminder outcome (blocked by 24h window, retry scheduled,
+   * permanent failure, or ambiguous send outcome) while preserving the saved reel.
+   */
+  static async recordReminderDeliveryOutcome(
+    id: string,
+    claimToken: string,
+    outcome: {
+      status: 'window_blocked' | 'retry_scheduled' | 'failed' | 'ambiguous';
+      errorCategory: string;
+      errorMessage?: string;
+      nextRetryAt?: string | null;
+    }
+  ): Promise<boolean> {
+    const now = new Date().toISOString();
+    const nextReminderAt = outcome.status === 'retry_scheduled' ? (outcome.nextRetryAt ?? null) : null;
+    const sanitizedError = outcome.errorMessage ? outcome.errorMessage.slice(0, 500) : null;
+
+    if (!isSupabaseConfigured()) {
+      const reel = memoryStore.reels.get(id);
+      if (!reel || reel.reminder_claim_token !== claimToken) return false;
+      reel.reminder_delivery_status = outcome.status;
+      reel.reminder_last_error_category = outcome.errorCategory;
+      reel.reminder_last_error = sanitizedError;
+      reel.next_reminder_at = nextReminderAt;
+      reel.reminder_claim_token = null;
+      reel.reminder_claimed_at = null;
+      reel.reminder_claim_expires_at = null;
+      reel.updated_at = now;
+      return true;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('saved_reels')
+      .update({
+        reminder_delivery_status: outcome.status,
+        reminder_last_error_category: outcome.errorCategory,
+        reminder_last_error: sanitizedError,
+        next_reminder_at: nextReminderAt,
+        reminder_claim_token: null,
+        reminder_claimed_at: null,
+        reminder_claim_expires_at: null,
+        updated_at: now,
+      })
+      .eq('id', id)
+      .eq('reminder_claim_token', claimToken)
+      .select('id');
+
+    if (error) {
+      throw new Error(`Failed to record reminder delivery outcome: ${error.message}`);
+    }
+    return Array.isArray(data) && data.length > 0;
   }
 
   /**
@@ -2126,6 +2347,13 @@ export class Repository {
       reel.next_reminder_at = nextReminderAt;
       reel.watch_status = 'watch_later';
       reel.awaiting_reminder_choice_until = null;
+      reel.reminder_delivery_status = nextReminderAt ? 'scheduled' : 'idle';
+      reel.reminder_claim_token = null;
+      reel.reminder_claimed_at = null;
+      reel.reminder_claim_expires_at = null;
+      reel.reminder_attempt_count = 0;
+      reel.reminder_last_error_category = null;
+      reel.reminder_last_error = null;
       reel.updated_at = now;
       if (options?.newCreatorId) {
         reel.creator_id = options.newCreatorId;
@@ -2142,6 +2370,13 @@ export class Repository {
       next_reminder_at: nextReminderAt,
       watch_status: 'watch_later',
       awaiting_reminder_choice_until: null,
+      reminder_delivery_status: nextReminderAt ? 'scheduled' : 'idle',
+      reminder_claim_token: null,
+      reminder_claimed_at: null,
+      reminder_claim_expires_at: null,
+      reminder_attempt_count: 0,
+      reminder_last_error_category: null,
+      reminder_last_error: null,
       updated_at: now,
     };
     if (options?.newCreatorId) {
@@ -2401,6 +2636,7 @@ export class Repository {
       expectedNextReminderAt?: string | null;
       expectedIntervalSeconds?: number | null;
       expectedIntervalHours?: number | null;
+      claimToken?: string;
     }
   ): Promise<boolean> {
     const now = new Date().toISOString();
@@ -2435,9 +2671,18 @@ export class Repository {
         ) {
           return false;
         }
+        if (options?.claimToken && reel.reminder_claim_token !== options.claimToken) {
+          return false;
+        }
         reel.reminders_sent_count = (reel.reminders_sent_count || 0) + 1;
         reel.last_reminded_at = now;
         reel.next_reminder_at = nextReminderAt;
+        reel.reminder_delivery_status = nextReminderAt ? 'scheduled' : 'delivered';
+        reel.reminder_claim_token = null;
+        reel.reminder_claimed_at = null;
+        reel.reminder_claim_expires_at = null;
+        reel.reminder_last_error_category = null;
+        reel.reminder_last_error = null;
         reel.updated_at = now;
         return true;
       }
@@ -2480,9 +2725,18 @@ export class Repository {
         reminders_sent_count: newCount,
         last_reminded_at: now,
         next_reminder_at: nextReminderAt,
+        reminder_delivery_status: nextReminderAt ? 'scheduled' : 'delivered',
+        reminder_claim_token: null,
+        reminder_claimed_at: null,
+        reminder_claim_expires_at: null,
+        reminder_last_error_category: null,
+        reminder_last_error: null,
         updated_at: now,
       })
       .eq('id', id);
+    if (options?.claimToken) {
+      upQuery = upQuery.eq('reminder_claim_token', options.claimToken);
+    }
     if (options?.expectedNextReminderAt !== undefined) {
       upQuery = current.next_reminder_at === null
         ? upQuery.is('next_reminder_at', null)
@@ -4285,6 +4539,7 @@ export class Repository {
       memoryStore.creators.clear();
       memoryStore.reels.clear();
       memoryStore.latestAdditionReelIdBySender.clear();
+      memoryStore.webhookEvents.clear();
     }
   }
 

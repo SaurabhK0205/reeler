@@ -1,8 +1,8 @@
-import { loadConfig } from '../config.ts';
+import { loadConfig, getMetaGraphApiVersion } from '../config.ts';
 import { Repository } from '../db/repository.ts';
 import { InstagramActionClient } from './instagramActionClient.ts';
 import type { InboundMessage } from './instagramActionClient.ts';
-import { MetaInstagramBotService } from './metaInstagramBotService.ts';
+import { MetaInstagramBotService, type DirectMessageDeliveryResult } from './metaInstagramBotService.ts';
 import { formatTargetTime } from '../utils/duration.ts';
 import { classifySavedMediaType, formatCanonicalInstagramUrl } from '../utils/mediaType.ts';
 import {
@@ -18,6 +18,8 @@ import {
 export class ReminderWorker {
   private static readonly MAX_ITEM_ATTEMPTS = 3;
   private static readonly MAX_TRACKED_ITEM_IDS = 1000;
+  private static readonly MAX_REMINDER_DELIVERY_ATTEMPTS = 5;
+  private static readonly REMINDER_CLAIM_LEASE_SECONDS = 120;
   private actionClient = new InstagramActionClient();
   private metaBot = new MetaInstagramBotService();
   private processedItemIds = new Set<string>();
@@ -60,6 +62,7 @@ export class ReminderWorker {
       expectedNextReminderAt: string | null;
       expectedIntervalSeconds?: number | null;
       expectedIntervalHours?: number | null;
+      claimToken?: string;
       deliveryTimestamp: number;
       attempts: number;
       nextRetryAt: number;
@@ -575,6 +578,7 @@ export class ReminderWorker {
             expectedNextReminderAt: checkpoint.expectedNextReminderAt,
             expectedIntervalSeconds: checkpoint.expectedIntervalSeconds,
             expectedIntervalHours: checkpoint.expectedIntervalHours,
+            claimToken: checkpoint.claimToken,
           });
           this.deliveredPersistenceCheckpoints.delete(key);
         } catch {
@@ -603,77 +607,153 @@ export class ReminderWorker {
       console.log(`[ReminderWorker] Found ${allDueReels.length} Reel(s) due for reminder (dispatching batch of ${dueReels.length}).`);
 
       for (const reel of dueReels) {
-        // Recheck schedule immediately before sending to ensure reminder was not cancelled in the interim.
-        let freshReel: SavedReel | null = null;
+        if (!reel.next_reminder_at) continue;
+
+        // Atomically acquire a persistent lease in DB before dispatching so multiple worker
+        // instances cannot double-send the same reminder.
+        let claim: { claimed: boolean; claimToken?: string; reel?: SavedReel };
         try {
-          freshReel = await Repository.getSavedItemById(reel.id);
+          claim = await Repository.claimDueReminder(
+            reel.id,
+            reel.next_reminder_at,
+            ReminderWorker.REMINDER_CLAIM_LEASE_SECONDS
+          );
         } catch (err: any) {
-          console.error(`[ReminderWorker] Failed to reload due reel ${reel.shortcode}:`, err.message || err);
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              component: 'reminder_worker',
+              event: 'reminder_claim_failed',
+              reminderId: reel.id,
+              shortcode: reel.shortcode,
+              errorMessage: err.message || String(err),
+            })
+          );
           this.failedReelSuppression.set(`${reel.id}:${reel.next_reminder_at || ''}`, Date.now() + 5 * 60 * 1000);
           continue;
         }
+
+        if (!claim.claimed || !claim.claimToken || !claim.reel) {
+          continue;
+        }
+
+        const claimToken = claim.claimToken;
+        const freshReel = claim.reel;
+        const attemptNumber = freshReel.reminder_attempt_count || 1;
+        const dispatchStartMs = Date.now();
+
         if (
-          !freshReel ||
           freshReel.watch_status !== 'watch_later' ||
           !freshReel.next_reminder_at ||
           new Date(freshReel.next_reminder_at).getTime() > Date.now() ||
           String(freshReel.instagram_sender_id || '') !== String(reel.instagram_sender_id || '')
         ) {
-          console.log(`[ReminderWorker] Skipping reel ${reel.shortcode} because its reminder is no longer due or owner changed.`);
+          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled').catch(() => {});
           continue;
         }
 
         const recipientSenderId = freshReel.instagram_sender_id;
         const hasRecipient = Boolean(recipientSenderId || (this.adminUserId && config.instagram.isConfigured));
         if (!hasRecipient) {
-          console.warn(`[ReminderWorker] Skipping reel ${reel.shortcode} because no valid recipient exists.`);
+          console.warn(
+            JSON.stringify({
+              level: 'warn',
+              component: 'reminder_worker',
+              event: 'reminder_no_recipient',
+              reminderId: freshReel.id,
+              shortcode: freshReel.shortcode,
+              attempt: attemptNumber,
+            })
+          );
+          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled').catch(() => {});
           this.failedReelSuppression.set(`${freshReel.id}:${freshReel.next_reminder_at || ''}`, Date.now() + 5 * 60 * 1000);
           continue;
         }
 
         const reminderText = formatWatchLaterReminderMessage(freshReel);
-
-        let delivered = false;
+        const graphApiVersion = getMetaGraphApiVersion();
+        let deliveryResult: DirectMessageDeliveryResult = {
+          delivered: false,
+          errorCategory: 'not_configured',
+          retryable: true,
+          errorMessage: 'No active delivery channel configured',
+          graphApiVersion,
+        };
 
         try {
           if (recipientSenderId && this.metaBot.isConfigured) {
-            console.log(`[ReminderWorker] Dispatching Instagram DM reminder to ${recipientSenderId}...`);
-            delivered = await this.metaBot.sendDirectMessage(recipientSenderId, reminderText);
+            const hasCustomSendWrapper =
+              this.metaBot.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
+            if (hasCustomSendWrapper) {
+              const ok = await this.metaBot.sendDirectMessage(recipientSenderId, reminderText);
+              deliveryResult = {
+                delivered: Boolean(ok),
+                errorCategory: ok ? 'none' : 'transient',
+                retryable: !ok,
+                errorMessage: ok ? undefined : 'Direct message delivery returned false',
+                graphApiVersion,
+              };
+            } else {
+              deliveryResult = await this.metaBot.sendDirectMessageWithResult(recipientSenderId, reminderText);
+            }
           } else if (!recipientSenderId && this.adminUserId && config.instagram.isConfigured) {
-            // Supported delivery fallback for legacy or unattributed sender reels
-            console.log(`[ReminderWorker] Dispatching fallback reminder to admin (${this.adminUserId})...`);
             const sendResult = await this.actionClient.sendDirectMessage(this.adminUserId, reminderText);
-            delivered = sendResult.success && sendResult.data === true;
-          } else {
-            console.warn(`[ReminderWorker] No active delivery channel or recipient found for reel ${reel.shortcode}.`);
+            const ok = sendResult.success && sendResult.data === true;
+            deliveryResult = {
+              delivered: ok,
+              errorCategory: ok ? 'none' : 'transient',
+              retryable: !ok,
+              errorMessage: ok ? undefined : (sendResult.success ? 'Admin DM failed' : sendResult.error.message),
+              graphApiVersion,
+            };
           }
         } catch (err: any) {
-          console.error(`[ReminderWorker] Delivery error for reel ${reel.shortcode}:`, err.message || err);
-          delivered = false;
+          deliveryResult = {
+            delivered: false,
+            errorCategory: 'transient',
+            retryable: true,
+            errorMessage: err?.message || String(err),
+            graphApiVersion,
+          };
         }
 
-        if (delivered) {
+        const durationMs = Date.now() - dispatchStartMs;
+        const redactedRecipient = recipientSenderId
+          ? `***${recipientSenderId.slice(-4)}`
+          : '(admin)';
+
+        if (deliveryResult.delivered) {
+          console.log(
+            JSON.stringify({
+              level: 'info',
+              component: 'reminder_worker',
+              event: 'reminder_delivered',
+              reminderId: freshReel.id,
+              shortcode: freshReel.shortcode,
+              recipient: redactedRecipient,
+              attempt: attemptNumber,
+              graphApiVersion: deliveryResult.graphApiVersion,
+              durationMs,
+            })
+          );
+
           // Calculate next reminder date only after confirmed delivery:
           // Short intervals (< 1 hour) are one-time reminders (next_reminder_at = null)
           // Longer intervals (>= 1 hour) repeat with a gentle 24-hour cadence
           const intervalSec = freshReel.reminder_interval_seconds ?? (freshReel.reminder_interval_hours ? freshReel.reminder_interval_hours * 3600 : intervalHours * 3600);
-          let nextDate: string | null = null;
-          if (intervalSec >= 3600) {
-            nextDate = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
-          } else {
-            nextDate = null;
-          }
+          const nextDate: string | null = intervalSec >= 3600
+            ? new Date(Date.now() + 24 * 3600 * 1000).toISOString()
+            : null;
 
           try {
             await Repository.recordReminderSent(freshReel.id, nextDate, {
               expectedNextReminderAt: freshReel.next_reminder_at,
               expectedIntervalSeconds: freshReel.reminder_interval_seconds ?? null,
               expectedIntervalHours: freshReel.reminder_interval_hours ?? null,
+              claimToken,
             });
           } catch (err: any) {
             console.error(`[ReminderWorker] Failed to record reminder for reel ${freshReel.shortcode}:`, err.message || err);
-            // Suppress repeated sending in memory for 5 minutes if DB recording fails
-            // Key suppression by reel ID and the failed due timestamp so a newly scheduled reminder remains eligible
             const suppressionKey = `${freshReel.id}:${freshReel.next_reminder_at || ''}`;
             if (this.failedReelSuppression.size >= 1000) {
               const firstKey = this.failedReelSuppression.keys().next().value;
@@ -681,17 +761,15 @@ export class ReminderWorker {
             }
             this.failedReelSuppression.set(suppressionKey, Date.now() + 5 * 60 * 1000);
 
-            // Record checkpoint so future ticks retry DB write without re-sending the DM
             this.setDeliveredPersistenceCheckpoint(suppressionKey, {
               reelId: freshReel.id,
               nextDate,
               expectedNextReminderAt: freshReel.next_reminder_at,
               expectedIntervalSeconds: freshReel.reminder_interval_seconds ?? null,
               expectedIntervalHours: freshReel.reminder_interval_hours ?? null,
+              claimToken,
             });
 
-            // Attempt fallback persistence: preserve the normal nextDate with the expected-schedule guard
-            // so recovery cannot overwrite a cancellation, without scheduling another delivery 5 minutes later
             try {
               const fallbackUpdated = await Repository.updateReminderSchedule(
                 freshReel.id,
@@ -703,7 +781,6 @@ export class ReminderWorker {
                   expectedIntervalHours: freshReel.reminder_interval_hours ?? null,
                 }
               );
-              // Advance checkpoint expectation only when guarded fallback write was applied
               const existingCheckpoint = this.deliveredPersistenceCheckpoints.get(suppressionKey);
               if (fallbackUpdated && existingCheckpoint) {
                 existingCheckpoint.expectedNextReminderAt = nextDate;
@@ -712,18 +789,108 @@ export class ReminderWorker {
               console.error(`[ReminderWorker] Fallback schedule update failed for reel ${freshReel.shortcode}:`, fallbackErr.message || fallbackErr);
             }
           }
-        } else {
-          // On delivery failure, retain reminder and back off 5 minutes before retrying
-          const retryDate = new Date(Date.now() + 5 * 60 * 1000).toISOString();
-          console.warn(`[ReminderWorker] Delivery for reel ${freshReel.shortcode} failed. Backing off until ${retryDate}.`);
+        } else if (deliveryResult.errorCategory === 'window_expired') {
+          console.warn(
+            JSON.stringify({
+              level: 'warn',
+              component: 'reminder_worker',
+              event: 'reminder_blocked_window_expired',
+              reminderId: freshReel.id,
+              shortcode: freshReel.shortcode,
+              recipient: redactedRecipient,
+              attempt: attemptNumber,
+              graphApiVersion: deliveryResult.graphApiVersion,
+              errorCategory: deliveryResult.errorCategory,
+              durationMs,
+            })
+          );
           try {
-            await Repository.updateReminderSchedule(freshReel.id, retryDate, undefined, {
-              expectedNextReminderAt: freshReel.next_reminder_at,
-              expectedIntervalSeconds: freshReel.reminder_interval_seconds ?? null,
-              expectedIntervalHours: freshReel.reminder_interval_hours ?? null,
+            await Repository.recordReminderDeliveryOutcome(freshReel.id, claimToken, {
+              status: 'window_blocked',
+              errorCategory: deliveryResult.errorCategory,
+              errorMessage: deliveryResult.errorMessage,
+            });
+          } catch (err: any) {
+            console.error(`[ReminderWorker] Failed to record window_blocked outcome for ${freshReel.shortcode}:`, err.message || err);
+          }
+        } else if (deliveryResult.ambiguous) {
+          console.warn(
+            JSON.stringify({
+              level: 'warn',
+              component: 'reminder_worker',
+              event: 'reminder_outcome_ambiguous',
+              reminderId: freshReel.id,
+              shortcode: freshReel.shortcode,
+              recipient: redactedRecipient,
+              attempt: attemptNumber,
+              graphApiVersion: deliveryResult.graphApiVersion,
+              errorCategory: deliveryResult.errorCategory,
+              durationMs,
+            })
+          );
+          try {
+            await Repository.recordReminderDeliveryOutcome(freshReel.id, claimToken, {
+              status: 'ambiguous',
+              errorCategory: deliveryResult.errorCategory,
+              errorMessage: deliveryResult.errorMessage,
+            });
+          } catch (err: any) {
+            console.error(`[ReminderWorker] Failed to record ambiguous outcome for ${freshReel.shortcode}:`, err.message || err);
+          }
+        } else if (
+          (deliveryResult.retryable || deliveryResult.errorCategory === 'not_configured') &&
+          attemptNumber < ReminderWorker.MAX_REMINDER_DELIVERY_ATTEMPTS
+        ) {
+          const backoffMs = Math.min(60 * 60 * 1000, 5 * 60 * 1000 * Math.pow(2, Math.max(0, attemptNumber - 1)));
+          const retryDate = new Date(Date.now() + backoffMs).toISOString();
+          console.warn(
+            JSON.stringify({
+              level: 'warn',
+              component: 'reminder_worker',
+              event: 'reminder_retry_scheduled',
+              reminderId: freshReel.id,
+              shortcode: freshReel.shortcode,
+              recipient: redactedRecipient,
+              attempt: attemptNumber,
+              graphApiVersion: deliveryResult.graphApiVersion,
+              errorCategory: deliveryResult.errorCategory,
+              nextRetryAt: retryDate,
+              durationMs,
+            })
+          );
+          try {
+            await Repository.recordReminderDeliveryOutcome(freshReel.id, claimToken, {
+              status: 'retry_scheduled',
+              errorCategory: deliveryResult.errorCategory,
+              errorMessage: deliveryResult.errorMessage,
+              nextRetryAt: retryDate,
             });
           } catch (err: any) {
             console.error(`[ReminderWorker] Failed to schedule retry for reel ${freshReel.shortcode}:`, err.message || err);
+          }
+        } else {
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              component: 'reminder_worker',
+              event: 'reminder_delivery_failed',
+              reminderId: freshReel.id,
+              shortcode: freshReel.shortcode,
+              recipient: redactedRecipient,
+              attempt: attemptNumber,
+              graphApiVersion: deliveryResult.graphApiVersion,
+              errorCategory: deliveryResult.errorCategory,
+              durationMs,
+            })
+          );
+          try {
+            await Repository.recordReminderDeliveryOutcome(freshReel.id, claimToken, {
+              status: 'failed',
+              errorCategory: deliveryResult.errorCategory,
+              errorMessage: deliveryResult.errorMessage,
+            });
+          } catch (err: any) {
+            console.error(`[ReminderWorker] Failed to record permanent failure for ${freshReel.shortcode}:`, err.message || err);
           }
         }
       }
