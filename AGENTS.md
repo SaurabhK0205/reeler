@@ -111,7 +111,7 @@ Follow GRAVITAS invariants for implementation, debugging, refactoring, review, a
 7. **Workspace Isolation**: Work strictly within `/Users/thismac/projects/reeler/`. Do not touch `/Users/thismac/rea/`.
 8. **Automated Quality Gates & Code Review Gates (MANDATORY & BLOCKING)**:
    - **NEVER merge a Pull Request immediately.**
-   - **NVIDIA Nemotron 3 Ultra 550B Deep Reasoning Auditor (`.github/workflows/ai-code-review.yml`)**: Runs on every pull request to enforce senior engineering standards:
+   - **NVIDIA Nemotron 3 Ultra 550B Deep Reasoning Auditor (`.github/workflows/ai-code-review.yml`)**: Runs on same-repository, non-bot pull requests to enforce senior engineering standards:
      1. Zero AI slop: concise, direct copy (<950 character single-bubble ceiling) and no em-dashes (`—`).
      2. Concurrency & CAS: atomic conditional updates on reminder choice and schedule transitions.
      3. Store Parity: 100% behavioral parity between `InMemoryStore` (tests) and Supabase PostgREST (production).

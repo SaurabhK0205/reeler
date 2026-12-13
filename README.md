@@ -148,24 +148,16 @@ Reeler enforces a multi-tier automated quality gate to guarantee senior engineer
 ### 1. Pre-Push Local Suite
 Run `npm test` before committing. All 24 test suites / 64 tests must pass cleanly.
 
-### 2. Gemini Principal Code Reviewer (`.github/workflows/ai-code-review.yml`)
-- Zero-dependency Node.js script (`scripts/gemini-pr-review.mjs`) executing on every PR event (`opened`, `reopened`, `ready_for_review`, `synchronize`).
-- **Dynamic Model Discovery**: Queries Google AI Studio's Model API (`https://generativelanguage.googleapis.com/v1beta/models`) to automatically detect active models (`gemini-flash-lite-latest`, `gemini-2.0-flash`, `gemini-2.5-flash`), with 15-second request timeouts and fallback resilience.
-- **Strict Invariant Audits**:
-  - `Anti-AI-slop`: Enforces direct, natural copy (<950 characters single-bubble limit) and rejects em-dashes or decorative punctuation.
-  - `Concurrency & CAS`: Verifies atomic Compare-And-Swap locks on all state transitions (reminders, choices).
-  - `Store Parity`: Asserts that `InMemoryStore` logic in tests is behaviorally identical to Supabase PostgREST queries in production.
-  - `Schema Parity`: Verifies that any database change in `supabase/migrations/` is synchronized in root `schema.sql`.
-
-### 3. NVIDIA Nemotron 3 Ultra 550B Deep Reasoning Auditor (`.github/workflows/ai-code-review.yml`)
-- High-capacity reasoning auditor (`scripts/nemotron-pr-review.mjs`) running on NVIDIA's OpenAI-compatible NIM endpoint (`https://integrate.api.nvidia.com/v1`).
+### 2. NVIDIA Nemotron 3 Ultra 550B Deep Reasoning Auditor (`.github/workflows/ai-code-review.yml`)
+- High-capacity reasoning auditor (`scripts/nemotron-pr-review.mjs`) running on same-repository, non-bot pull requests via NVIDIA's OpenAI-compatible NIM endpoint (`https://integrate.api.nvidia.com/v1`), with OpenRouter, Groq, and SambaNova fallbacks.
 - Leverages the **550-billion-parameter MoE architecture** (with 55B active parameters per token, Mamba-2 state space, and NVFP4 quantization) and native chain-of-thought reasoning tokens to detect:
   - Deep concurrency race conditions and non-atomic state updates.
   - Subtly breaking API signature changes and unintended default parameter behaviors.
   - Inconsistencies between test stores and live production database queries.
   - Meta 24-hour window compliance and fail-closed state machines.
+  - `Anti-AI-slop`, `Concurrency & CAS`, `Store Parity`, and `Schema Parity` invariants.
 
-### 4. Qodo PR-Agent (`.github/workflows/pr-agent.yml` & `.pr_agent.toml`)
+### 3. Qodo PR-Agent (`.github/workflows/pr-agent.yml` & `.pr_agent.toml`)
 - Open-source PR review and conversational review bot (`qodo-ai/pr-agent@main`).
 - Automatically analyzes code changes on pull request creation and responds to interactive PR commands in comments:
   - `/review`: Request an on-demand code review.
