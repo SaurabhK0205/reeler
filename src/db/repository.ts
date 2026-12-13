@@ -5409,4 +5409,361 @@ export class Repository {
       Repository.senderTimezones.delete(trimmed);
     }
   }
+
+  /**
+   * Persists an incoming verified Meta webhook event to durable storage before acknowledgment.
+   * Duplicate `eventKey` deliveries are idempotently ignored (`inserted: false`).
+   */
+  static async enqueueWebhookEvent(input: {
+    eventKey: string;
+    objectType: string;
+    senderId?: string | null;
+    messageId?: string | null;
+    payload: unknown;
+  }): Promise<{ inserted: boolean; record: WebhookEventRecord }> {
+    const now = new Date().toISOString();
+    const cleanKey = String(input.eventKey || '').trim();
+    if (!cleanKey) {
+      throw new Error('Cannot enqueue webhook event without an eventKey');
+    }
+
+    if (!isSupabaseConfigured()) {
+      for (const existing of memoryStore.webhookEvents.values()) {
+        if (existing.event_key === cleanKey) {
+          return { inserted: false, record: { ...existing } };
+        }
+      }
+      const record: WebhookEventRecord = {
+        id: randomUUID(),
+        event_key: cleanKey,
+        object_type: input.objectType,
+        sender_id: input.senderId ?? null,
+        message_id: input.messageId ?? null,
+        payload: input.payload,
+        status: 'pending',
+        attempts: 0,
+        next_attempt_at: now,
+        claimed_at: null,
+        claim_expires_at: null,
+        claim_token: null,
+        last_error: null,
+        processed_at: null,
+        created_at: now,
+        updated_at: now,
+      };
+      memoryStore.webhookEvents.set(record.id, record);
+      return { inserted: true, record: { ...record } };
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('webhook_events')
+      .upsert(
+        {
+          event_key: cleanKey,
+          object_type: input.objectType,
+          sender_id: input.senderId ?? null,
+          message_id: input.messageId ?? null,
+          payload: input.payload,
+          status: 'pending',
+          attempts: 0,
+          next_attempt_at: now,
+          updated_at: now,
+        },
+        { onConflict: 'event_key', ignoreDuplicates: true }
+      )
+      .select('*');
+
+    if (error) {
+      throw new Error(`Failed to persist webhook event: ${error.message}`);
+    }
+
+    if (Array.isArray(data) && data.length > 0) {
+      return { inserted: true, record: data[0] as WebhookEventRecord };
+    }
+
+    const { data: existing, error: fetchErr } = await supabase
+      .from('webhook_events')
+      .select('*')
+      .eq('event_key', cleanKey)
+      .maybeSingle();
+
+    if (fetchErr || !existing) {
+      throw new Error(`Failed to reload existing duplicate webhook event: ${fetchErr?.message || 'not found'}`);
+    }
+    return { inserted: false, record: existing as WebhookEventRecord };
+  }
+
+  /**
+   * Atomically claims due pending, failed, or lease-expired webhook events for processing.
+   */
+  static async claimPendingWebhookEvents(
+    limit = 10,
+    leaseSeconds = 120
+  ): Promise<WebhookEventRecord[]> {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const leaseExpiresIso = new Date(nowMs + Math.max(10, leaseSeconds) * 1000).toISOString();
+    const claimableStatuses: WebhookEventStatus[] = ['pending', 'failed', 'processing'];
+
+    if (!isSupabaseConfigured()) {
+      const candidates = Array.from(memoryStore.webhookEvents.values())
+        .filter((e) => {
+          if (!claimableStatuses.includes(e.status)) return false;
+          if (e.next_attempt_at > nowIso) return false;
+          if (e.claim_expires_at && e.claim_expires_at > nowIso) return false;
+          return true;
+        })
+        .sort((a, b) => a.created_at.localeCompare(b.created_at))
+        .slice(0, limit);
+
+      const claimed: WebhookEventRecord[] = [];
+      for (const evt of candidates) {
+        const claimToken = randomUUID();
+        evt.status = 'processing';
+        evt.attempts = (evt.attempts || 0) + 1;
+        evt.claimed_at = nowIso;
+        evt.claim_expires_at = leaseExpiresIso;
+        evt.claim_token = claimToken;
+        evt.updated_at = nowIso;
+        claimed.push({ ...evt });
+      }
+      return claimed;
+    }
+
+    const supabase = getSupabase();
+    const { data: candidates, error: listErr } = await supabase
+      .from('webhook_events')
+      .select('id, attempts')
+      .in('status', claimableStatuses)
+      .lte('next_attempt_at', nowIso)
+      .or(`claim_expires_at.is.null,claim_expires_at.lte.${nowIso}`)
+      .order('created_at', { ascending: true })
+      .limit(limit);
+
+    if (listErr) {
+      throw new Error(`Failed to query pending webhook events: ${listErr.message}`);
+    }
+
+    const claimed: WebhookEventRecord[] = [];
+    for (const candidate of candidates || []) {
+      const claimToken = randomUUID();
+      const nextAttempts = ((candidate as { attempts?: number }).attempts || 0) + 1;
+      const { data: updated, error: claimErr } = await supabase
+        .from('webhook_events')
+        .update({
+          status: 'processing',
+          attempts: nextAttempts,
+          claimed_at: nowIso,
+          claim_expires_at: leaseExpiresIso,
+          claim_token: claimToken,
+          updated_at: nowIso,
+        })
+        .eq('id', (candidate as { id: string }).id)
+        .in('status', claimableStatuses)
+        .or(`claim_expires_at.is.null,claim_expires_at.lte.${nowIso}`)
+        .select('*');
+
+      if (!claimErr && Array.isArray(updated) && updated.length > 0) {
+        claimed.push(updated[0] as WebhookEventRecord);
+      }
+    }
+    return claimed;
+  }
+
+  /**
+   * Marks a claimed webhook event as processed.
+   */
+  static async markWebhookEventProcessed(id: string, claimToken: string): Promise<boolean> {
+    const now = new Date().toISOString();
+    if (!isSupabaseConfigured()) {
+      const evt = memoryStore.webhookEvents.get(id);
+      if (!evt || evt.claim_token !== claimToken) return false;
+      evt.status = 'processed';
+      evt.processed_at = now;
+      evt.claim_token = null;
+      evt.claimed_at = null;
+      evt.claim_expires_at = null;
+      evt.last_error = null;
+      evt.updated_at = now;
+      return true;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('webhook_events')
+      .update({
+        status: 'processed',
+        processed_at: now,
+        claim_token: null,
+        claimed_at: null,
+        claim_expires_at: null,
+        last_error: null,
+        updated_at: now,
+      })
+      .eq('id', id)
+      .eq('claim_token', claimToken)
+      .select('id');
+
+    if (error) {
+      throw new Error(`Failed to mark webhook event processed: ${error.message}`);
+    }
+    return Array.isArray(data) && data.length > 0;
+  }
+
+  /**
+   * Marks a claimed webhook event as failed with exponential backoff, or dead_letter once maxAttempts is reached.
+   */
+  static async markWebhookEventFailed(
+    id: string,
+    claimToken: string,
+    errorMessage: string,
+    options?: { maxAttempts?: number; baseRetryDelayMs?: number }
+  ): Promise<'retry_scheduled' | 'dead_letter' | 'not_owner'> {
+    const maxAttempts = options?.maxAttempts ?? 5;
+    const baseDelayMs = options?.baseRetryDelayMs ?? 15_000;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const sanitizedError = String(errorMessage || 'Unknown error').slice(0, 500);
+
+    if (!isSupabaseConfigured()) {
+      const evt = memoryStore.webhookEvents.get(id);
+      if (!evt || evt.claim_token !== claimToken) return 'not_owner';
+      const isDeadLetter = (evt.attempts || 1) >= maxAttempts;
+      evt.status = isDeadLetter ? 'dead_letter' : 'failed';
+      evt.last_error = sanitizedError;
+      evt.claim_token = null;
+      evt.claimed_at = null;
+      evt.claim_expires_at = null;
+      evt.updated_at = nowIso;
+      if (isDeadLetter) {
+        evt.processed_at = nowIso;
+      } else {
+        const delayMs = Math.min(3600_000, baseDelayMs * Math.pow(2, Math.max(0, (evt.attempts || 1) - 1)));
+        evt.next_attempt_at = new Date(nowMs + delayMs).toISOString();
+      }
+      return isDeadLetter ? 'dead_letter' : 'retry_scheduled';
+    }
+
+    const supabase = getSupabase();
+    const { data: current, error: fetchErr } = await supabase
+      .from('webhook_events')
+      .select('attempts, claim_token')
+      .eq('id', id)
+      .maybeSingle();
+    if (fetchErr) {
+      throw new Error(`Failed to read webhook event for failure update: ${fetchErr.message}`);
+    }
+    if (!current || (current as { claim_token?: string | null }).claim_token !== claimToken) {
+      return 'not_owner';
+    }
+
+    const attempts = (current as { attempts?: number }).attempts || 1;
+    const isDeadLetter = attempts >= maxAttempts;
+    const delayMs = Math.min(3600_000, baseDelayMs * Math.pow(2, Math.max(0, attempts - 1)));
+    const nextAttemptAt = new Date(nowMs + delayMs).toISOString();
+
+    const { data, error } = await supabase
+      .from('webhook_events')
+      .update({
+        status: isDeadLetter ? 'dead_letter' : 'failed',
+        last_error: sanitizedError,
+        claim_token: null,
+        claimed_at: null,
+        claim_expires_at: null,
+        next_attempt_at: isDeadLetter ? nowIso : nextAttemptAt,
+        processed_at: isDeadLetter ? nowIso : null,
+        updated_at: nowIso,
+      })
+      .eq('id', id)
+      .eq('claim_token', claimToken)
+      .select('id');
+
+    if (error) {
+      throw new Error(`Failed to update failed webhook event: ${error.message}`);
+    }
+    if (!Array.isArray(data) || data.length === 0) return 'not_owner';
+    return isDeadLetter ? 'dead_letter' : 'retry_scheduled';
+  }
+
+  /**
+   * Deletes old processed/dead-letter webhook records past the retention window.
+   */
+  static async cleanupProcessedWebhookEvents(
+    retentionMs = 7 * 24 * 60 * 60 * 1000
+  ): Promise<number> {
+    const cutoffIso = new Date(Date.now() - Math.max(60_000, retentionMs)).toISOString();
+    if (!isSupabaseConfigured()) {
+      let deleted = 0;
+      for (const [id, evt] of memoryStore.webhookEvents.entries()) {
+        if (
+          (evt.status === 'processed' || evt.status === 'dead_letter') &&
+          evt.processed_at &&
+          evt.processed_at < cutoffIso
+        ) {
+          memoryStore.webhookEvents.delete(id);
+          deleted++;
+        }
+      }
+      return deleted;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('webhook_events')
+      .delete()
+      .in('status', ['processed', 'dead_letter'])
+      .lt('processed_at', cutoffIso)
+      .select('id');
+
+    if (error) {
+      throw new Error(`Failed to clean up processed webhook events: ${error.message}`);
+    }
+    return data?.length || 0;
+  }
+
+  /**
+   * Returns aggregate webhook inbox counts for health/observability endpoints.
+   */
+  static async getWebhookInboxStats(): Promise<{
+    pending: number;
+    processing: number;
+    failed: number;
+    deadLetter: number;
+    processed: number;
+  }> {
+    if (!isSupabaseConfigured()) {
+      const counts = { pending: 0, processing: 0, failed: 0, deadLetter: 0, processed: 0 };
+      for (const evt of memoryStore.webhookEvents.values()) {
+        if (evt.status === 'pending') counts.pending++;
+        else if (evt.status === 'processing') counts.processing++;
+        else if (evt.status === 'failed') counts.failed++;
+        else if (evt.status === 'dead_letter') counts.deadLetter++;
+        else if (evt.status === 'processed') counts.processed++;
+      }
+      return counts;
+    }
+
+    const supabase = getSupabase();
+    const statuses: Array<{ status: WebhookEventStatus; key: 'pending' | 'processing' | 'failed' | 'deadLetter' | 'processed' }> = [
+      { status: 'pending', key: 'pending' },
+      { status: 'processing', key: 'processing' },
+      { status: 'failed', key: 'failed' },
+      { status: 'dead_letter', key: 'deadLetter' },
+      { status: 'processed', key: 'processed' },
+    ];
+    const counts = { pending: 0, processing: 0, failed: 0, deadLetter: 0, processed: 0 };
+    await Promise.all(
+      statuses.map(async ({ status, key }) => {
+        const { count, error } = await supabase
+          .from('webhook_events')
+          .select('*', { count: 'exact', head: true })
+          .eq('status', status);
+        if (!error && typeof count === 'number') {
+          counts[key] = count;
+        }
+      })
+    );
+    return counts;
+  }
 }
