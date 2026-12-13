@@ -267,7 +267,16 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, re
   }
 
   if (!verification.valid || !verification.vaultKey) {
-    await recordOtpFailureDurable(ip);
+    try {
+      await recordOtpFailureDurable(ip);
+    } catch (err: any) {
+      console.error('[Auth] Failed to persist OTP failure attempt:', err?.message || err);
+      res.status(503).json({
+        error: 'AUTH_UNAVAILABLE',
+        message: 'Authentication service temporarily unavailable. Please try again.',
+      });
+      return;
+    }
     res.status(400).json({
       error: 'INVALID_OR_EXPIRED_CODE',
       message: 'This 6-digit code is invalid, expired, or already used (codes are single-use). Send "code" to @er_reel_er on Instagram for a fresh code.',
@@ -297,20 +306,28 @@ apiRouter.post('/auth/otp/request', otpRequestRateLimiter, async (req: Request, 
     return;
   }
 
-  const result = await requestOtpForUsername(
-    req.body.username,
-    (recipientId, text) => metaBotService.sendDirectMessage(recipientId, text),
-    metaBotService.adminUserId
-  );
+  try {
+    const result = await requestOtpForUsername(
+      req.body.username,
+      (recipientId, text) => metaBotService.sendDirectMessage(recipientId, text),
+      metaBotService.adminUserId
+    );
 
-  const httpStatus = result.success
-    ? 200
-    : result.code === 'DELIVERY_FAILED'
-      ? 502
-      : result.code === 'OTP_CAPACITY_REACHED'
-        ? 503
-        : 200;
-  res.status(httpStatus).json(result);
+    const httpStatus = result.success
+      ? 200
+      : result.code === 'DELIVERY_FAILED'
+        ? 502
+        : result.code === 'OTP_CAPACITY_REACHED'
+          ? 503
+          : 200;
+    res.status(httpStatus).json(result);
+  } catch (err: any) {
+    console.error('[Auth] Failed to process OTP request:', err?.message || err);
+    res.status(503).json({
+      error: 'AUTH_UNAVAILABLE',
+      message: 'Authentication service temporarily unavailable. Please try again.',
+    });
+  }
 });
 
 /**

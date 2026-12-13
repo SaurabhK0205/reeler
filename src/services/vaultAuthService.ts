@@ -208,12 +208,29 @@ export async function createOtpDurable(
   const nowIso = new Date().toISOString();
   await supabase.from('vault_otps').delete().lte('expires_at', nowIso);
 
-  const { data: existingRow } = await supabase
+  const { data: existingRow, error: lookupErr } = await supabase
     .from('vault_otps')
     .select('code_hash, principal_key, role, sender_id, expires_at')
     .eq('principal_key', principalKey)
     .gt('expires_at', nowIso)
     .maybeSingle();
+
+  if (lookupErr) {
+    throw new Error(`Failed to inspect existing durable OTP: ${lookupErr.message}`);
+  }
+
+  if (!existingRow) {
+    const { count, error: countErr } = await supabase
+      .from('vault_otps')
+      .select('*', { count: 'exact', head: true })
+      .gt('expires_at', nowIso);
+    if (countErr) {
+      throw new Error(`Failed to inspect durable OTP capacity: ${countErr.message}`);
+    }
+    if ((count || 0) >= MAX_PENDING_OTPS) {
+      throw new OtpCapacityError();
+    }
+  }
 
   const previousSnapshot: DurableOtpRollbackSnapshot | null = existingRow
     ? {
@@ -280,7 +297,17 @@ export async function rollbackOtpDurable(
 
   const supabase = getSupabase();
   const codeHash = hashOtpCode(code);
-  await supabase.from('vault_otps').delete().eq('code_hash', codeHash).eq('principal_key', principalKey);
+  const { data: deletedRows, error: delErr } = await supabase
+    .from('vault_otps')
+    .delete()
+    .eq('code_hash', codeHash)
+    .eq('principal_key', principalKey)
+    .select('code_hash');
+
+  if (delErr || !Array.isArray(deletedRows) || deletedRows.length === 0) {
+    // A newer OTP already superseded this failed attempt; do not overwrite it.
+    return;
+  }
 
   if (previousSnapshot && Date.parse(previousSnapshot.expiresAtIso) > Date.now()) {
     await supabase.from('vault_otps').upsert(
@@ -353,8 +380,30 @@ export async function isOtpActiveDurable(code: string): Promise<boolean> {
     .eq('code_hash', hashOtpCode(trimmed))
     .gt('expires_at', new Date().toISOString())
     .maybeSingle();
-  if (error) return false;
+  if (error) {
+    throw new Error(`Failed to verify durable OTP status: ${error.message}`);
+  }
   return Boolean(data);
+}
+
+/**
+ * Deletes any active OTPs bound to a sender (e.g., on user data deletion).
+ */
+export async function clearOtpsForSender(senderId: string): Promise<void> {
+  const trimmed = String(senderId || '').trim();
+  if (!trimmed) return;
+  const principalKey = `user:${trimmed}`;
+  const existing = principalToOtp.get(principalKey);
+  if (existing) {
+    pendingOtps.delete(existing);
+    principalToOtp.delete(principalKey);
+  }
+  if (!isSupabaseConfigured()) return;
+  const supabase = getSupabase();
+  const { error } = await supabase.from('vault_otps').delete().eq('principal_key', principalKey);
+  if (error) {
+    throw new Error(`Failed to delete durable OTPs for sender: ${error.message}`);
+  }
 }
 
 /**
@@ -436,11 +485,12 @@ export function otpVerifyRateLimiter(req: Request, res: Response, next: NextFunc
 
   const bucketKey = `otp_verify:${ip}`;
   const supabase = getSupabase();
+  // Atomically reserve an attempt slot before calling next() so concurrent guesses cannot bypass the cap
   supabase
-    .from('vault_rate_limits')
-    .select('attempt_count, reset_at')
-    .eq('bucket_key', bucketKey)
-    .maybeSingle()
+    .rpc('record_rate_limit_attempt', {
+      p_bucket_key: bucketKey,
+      p_window_seconds: Math.round(OTP_RATE_LIMIT_WINDOW_MS / 1000),
+    })
     .then(({ data, error }) => {
       if (error) {
         console.error('[VaultAuth] Failed to check durable OTP rate limit:', error.message);
@@ -450,10 +500,11 @@ export function otpVerifyRateLimiter(req: Request, res: Response, next: NextFunc
         });
         return;
       }
-      if (data) {
-        const resetMs = Date.parse((data as { reset_at: string }).reset_at);
-        const count = (data as { attempt_count: number }).attempt_count || 0;
-        if (Number.isFinite(resetMs) && resetMs > Date.now() && count >= MAX_OTP_VERIFY_ATTEMPTS) {
+      const row = Array.isArray(data) ? data[0] : data;
+      if (row) {
+        const resetMs = Date.parse((row as { reset_at: string }).reset_at);
+        const count = (row as { attempt_count: number }).attempt_count || 0;
+        if (Number.isFinite(resetMs) && resetMs > Date.now() && count > MAX_OTP_VERIFY_ATTEMPTS) {
           const retryAfterSec = Math.max(1, Math.ceil((resetMs - Date.now()) / 1000));
           setResponseHeader(res, 'Retry-After', String(retryAfterSec));
           res.status(429).json({
@@ -499,7 +550,7 @@ export async function recordOtpFailureDurable(ip: string): Promise<void> {
     p_window_seconds: Math.round(OTP_RATE_LIMIT_WINDOW_MS / 1000),
   });
   if (error) {
-    console.error('[VaultAuth] Failed to persist OTP failure attempt:', error.message);
+    throw new Error(`Failed to persist OTP failure attempt: ${error.message}`);
   }
 }
 

@@ -151,7 +151,7 @@ export class ReminderWorker {
     const config = loadConfig();
     const hasScraperAuth = config.instagram.isConfigured && Boolean(config.instagram.adminUsername);
     const hasMetaBotAuth = this.metaBot.isConfigured;
-    const hasInboxBacking = isSupabaseConfigured() || hasMetaBotAuth;
+    const hasInboxBacking = (isSupabaseConfigured() && hasMetaBotAuth) || hasMetaBotAuth;
 
     if (!hasScraperAuth && !hasMetaBotAuth && !hasInboxBacking) {
       console.log('[ReminderWorker] No worker responsibilities configured; background loops idle.');

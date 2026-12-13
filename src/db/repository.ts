@@ -17,7 +17,12 @@ import { isPlaceholderCreator } from '../utils/reelMessages.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { resolveTimeZone } from '../utils/timezone.ts';
 import { getSupabase, isSupabaseConfigured } from './client.ts';
-import { revokeTokensForSender, revokeTokensForSenderDurable, clearTokenRevocationsForTesting } from '../services/vaultAuthService.ts';
+import {
+  revokeTokensForSender,
+  revokeTokensForSenderDurable,
+  clearOtpsForSender,
+  clearTokenRevocationsForTesting,
+} from '../services/vaultAuthService.ts';
 
 /**
  * Error thrown when a different Instagram sender attempts to schedule or overwrite
@@ -5420,9 +5425,10 @@ export class Repository {
     const currentActive = (Repository.activeSenderDeletions.get(trimmed) || 0) + 1;
     Repository.activeSenderDeletions.set(trimmed, currentActive);
     Repository.recordSenderDeletion(trimmed);
-    await revokeTokensForSenderDurable(trimmed);
 
     try {
+      await revokeTokensForSenderDurable(trimmed);
+      await clearOtpsForSender(trimmed);
       await Promise.all([
         Repository.waitForInFlightPreferenceWrites(trimmed),
         Repository.waitForInFlightReelWrites(trimmed),
@@ -5805,7 +5811,10 @@ export class Repository {
     }
 
     const cpCutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const nowIso = new Date().toISOString();
     await supabase.from('webhook_operation_checkpoints').delete().lt('created_at', cpCutoffIso);
+    await supabase.from('vault_rate_limits').delete().lte('reset_at', nowIso);
+    await supabase.from('vault_otps').delete().lte('expires_at', nowIso);
     return data?.length || 0;
   }
 

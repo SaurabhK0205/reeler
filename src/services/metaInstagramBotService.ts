@@ -1144,7 +1144,7 @@ export class MetaInstagramBotService {
     attempt: number = 0,
     existingOpId?: string,
     retryState: WebhookRetryState = {},
-    options?: { persistInInboxMode?: boolean }
+    options?: { persistInInboxMode?: boolean; fallbackOpId?: string }
   ): Promise<void> {
     let reelUrl: string | null = null;
     let attachmentType: string | null = null;
@@ -1228,7 +1228,11 @@ export class MetaInstagramBotService {
     const combinedText = reelUrl ? `${reelUrl} ${text}`.trim() : text;
     // Use Meta's mid when supplied; for mid-less events, assign a unique per-received-event opId
     // so internal retries still retain an isolated mutation and pending-reply checkpoint.
-    const opId = existingOpId || this.normalizeWebhookMid(rawMid) || `event_${crypto.randomUUID()}`;
+    const opId =
+      existingOpId ||
+      this.normalizeWebhookMid(rawMid) ||
+      options?.fallbackOpId ||
+      `event_${crypto.randomUUID()}`;
 
     if (!combinedText && !hasShareAttachment && !this.pendingRepliesByMid.has(opId)) return;
     if (!this.claimWebhookMid(opId)) {
@@ -1241,7 +1245,9 @@ export class MetaInstagramBotService {
 
     try {
       // Load durable business-operation checkpoint (survives restarts and multi-instance claims)
-      const durableCheckpoint = await Repository.getWebhookOperationCheckpoint(opId).catch(() => null);
+      const durableCheckpoint = persistInInboxMode
+        ? await Repository.getWebhookOperationCheckpoint(opId)
+        : await Repository.getWebhookOperationCheckpoint(opId).catch(() => null);
 
       // Hydrate pending reply context from durable checkpoint if process-local map lacks it
       let pending = this.pendingRepliesByMid.get(opId);
@@ -1290,15 +1296,34 @@ export class MetaInstagramBotService {
             remaining.push(msg);
             continue;
           }
-          const ok = await this.sendDirectMessage(pending.recipientId, msg);
-          if (!ok) {
-            failed = true;
-            remaining.push(msg);
+          const hasCustomWrapper =
+            this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
+          if (hasCustomWrapper) {
+            let ok = false;
+            try {
+              ok = await this.sendDirectMessage(pending.recipientId, msg);
+            } catch {
+              ok = false;
+            }
+            if (!ok) {
+              failed = true;
+              remaining.push(msg);
+            }
+          } else {
+            const result = await this.sendDirectMessageWithResult(pending.recipientId, msg);
+            if (!result.delivered && !result.ambiguous) {
+              failed = true;
+              remaining.push(msg);
+            }
           }
         }
         if (!failed) {
           this.markWebhookMidCompleted(opId);
-          await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
+          if (persistInInboxMode) {
+            await Repository.clearWebhookOperationPendingReplies(opId);
+          } else {
+            await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
+          }
         } else {
           const pendingPayload = {
             recipientId: pending.recipientId,
@@ -1319,8 +1344,15 @@ export class MetaInstagramBotService {
             pending.isStatusReply,
             pending.expectedNextReminderAt
           );
-          await Repository.saveWebhookOperationPendingReplies(opId, senderId, pendingPayload).catch(() => {});
+          if (!pending.otpCode) {
+            if (persistInInboxMode) {
+              await Repository.saveWebhookOperationPendingReplies(opId, senderId, pendingPayload);
+            } else {
+              await Repository.saveWebhookOperationPendingReplies(opId, senderId, pendingPayload).catch(() => {});
+            }
+          }
           shouldScheduleRetry = true;
+          deferredFailureError = new Error(`Pending webhook reply delivery failed for ${opId}`);
         }
         return;
       }
@@ -1357,15 +1389,24 @@ export class MetaInstagramBotService {
         attachmentThumbnailUrl
       );
 
-      if (delivery.stateMutated) {
+      // Never persist plaintext OTPs in webhook_operation_checkpoints
+      if (delivery.stateMutated && !delivery.issuedOtpCode) {
         this.markWebhookMutationCommitted(opId);
-        await Repository.markWebhookOperationMutationCommitted(opId, senderId).catch(() => {});
+        if (persistInInboxMode) {
+          await Repository.markWebhookOperationMutationCommitted(opId, senderId);
+        } else {
+          await Repository.markWebhookOperationMutationCommitted(opId, senderId).catch(() => {});
+        }
       }
 
       if (!delivery.anyDeliveryFailed) {
         if (!delivery.isDeferredReply) {
           this.markWebhookMidCompleted(opId);
-          await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
+          if (persistInInboxMode) {
+            await Repository.clearWebhookOperationPendingReplies(opId);
+          } else {
+            await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
+          }
         }
       } else {
         if (delivery.stateMutated && delivery.unsentMessages.length > 0) {
@@ -1376,7 +1417,6 @@ export class MetaInstagramBotService {
           const pendingPayload = {
             recipientId: senderId,
             messages: delivery.unsentMessages,
-            otpCode: delivery.issuedOtpCode,
             targetReelId: delivery.retryState.pinnedDurationTargetReel?.id,
             expectedAwaitingUntil: isStatusReply ? null : delivery.retryState.expectedAwaitingReminderChoiceUntil,
             isStatusReply,
@@ -1392,7 +1432,13 @@ export class MetaInstagramBotService {
             isStatusReply,
             delivery.retryState.expectedNextReminderAt
           );
-          await Repository.saveWebhookOperationPendingReplies(opId, senderId, pendingPayload).catch(() => {});
+          if (!delivery.issuedOtpCode) {
+            if (persistInInboxMode) {
+              await Repository.saveWebhookOperationPendingReplies(opId, senderId, pendingPayload);
+            } else {
+              await Repository.saveWebhookOperationPendingReplies(opId, senderId, pendingPayload).catch(() => {});
+            }
+          }
         }
         // The route already returned 200 EVENT_RECEIVED before dispatch, so Meta will not redeliver
         // this event; schedule a bounded internal retry preserving the opId and mutation checkpoint.
@@ -1562,7 +1608,10 @@ export class MetaInstagramBotService {
         if (!evt || !evt.claim_token) break;
         const startMs = Date.now();
         try {
-          await this.handleWebhookPayload(evt.payload, { throwOnRetryableFailure: true });
+          await this.handleWebhookPayload(evt.payload, {
+            throwOnRetryableFailure: true,
+            fallbackOpIdPrefix: `inbox:${evt.id}`,
+          });
           await Repository.markWebhookEventProcessed(evt.id, evt.claim_token);
           processed++;
           console.log(
@@ -1616,8 +1665,12 @@ export class MetaInstagramBotService {
   /**
    * Handles incoming webhook event payload from Meta Graph API
    */
-  async handleWebhookPayload(body: any, options?: { throwOnRetryableFailure?: boolean }): Promise<void> {
+  async handleWebhookPayload(
+    body: any,
+    options?: { throwOnRetryableFailure?: boolean; fallbackOpIdPrefix?: string }
+  ): Promise<void> {
     const persistInInboxMode = Boolean(options?.throwOnRetryableFailure);
+    const fallbackPrefix = options?.fallbackOpIdPrefix;
     if (isHostedOrProductionEnvironment()) {
       const entryCount = Array.isArray(body?.entry) ? body.entry.length : 0;
       console.log(`[MetaIG] Webhook received event object="${body?.object || 'unknown'}" entries=${entryCount}`);
@@ -1651,7 +1704,10 @@ export class MetaInstagramBotService {
             0,
             undefined,
             {},
-            { persistInInboxMode }
+            {
+              persistInInboxMode,
+              fallbackOpId: fallbackPrefix ? `${fallbackPrefix}:m` : undefined,
+            }
           );
         }
 
@@ -1679,7 +1735,10 @@ export class MetaInstagramBotService {
               0,
               undefined,
               {},
-              { persistInInboxMode }
+              {
+                persistInInboxMode,
+                fallbackOpId: fallbackPrefix ? `${fallbackPrefix}:c` : undefined,
+              }
             );
           }
         }

@@ -33,6 +33,39 @@ export interface WebhookEventRecord {
   updated_at: string;
 }
 
+export interface WebhookOperationCheckpoint {
+  op_id: string;
+  sender_id: string;
+  state_mutated: boolean;
+  mutation_committed_at?: string | null;
+  pending_replies?: Record<string, unknown> | null;
+  reply_expires_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VaultOtpRecord {
+  code_hash: string;
+  principal_key: string;
+  role: 'admin' | 'user';
+  sender_id?: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface VaultTokenRevocationRecord {
+  sender_id: string;
+  revoked_at: string;
+  updated_at: string;
+}
+
+export interface VaultRateLimitRecord {
+  bucket_key: string;
+  attempt_count: number;
+  reset_at: string;
+  updated_at: string;
+}
+
 export interface Creator {
   id: string;
   instagram_user_id: string;
