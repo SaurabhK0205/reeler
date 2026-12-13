@@ -786,6 +786,9 @@ export class ReminderWorker {
               const existingCheckpoint = this.deliveredPersistenceCheckpoints.get(suppressionKey);
               if (fallbackUpdated && existingCheckpoint) {
                 existingCheckpoint.expectedNextReminderAt = nextDate;
+                // updateReminderSchedule cleared the DB claim token, so future checkpoint retries
+                // must rely on expectedNextReminderAt rather than the cleared claimToken.
+                existingCheckpoint.claimToken = undefined;
               }
             } catch (fallbackErr: any) {
               console.error(`[ReminderWorker] Fallback schedule update failed for reel ${freshReel.shortcode}:`, fallbackErr.message || fallbackErr);

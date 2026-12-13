@@ -2050,7 +2050,6 @@ export class Repository {
       'idle',
       'scheduled',
       'due',
-      'delivered',
       'retry_scheduled',
       'dispatching',
     ];
@@ -2107,7 +2106,6 @@ export class Repository {
       'idle',
       'scheduled',
       'due',
-      'delivered',
       'retry_scheduled',
       'dispatching',
     ];
