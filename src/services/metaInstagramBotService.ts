@@ -775,12 +775,21 @@ export class MetaInstagramBotService {
     const hasCustomWrapper =
       this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
     if (hasCustomWrapper) {
-      const ok = await this.sendDirectMessage(recipientId, text);
-      if (!ok && delivery) {
-        delivery.anyDeliveryFailed = true;
-        delivery.unsentMessages.push(text);
+      try {
+        const ok = await this.sendDirectMessage(recipientId, text);
+        if (!ok && delivery) {
+          delivery.anyDeliveryFailed = true;
+          delivery.unsentMessages.push(text);
+        }
+        return ok;
+      } catch (err: any) {
+        console.error('[MetaIG] Custom sendDirectMessage wrapper threw:', err?.message || err);
+        if (delivery) {
+          delivery.anyDeliveryFailed = true;
+          delivery.unsentMessages.push(text);
+        }
+        return false;
       }
-      return ok;
     }
 
     const result = await this.sendDirectMessageWithResult(recipientId, text);

@@ -230,16 +230,17 @@ export async function createOtpDurable(
     const code = String(crypto.randomInt(100000, 1000000));
     const codeHash = hashOtpCode(code);
 
-    await supabase.from('vault_otps').delete().eq('principal_key', principalKey);
-
-    const { error } = await supabase.from('vault_otps').insert({
-      code_hash: codeHash,
-      principal_key: principalKey,
-      role: session.role,
-      sender_id: session.senderId ?? null,
-      expires_at: expiresAtIso,
-      created_at: nowIso,
-    });
+    const { error } = await supabase.from('vault_otps').upsert(
+      {
+        code_hash: codeHash,
+        principal_key: principalKey,
+        role: session.role,
+        sender_id: session.senderId ?? null,
+        expires_at: expiresAtIso,
+        created_at: nowIso,
+      },
+      { onConflict: 'principal_key' }
+    );
 
     if (!error) {
       return { code, principalKey, previousSnapshot };

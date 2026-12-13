@@ -129,9 +129,13 @@ export class ReminderWorker {
   }
 
   private trackActiveTask(task: Promise<void>): Promise<void> {
-    const tracked = task.finally(() => {
-      this.activeTasks.delete(tracked);
-    });
+    const tracked = task
+      .catch((err) => {
+        console.error('[ReminderWorker] Unhandled background task error:', err?.message || err);
+      })
+      .finally(() => {
+        this.activeTasks.delete(tracked);
+      });
     this.activeTasks.add(tracked);
     return tracked;
   }
