@@ -660,7 +660,7 @@ test('Security - Meta oEmbed metadata lookup passes token in Authorization Beare
   try {
     globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
       const target = String(url);
-      if (target.includes('graph.facebook.com/v21.0/instagram_oembed')) {
+      if (target.includes('graph.facebook.com/v27.0/instagram_oembed')) {
         seenUrl = target;
         seenAuth = String((init?.headers as Record<string, string> | undefined)?.Authorization || '');
         return new Response(
