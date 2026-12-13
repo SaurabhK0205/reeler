@@ -1,6 +1,8 @@
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { ArchiveImportTimeoutError, Repository, SenderDeletionBarrierError } from '../db/repository.ts';
+import { isSupabaseConfigured } from '../db/client.ts';
 import { ArchiveImportService } from '../services/archiveImportService.ts';
 import { loadConfig } from '../config.ts';
 import { MetaInstagramBotService } from '../services/metaInstagramBotService.ts';
@@ -10,10 +12,13 @@ import { feedMetaCacheControl, isValidShortcode, resolveFeedMediaMetadata } from
 import {
   vaultAuthMiddleware,
   verifyOtp,
+  verifyOtpDurable,
   otpVerifyRateLimiter,
   otpRequestRateLimiter,
   recordOtpFailure,
+  recordOtpFailureDurable,
   resetOtpAttempts,
+  resetOtpAttemptsDurable,
   requestOtpForUsername,
 } from '../services/vaultAuthService.ts';
 import { createRateLimiter, getClientIp, setResponseHeader } from '../middleware/security.ts';
@@ -205,14 +210,60 @@ apiRouter.get('/session', (req: Request, res: Response) => {
   });
 });
 
+const otpVerifyExpressLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => getClientIp(req),
+  validate: false,
+  handler: (_req, res) => {
+    res.status(429).json({
+      error: 'TOO_MANY_ATTEMPTS',
+      message: 'Too many failed code attempts. Please wait 15 minutes before trying again.',
+    });
+  },
+});
+
 /**
  * Verifies a 6-digit login code and returns the user's permanent vault access key.
  */
-apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, (req: Request, res: Response) => {
+apiRouter.use('/auth/otp/verify', otpVerifyExpressLimiter);
+apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, res: Response) => {
   setResponseHeader(res, 'Cache-Control', 'no-store');
   const ip = getClientIp(req);
+  if (!isSupabaseConfigured()) {
+    if (typeof req.body?.code !== 'string' || req.body.code.length > 20) {
+      recordOtpFailure(ip);
+      res.status(400).json({
+        error: 'INVALID_REQUEST',
+        message: 'The code field must be a valid string.',
+      });
+      return;
+    }
+
+    const syncVerification = verifyOtp(req.body.code);
+    if (!syncVerification.valid || !syncVerification.vaultKey) {
+      recordOtpFailure(ip);
+      res.status(400).json({
+        error: 'INVALID_OR_EXPIRED_CODE',
+        message: 'This 6-digit code is invalid, expired, or already used (codes are single-use). Send "code" to @er_reel_er on Instagram for a fresh code.',
+      });
+      return;
+    }
+
+    resetOtpAttempts(ip);
+    res.json({
+      success: true,
+      vaultKey: syncVerification.vaultKey,
+      role: syncVerification.session?.role,
+      senderId: syncVerification.session?.senderId || null,
+    });
+    return;
+  }
+
   if (typeof req.body?.code !== 'string' || req.body.code.length > 20) {
-    recordOtpFailure(ip);
+    await recordOtpFailureDurable(ip);
     res.status(400).json({
       error: 'INVALID_REQUEST',
       message: 'The code field must be a valid string.',
@@ -220,10 +271,29 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, (req: Request, res: Res
     return;
   }
 
-  const verification = verifyOtp(req.body.code);
+  let verification: { valid: boolean; session?: { role: 'admin' | 'user'; senderId?: string }; vaultKey?: string };
+  try {
+    verification = await verifyOtpDurable(req.body.code);
+  } catch (err: any) {
+    console.error('[Auth] Durable OTP verification failed:', err?.message || err);
+    res.status(503).json({
+      error: 'AUTH_UNAVAILABLE',
+      message: 'Authentication service temporarily unavailable. Please try again.',
+    });
+    return;
+  }
 
   if (!verification.valid || !verification.vaultKey) {
-    recordOtpFailure(ip);
+    try {
+      await recordOtpFailureDurable(ip);
+    } catch (err: any) {
+      console.error('[Auth] Failed to persist OTP failure attempt:', err?.message || err);
+      res.status(503).json({
+        error: 'AUTH_UNAVAILABLE',
+        message: 'Authentication service temporarily unavailable. Please try again.',
+      });
+      return;
+    }
     res.status(400).json({
       error: 'INVALID_OR_EXPIRED_CODE',
       message: 'This 6-digit code is invalid, expired, or already used (codes are single-use). Send "code" to @er_reel_er on Instagram for a fresh code.',
@@ -231,7 +301,7 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, (req: Request, res: Res
     return;
   }
 
-  resetOtpAttempts(ip);
+  await resetOtpAttemptsDurable(ip);
   res.json({
     success: true,
     vaultKey: verification.vaultKey,
@@ -253,20 +323,28 @@ apiRouter.post('/auth/otp/request', otpRequestRateLimiter, async (req: Request, 
     return;
   }
 
-  const result = await requestOtpForUsername(
-    req.body.username,
-    (recipientId, text) => metaBotService.sendDirectMessage(recipientId, text),
-    metaBotService.adminUserId
-  );
+  try {
+    const result = await requestOtpForUsername(
+      req.body.username,
+      (recipientId, text) => metaBotService.sendDirectMessage(recipientId, text),
+      metaBotService.adminUserId
+    );
 
-  const httpStatus = result.success
-    ? 200
-    : result.code === 'DELIVERY_FAILED'
-      ? 502
-      : result.code === 'OTP_CAPACITY_REACHED'
-        ? 503
-        : 200;
-  res.status(httpStatus).json(result);
+    const httpStatus = result.success
+      ? 200
+      : result.code === 'DELIVERY_FAILED'
+        ? 502
+        : result.code === 'OTP_CAPACITY_REACHED'
+          ? 503
+          : 200;
+    res.status(httpStatus).json(result);
+  } catch (err: any) {
+    console.error('[Auth] Failed to process OTP request:', err?.message || err);
+    res.status(503).json({
+      error: 'AUTH_UNAVAILABLE',
+      message: 'Authentication service temporarily unavailable. Please try again.',
+    });
+  }
 });
 
 /**

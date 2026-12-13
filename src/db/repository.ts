@@ -17,7 +17,12 @@ import { isPlaceholderCreator } from '../utils/reelMessages.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { resolveTimeZone } from '../utils/timezone.ts';
 import { getSupabase, isSupabaseConfigured } from './client.ts';
-import { revokeTokensForSender, clearTokenRevocationsForTesting } from '../services/vaultAuthService.ts';
+import {
+  revokeTokensForSender,
+  revokeTokensForSenderDurable,
+  clearOtpsForSender,
+  clearTokenRevocationsForTesting,
+} from '../services/vaultAuthService.ts';
 
 /**
  * Error thrown when a different Instagram sender attempts to schedule or overwrite
@@ -137,11 +142,31 @@ export function shouldBackfillSavedAt(
 }
 
 // In-Memory store for offline/demo/development fallback
+export interface WebhookOperationCheckpointRecord {
+  op_id: string;
+  sender_id: string;
+  state_mutated: boolean;
+  mutation_committed_at?: string | null;
+  pending_replies?: {
+    recipientId: string;
+    messages: string[];
+    otpCode?: string;
+    targetReelId?: string;
+    expectedAwaitingUntil?: string | null;
+    isStatusReply?: boolean;
+    expectedNextReminderAt?: string | null;
+  } | null;
+  reply_expires_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 class InMemoryStore {
   creators: Map<string, Creator> = new Map();
   reels: Map<string, SavedReel> = new Map();
   latestAdditionReelIdBySender: Map<string, string> = new Map();
   webhookEvents: Map<string, WebhookEventRecord> = new Map();
+  webhookOperationCheckpoints: Map<string, WebhookOperationCheckpointRecord> = new Map();
 
   async upsertCreator(data: {
     instagram_user_id: string;
@@ -2162,35 +2187,11 @@ export class Repository {
     }
 
     const supabase = getSupabase();
-    const { data: current, error: fetchErr } = await supabase
-      .from('saved_reels')
-      .select('reminder_attempt_count')
-      .eq('id', id)
-      .maybeSingle();
-    if (fetchErr) {
-      throw new Error(`Failed to inspect reminder claim state: ${fetchErr.message}`);
-    }
-    if (!current) {
-      return { claimed: false };
-    }
-
-    const nextAttemptCount = ((current as { reminder_attempt_count?: number }).reminder_attempt_count || 0) + 1;
-    const { data, error } = await supabase
-      .from('saved_reels')
-      .update({
-        reminder_delivery_status: 'dispatching',
-        reminder_claim_token: claimToken,
-        reminder_claimed_at: claimedAt,
-        reminder_claim_expires_at: claimExpiresAt,
-        reminder_attempt_count: nextAttemptCount,
-        updated_at: claimedAt,
-      })
-      .eq('id', id)
-      .eq('watch_status', 'watch_later')
-      .eq('next_reminder_at', expectedNextReminderAt)
-      .in('reminder_delivery_status', claimableStatuses)
-      .or(`reminder_claim_expires_at.is.null,reminder_claim_expires_at.lte.${claimedAt}`)
-      .select('*, creator:creators(*)');
+    const { data, error } = await supabase.rpc('claim_due_reminder', {
+      p_reel_id: id,
+      p_expected_next_reminder_at: expectedNextReminderAt,
+      p_lease_seconds: Math.max(0.01, leaseSeconds),
+    });
 
     if (error) {
       throw new Error(`Failed to claim due reminder: ${error.message}`);
@@ -2200,10 +2201,22 @@ export class Repository {
       return { claimed: false };
     }
 
+    const claimedReel = data[0] as SavedReel;
+    if (claimedReel.creator_id) {
+      const { data: creator } = await supabase
+        .from('creators')
+        .select('*')
+        .eq('id', claimedReel.creator_id)
+        .maybeSingle();
+      if (creator) {
+        claimedReel.creator = creator as Creator;
+      }
+    }
+
     return {
       claimed: true,
-      claimToken,
-      reel: data[0] as SavedReel,
+      claimToken: claimedReel.reminder_claim_token || undefined,
+      reel: claimedReel,
     };
   }
 
@@ -4591,6 +4604,7 @@ export class Repository {
       memoryStore.reels.clear();
       memoryStore.latestAdditionReelIdBySender.clear();
       memoryStore.webhookEvents.clear();
+      memoryStore.webhookOperationCheckpoints.clear();
     }
   }
 
@@ -5411,9 +5425,10 @@ export class Repository {
     const currentActive = (Repository.activeSenderDeletions.get(trimmed) || 0) + 1;
     Repository.activeSenderDeletions.set(trimmed, currentActive);
     Repository.recordSenderDeletion(trimmed);
-    revokeTokensForSender(trimmed);
 
     try {
+      await revokeTokensForSenderDurable(trimmed);
+      await clearOtpsForSender(trimmed);
       await Promise.all([
         Repository.waitForInFlightPreferenceWrites(trimmed),
         Repository.waitForInFlightReelWrites(trimmed),
@@ -5435,6 +5450,11 @@ export class Repository {
         for (const [id, evt] of memoryStore.webhookEvents.entries()) {
           if (evt.sender_id === trimmed) {
             memoryStore.webhookEvents.delete(id);
+          }
+        }
+        for (const [opId, cp] of memoryStore.webhookOperationCheckpoints.entries()) {
+          if (cp.sender_id === trimmed) {
+            memoryStore.webhookOperationCheckpoints.delete(opId);
           }
         }
         return count;
@@ -5473,6 +5493,15 @@ export class Repository {
 
       if (webhookDelErr) {
         throw new Error(`Failed to delete webhook events for sender ${trimmed}: ${webhookDelErr.message}`);
+      }
+
+      const { error: cpDelErr } = await supabase
+        .from('webhook_operation_checkpoints')
+        .delete()
+        .eq('sender_id', trimmed);
+
+      if (cpDelErr) {
+        throw new Error(`Failed to delete webhook checkpoints for sender ${trimmed}: ${cpDelErr.message}`);
       }
       return data?.length || 0;
     } finally {
@@ -5615,47 +5644,15 @@ export class Repository {
     }
 
     const supabase = getSupabase();
-    const { data: candidates, error: listErr } = await supabase
-      .from('webhook_events')
-      .select('id, attempts')
-      .in('status', claimableStatuses)
-      .lte('next_attempt_at', nowIso)
-      .or(`claim_expires_at.is.null,claim_expires_at.lte.${nowIso}`)
-      .order('created_at', { ascending: true })
-      .limit(limit);
+    const { data, error } = await supabase.rpc('claim_pending_webhook_events', {
+      p_limit: limit,
+      p_lease_seconds: Math.max(0.01, leaseSeconds),
+    });
 
-    if (listErr) {
-      throw new Error(`Failed to query pending webhook events: ${listErr.message}`);
+    if (error) {
+      throw new Error(`Failed to claim pending webhook events: ${error.message}`);
     }
-
-    const claimed: WebhookEventRecord[] = [];
-    for (const candidate of candidates || []) {
-      const claimToken = randomUUID();
-      const nextAttempts = ((candidate as { attempts?: number }).attempts || 0) + 1;
-      const { data: updated, error: claimErr } = await supabase
-        .from('webhook_events')
-        .update({
-          status: 'processing',
-          attempts: nextAttempts,
-          claimed_at: nowIso,
-          claim_expires_at: leaseExpiresIso,
-          claim_token: claimToken,
-          updated_at: nowIso,
-        })
-        .eq('id', (candidate as { id: string }).id)
-        .in('status', claimableStatuses)
-        .lte('next_attempt_at', nowIso)
-        .or(`claim_expires_at.is.null,claim_expires_at.lte.${nowIso}`)
-        .select('*');
-
-      if (claimErr) {
-        throw new Error(`Failed to claim pending webhook event: ${claimErr.message}`);
-      }
-      if (Array.isArray(updated) && updated.length > 0) {
-        claimed.push(updated[0] as WebhookEventRecord);
-      }
-    }
-    return claimed;
+    return (data || []) as WebhookEventRecord[];
   }
 
   /**
@@ -5792,6 +5789,12 @@ export class Repository {
           deleted++;
         }
       }
+      const cpCutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      for (const [opId, cp] of memoryStore.webhookOperationCheckpoints.entries()) {
+        if (cp.created_at < cpCutoffIso) {
+          memoryStore.webhookOperationCheckpoints.delete(opId);
+        }
+      }
       return deleted;
     }
 
@@ -5806,6 +5809,12 @@ export class Repository {
     if (error) {
       throw new Error(`Failed to clean up processed webhook events: ${error.message}`);
     }
+
+    const cpCutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const nowIso = new Date().toISOString();
+    await supabase.from('webhook_operation_checkpoints').delete().lt('created_at', cpCutoffIso);
+    await supabase.from('vault_rate_limits').delete().lte('reset_at', nowIso);
+    await supabase.from('vault_otps').delete().lte('expires_at', nowIso);
     return data?.length || 0;
   }
 
@@ -5855,5 +5864,158 @@ export class Repository {
       })
     );
     return counts;
+  }
+
+  /**
+   * Reads a durable webhook business-operation checkpoint by operation ID.
+   */
+  static async getWebhookOperationCheckpoint(opId: string): Promise<WebhookOperationCheckpointRecord | null> {
+    const cleanOpId = String(opId || '').trim();
+    if (!cleanOpId) return null;
+
+    if (!isSupabaseConfigured()) {
+      const existing = memoryStore.webhookOperationCheckpoints.get(cleanOpId);
+      return existing ? { ...existing } : null;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('webhook_operation_checkpoints')
+      .select('*')
+      .eq('op_id', cleanOpId)
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`Failed to read webhook operation checkpoint: ${error.message}`);
+    }
+    return (data as WebhookOperationCheckpointRecord) || null;
+  }
+
+  /**
+   * Durably records that a webhook operation's state mutation committed so retries or
+   * overlapping workers never re-execute the mutation.
+   */
+  static async markWebhookOperationMutationCommitted(opId: string, senderId: string): Promise<void> {
+    const cleanOpId = String(opId || '').trim();
+    const cleanSender = String(senderId || '').trim();
+    if (!cleanOpId || !cleanSender) return;
+    const now = new Date().toISOString();
+
+    if (!isSupabaseConfigured()) {
+      const existing = memoryStore.webhookOperationCheckpoints.get(cleanOpId);
+      memoryStore.webhookOperationCheckpoints.set(cleanOpId, {
+        op_id: cleanOpId,
+        sender_id: cleanSender,
+        state_mutated: true,
+        mutation_committed_at: now,
+        pending_replies: existing?.pending_replies ?? null,
+        reply_expires_at: existing?.reply_expires_at ?? null,
+        created_at: existing?.created_at ?? now,
+        updated_at: now,
+      });
+      return;
+    }
+
+    const supabase = getSupabase();
+    const { error } = await supabase
+      .from('webhook_operation_checkpoints')
+      .upsert(
+        {
+          op_id: cleanOpId,
+          sender_id: cleanSender,
+          state_mutated: true,
+          mutation_committed_at: now,
+          updated_at: now,
+        },
+        { onConflict: 'op_id' }
+      );
+
+    if (error) {
+      throw new Error(`Failed to persist webhook mutation checkpoint: ${error.message}`);
+    }
+  }
+
+  /**
+   * Durably stores unsent reply DMs for a committed webhook operation.
+   */
+  static async saveWebhookOperationPendingReplies(
+    opId: string,
+    senderId: string,
+    pending: NonNullable<WebhookOperationCheckpointRecord['pending_replies']>,
+    ttlMs = 15 * 60 * 1000
+  ): Promise<void> {
+    const cleanOpId = String(opId || '').trim();
+    const cleanSender = String(senderId || '').trim();
+    if (!cleanOpId || !cleanSender) return;
+    const now = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+
+    if (!isSupabaseConfigured()) {
+      const existing = memoryStore.webhookOperationCheckpoints.get(cleanOpId);
+      memoryStore.webhookOperationCheckpoints.set(cleanOpId, {
+        op_id: cleanOpId,
+        sender_id: cleanSender,
+        state_mutated: existing?.state_mutated ?? true,
+        mutation_committed_at: existing?.mutation_committed_at ?? now,
+        pending_replies: pending,
+        reply_expires_at: expiresAt,
+        created_at: existing?.created_at ?? now,
+        updated_at: now,
+      });
+      return;
+    }
+
+    const supabase = getSupabase();
+    const { error } = await supabase
+      .from('webhook_operation_checkpoints')
+      .upsert(
+        {
+          op_id: cleanOpId,
+          sender_id: cleanSender,
+          state_mutated: true,
+          mutation_committed_at: now,
+          pending_replies: pending,
+          reply_expires_at: expiresAt,
+          updated_at: now,
+        },
+        { onConflict: 'op_id' }
+      );
+
+    if (error) {
+      throw new Error(`Failed to persist pending webhook replies: ${error.message}`);
+    }
+  }
+
+  /**
+   * Clears pending reply DMs after successful delivery.
+   */
+  static async clearWebhookOperationPendingReplies(opId: string): Promise<void> {
+    const cleanOpId = String(opId || '').trim();
+    if (!cleanOpId) return;
+    const now = new Date().toISOString();
+
+    if (!isSupabaseConfigured()) {
+      const existing = memoryStore.webhookOperationCheckpoints.get(cleanOpId);
+      if (existing) {
+        existing.pending_replies = null;
+        existing.reply_expires_at = null;
+        existing.updated_at = now;
+      }
+      return;
+    }
+
+    const supabase = getSupabase();
+    const { error } = await supabase
+      .from('webhook_operation_checkpoints')
+      .update({
+        pending_replies: null,
+        reply_expires_at: null,
+        updated_at: now,
+      })
+      .eq('op_id', cleanOpId);
+
+    if (error) {
+      throw new Error(`Failed to clear pending webhook replies: ${error.message}`);
+    }
   }
 }

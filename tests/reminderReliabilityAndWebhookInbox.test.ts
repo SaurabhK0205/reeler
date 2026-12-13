@@ -412,3 +412,110 @@ test('MetaInstagramBotService.drainWebhookInbox - recovers pending events after 
   assert.strictEqual(failStatus, 'dead_letter');
   assert.ok(eventId);
 });
+
+test('MetaInstagramBotService - durable operation checkpoint prevents duplicate mutation across worker restart', async () => {
+  Repository.resetMemoryStoreForTests();
+  const botInstance1 = new MetaInstagramBotService();
+
+  const creator = await Repository.upsertCreator({
+    instagram_user_id: 'creator_restart_1',
+    username: 'creator_restart_1',
+  });
+  await Repository.upsertSavedReel({
+    instagram_media_id: 'dm_RestartReel1',
+    shortcode: 'RestartReel1',
+    reel_url: 'https://www.instagram.com/reel/RestartReel1/',
+    media_type: 'reel',
+    creator_id: creator.id,
+    caption: 'Test',
+    taken_at: new Date().toISOString(),
+    first_detected_at: new Date().toISOString(),
+    save_order_rank: 1,
+    watch_status: 'watch_later',
+    is_unavailable: false,
+    is_saved_on_instagram: false,
+    instagram_sender_id: 'sender_restart_op',
+    awaiting_reminder_choice_until: new Date(Date.now() + 600_000).toISOString(),
+  });
+
+  // Instance 1 commits "2h" schedule mutation, but DM confirmation fails (so webhook_events retries)
+  botInstance1.sendDirectMessage = async () => false;
+  const payload = {
+    object: 'instagram',
+    entry: [
+      {
+        messaging: [
+          {
+            sender: { id: 'sender_restart_op' },
+            message: { mid: 'mid_restart_op_1', text: '2h' },
+          },
+        ],
+      },
+    ],
+  };
+
+  await assert.rejects(
+    () => botInstance1.handleWebhookPayload(payload, { throwOnRetryableFailure: true }),
+    /Webhook reply delivery failed/
+  );
+
+  const cpAfterCommit = await Repository.getWebhookOperationCheckpoint('mid_restart_op_1');
+  assert.ok(cpAfterCommit?.state_mutated, 'Mutation must be durably checkpointed');
+  assert.ok(cpAfterCommit?.pending_replies, 'Unsent reply DM must be durably persisted');
+
+  // Simulate process restart with a brand new MetaInstagramBotService instance (empty in-memory maps)
+  const botInstance2 = new MetaInstagramBotService();
+  let replayedReplies = 0;
+  botInstance2.sendDirectMessage = async () => {
+    replayedReplies++;
+    return true;
+  };
+
+  let processIncomingCalls = 0;
+  const origProcess = (botInstance2 as any).processIncomingText.bind(botInstance2);
+  (botInstance2 as any).processIncomingText = async (...args: any[]) => {
+    processIncomingCalls++;
+    return origProcess(...args);
+  };
+
+  await botInstance2.handleWebhookPayload(payload, { throwOnRetryableFailure: true });
+  assert.strictEqual(processIncomingCalls, 0, 'Restarted worker must NOT re-execute committed mutation');
+  assert.strictEqual(replayedReplies, 1, 'Restarted worker must replay only the unsent reply DM');
+
+  const cpAfterReplay = await Repository.getWebhookOperationCheckpoint('mid_restart_op_1');
+  assert.strictEqual(cpAfterReplay?.pending_replies, null, 'Pending replies must clear after delivery');
+});
+
+test('ReminderWorker - decouples inbox drain loop from outbound DM credentials and cleans up on stop()', async () => {
+  const originalToken = process.env.META_PAGE_ACCESS_TOKEN;
+  const originalIgUser = process.env.INSTAGRAM_USER_ID;
+  const originalIgSession = process.env.INSTAGRAM_SESSION_ID;
+  const originalIgCsrf = process.env.INSTAGRAM_CSRF_TOKEN;
+  const originalAdmin = process.env.ADMIN_USERNAME;
+  delete process.env.META_PAGE_ACCESS_TOKEN;
+  delete process.env.INSTAGRAM_USER_ID;
+  delete process.env.INSTAGRAM_SESSION_ID;
+  delete process.env.INSTAGRAM_CSRF_TOKEN;
+  delete process.env.ADMIN_USERNAME;
+
+  try {
+    const worker = new ReminderWorker();
+    let drained = false;
+    (worker as any).metaBot.drainWebhookInbox = async () => {
+      drained = true;
+      return { processed: 0, failed: 0 };
+    };
+    // Even without scraper or Meta token, if Supabase is configured (or mocked), inbox loop starts;
+    // when neither Supabase nor Meta nor scraper is configured, start() stays idle cleanly.
+    worker.start();
+    assert.strictEqual((worker as any).isRunning, false);
+    await worker.stop();
+    assert.strictEqual(drained, false);
+  } finally {
+    if (originalToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = originalToken;
+    if (originalIgUser !== undefined) process.env.INSTAGRAM_USER_ID = originalIgUser;
+    if (originalIgSession !== undefined) process.env.INSTAGRAM_SESSION_ID = originalIgSession;
+    if (originalIgCsrf !== undefined) process.env.INSTAGRAM_CSRF_TOKEN = originalIgCsrf;
+    if (originalAdmin !== undefined) process.env.ADMIN_USERNAME = originalAdmin;
+  }
+});
