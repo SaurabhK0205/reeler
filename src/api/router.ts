@@ -130,16 +130,34 @@ apiRouter.post('/instagram/webhook', async (req: Request, res: Response) => {
   }
 
   try {
-    // Acknowledge immediately to prevent timeouts from Meta
+    const ingestResult = await metaBotService.ingestAndPersistWebhook(req.body);
+    if (!ingestResult.valid) {
+      console.warn('[MetaIG] Rejected malformed webhook payload:', ingestResult.reason);
+      res.status(400).json({
+        error: 'INVALID_WEBHOOK_PAYLOAD',
+        message: ingestResult.reason || 'Malformed webhook payload',
+      });
+      return;
+    }
+
+    // Acknowledge only after durable persistence succeeds
     res.status(200).send('EVENT_RECEIVED');
-    await metaBotService.handleWebhookPayload(req.body);
+
+    // Trigger asynchronous inbox drain immediately without blocking HTTP response
+    setImmediate(() => {
+      metaBotService.drainWebhookInbox().catch((err: any) => {
+        console.error('[MetaIG] Async webhook inbox drain failed:', err?.message || err);
+      });
+    });
   } catch (err: any) {
-    console.error('[MetaIG] Error handling webhook payload:', err.message);
+    console.error('[MetaIG] Failed to durably persist webhook event:', err?.message || err);
+    res.status(503).send('Webhook persistence unavailable');
   }
 });
 
 /**
  * Returns server health and active storage/Instagram configuration status.
+ * Kept free of database queries so container health probes never stall on DB latency.
  */
 apiRouter.get('/health', (_req: Request, res: Response) => {
   const config = loadConfig();
@@ -148,7 +166,31 @@ apiRouter.get('/health', (_req: Request, res: Response) => {
     database: config.supabase.isConfigured ? 'supabase' : 'in-memory-demo',
     instagramConfigured: config.instagram.isConfigured,
     metaBotConfigured: Boolean(process.env.META_PAGE_ACCESS_TOKEN),
+    graphApiVersion: config.meta.graphApiVersion,
   });
+});
+
+/**
+ * Returns authenticated webhook inbox queue counts for operational diagnostics.
+ */
+apiRouter.get('/webhook/inbox/stats', async (req: Request, res: Response) => {
+  if (!req.vaultUser || req.vaultUser.role !== 'admin') {
+    res.status(403).json({
+      error: 'FORBIDDEN',
+      message: 'Admin authentication is required to inspect webhook inbox statistics.',
+    });
+    return;
+  }
+  try {
+    const webhookInbox = await Repository.getWebhookInboxStats();
+    res.json({ webhookInbox });
+  } catch (err: any) {
+    console.error('[API] Failed to fetch webhook inbox stats:', err?.message || err);
+    res.status(503).json({
+      error: 'WEBHOOK_STATS_UNAVAILABLE',
+      message: 'Failed to retrieve webhook inbox statistics.',
+    });
+  }
 });
 
 /**

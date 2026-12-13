@@ -26,11 +26,11 @@ jobs:
       - name: Check API key availability
         id: check_keys
         run: |
-          if [ -n "${{ secrets.GEMINI_API_KEY }}" ] || [ -n "${{ secrets.OPENAI_KEY }}" ]; then
+          if [ -n "${{ secrets.GROQ_API_KEY }}" ] || [ -n "${{ secrets.OPENROUTER_API_KEY }}" ] || [ -n "${{ secrets.OPENAI_KEY }}" ]; then
             echo "has_key=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_key=false" >> "$GITHUB_OUTPUT"
-            echo "::notice ::PR-Agent skipped: neither GEMINI_API_KEY nor OPENAI_KEY is configured in GitHub repository secrets."
+            echo "::notice ::PR-Agent skipped: neither GROQ_API_KEY, OPENROUTER_API_KEY, nor OPENAI_KEY is configured in GitHub repository secrets."
           fi
 
       - name: Checkout Code
@@ -43,11 +43,12 @@ jobs:
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GOOGLE_AI_STUDIO.GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENAI_KEY: ${{ secrets.OPENAI_KEY }}
-          config.model: "gemini/gemini-flash-lite-latest"
-          config.fallback_models: '["gemini/gemini-flash-latest", "gemini/gemini-2.0-flash", "gemini/gemini-1.5-flash"]'
-          config.custom_model_max_tokens: "32000"
+          config.model: "groq/openai/gpt-oss-120b"
+          config.fallback_models: '["openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", "groq/llama-3.3-70b-versatile"]'
+          config.custom_model_max_tokens: "128000"
           github_action_config.auto_review: "true"
           github_action_config.auto_describe: "false"
-          github_action_config.auto_improve: "false"
+          github_action_config.auto_improve: "true"

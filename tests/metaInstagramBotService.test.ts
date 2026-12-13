@@ -2424,17 +2424,21 @@ test('isMetaMessagingWindowError accurately recognizes 24h messaging window erro
   );
 });
 
-test('MetaInstagramBotService.sendDirectMessage supports standard delivery and HUMAN_AGENT fallback', async () => {
+test('MetaInstagramBotService.sendDirectMessageWithResult enforces standard 24h window without HUMAN_AGENT fallback and classifies errors', async () => {
   const originalFetch = globalThis.fetch;
   const originalToken = process.env.META_PAGE_ACCESS_TOKEN;
+  const originalGraphVersion = process.env.META_GRAPH_API_VERSION;
   process.env.META_PAGE_ACCESS_TOKEN = 'test_meta_token';
+  delete process.env.META_GRAPH_API_VERSION;
 
   try {
     const service = new MetaInstagramBotService();
 
-    // 1. Standard success scenario
+    // 1. Standard success scenario uses centralized v27.0 endpoint
+    const sentUrls: string[] = [];
     const sentBodies: any[] = [];
-    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      sentUrls.push(String(url));
       sentBodies.push(JSON.parse((init?.body as string) || '{}'));
       return new Response(JSON.stringify({ recipient_id: 'user_1', message_id: 'mid_1' }), {
         status: 200,
@@ -2442,79 +2446,105 @@ test('MetaInstagramBotService.sendDirectMessage supports standard delivery and H
       });
     }) as typeof fetch;
 
-    const res1 = await service.sendDirectMessage('user_1', 'Hello standard');
-    assert.strictEqual(res1, true);
+    const res1 = await service.sendDirectMessageWithResult('user_1', 'Hello standard');
+    assert.strictEqual(res1.delivered, true);
+    assert.strictEqual(res1.errorCategory, 'none');
+    assert.strictEqual(res1.graphApiVersion, 'v27.0');
+    assert.strictEqual(sentUrls[0], 'https://graph.facebook.com/v27.0/me/messages');
     assert.strictEqual(sentBodies.length, 1);
     assert.strictEqual(sentBodies[0].recipient.id, 'user_1');
     assert.strictEqual(sentBodies[0].tag, undefined);
 
-    // 2. Window expired scenario -> automatic fallback to HUMAN_AGENT tag
-    const fallbackCalls: any[] = [];
+    // 2. Window expired scenario -> MUST NOT fall back to HUMAN_AGENT tag
+    const windowCalls: any[] = [];
     globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
-      const body = JSON.parse((init?.body as string) || '{}');
-      fallbackCalls.push(body);
-      if (!body.tag) {
-        // First call without tag fails with 24h window error
-        return new Response(
-          JSON.stringify({
-            error: {
-              code: 10,
-              error_subcode: 2018278,
-              message: 'This message is sent outside of allowed window.',
-            },
-          }),
-          { status: 400, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
-      // Second call with HUMAN_AGENT succeeds
-      return new Response(JSON.stringify({ recipient_id: 'user_2', message_id: 'mid_2' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }) as typeof fetch;
-
-    const res2 = await service.sendDirectMessage('user_2', 'Reminder after 24h');
-    assert.strictEqual(res2, true);
-    assert.strictEqual(fallbackCalls.length, 2, 'Must have attempted standard then HUMAN_AGENT retry');
-    assert.strictEqual(fallbackCalls[0].tag, undefined);
-    assert.strictEqual(fallbackCalls[1].tag, 'HUMAN_AGENT');
-
-    // 3. Explicit tag scenario
-    const explicitCalls: any[] = [];
-    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
-      explicitCalls.push(JSON.parse((init?.body as string) || '{}'));
-      return new Response(JSON.stringify({ recipient_id: 'user_3', message_id: 'mid_3' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }) as typeof fetch;
-
-    const res3 = await service.sendDirectMessage('user_3', 'Explicit agent message', { tag: 'HUMAN_AGENT' });
-    assert.strictEqual(res3, true);
-    assert.strictEqual(explicitCalls.length, 1);
-    assert.strictEqual(explicitCalls[0].tag, 'HUMAN_AGENT');
-
-    // 4. Fallback disabled scenario
-    const noFallbackCalls: any[] = [];
-    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
-      noFallbackCalls.push(JSON.parse((init?.body as string) || '{}'));
+      windowCalls.push(JSON.parse((init?.body as string) || '{}'));
       return new Response(
         JSON.stringify({
-          error: { code: 10, error_subcode: 2018278, message: 'outside window' },
+          error: {
+            code: 10,
+            error_subcode: 2018278,
+            message: 'This message is sent outside of allowed window.',
+          },
         }),
         { status: 400, headers: { 'Content-Type': 'application/json' } }
       );
     }) as typeof fetch;
 
-    const res4 = await service.sendDirectMessage('user_4', 'No fallback allowed', {
-      allowHumanAgentFallback: false,
-    });
-    assert.strictEqual(res4, false);
-    assert.strictEqual(noFallbackCalls.length, 1, 'Should not retry when fallback disabled');
+    const res2 = await service.sendDirectMessageWithResult('user_2', 'Reminder after 24h');
+    assert.strictEqual(res2.delivered, false);
+    assert.strictEqual(res2.errorCategory, 'window_expired');
+    assert.strictEqual(res2.retryable, false);
+    assert.strictEqual(windowCalls.length, 1, 'Must never retry automated messages with HUMAN_AGENT');
+    assert.strictEqual(windowCalls[0].tag, undefined);
+    assert.strictEqual(await service.sendDirectMessage('user_2', 'Reminder after 24h'), false);
+    assert.strictEqual(windowCalls.length, 2, 'Compatibility wrapper must also make only 1 request without HUMAN_AGENT');
+    assert.strictEqual(windowCalls[1].tag, undefined);
+
+    // 3. Invalid token / auth failure
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ error: { code: 190, message: 'Invalid OAuth access token.' } }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+    const authRes = await service.sendDirectMessageWithResult('user_3', 'Auth check');
+    assert.strictEqual(authRes.delivered, false);
+    assert.strictEqual(authRes.errorCategory, 'auth_failed');
+    assert.strictEqual(authRes.retryable, false);
+
+    // 4. Rate limiting (HTTP 429)
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ error: { code: 4, message: 'Application request limit reached' } }),
+        { status: 429, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+    const rateRes = await service.sendDirectMessageWithResult('user_4', 'Rate check');
+    assert.strictEqual(rateRes.delivered, false);
+    assert.strictEqual(rateRes.errorCategory, 'rate_limited');
+    assert.strictEqual(rateRes.retryable, true);
+
+    // 5. Temporary Graph API 5xx failure
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: { code: 2, message: 'Service temporarily unavailable' } }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+    const transientRes = await service.sendDirectMessageWithResult('user_5', 'Transient check');
+    assert.strictEqual(transientRes.delivered, false);
+    assert.strictEqual(transientRes.errorCategory, 'transient');
+    assert.strictEqual(transientRes.retryable, true);
+
+    // 6. Malformed/unexpected HTTP 200 response (missing message_id) must not claim success
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+    const malformedRes = await service.sendDirectMessageWithResult('user_6', 'Malformed check');
+    assert.strictEqual(malformedRes.delivered, false);
+    assert.strictEqual(malformedRes.errorCategory, 'api_error');
+
+    // 7. META_GRAPH_API_VERSION env override + invalid fallback
+    process.env.META_GRAPH_API_VERSION = 'v28.0';
+    let overrideUrl = '';
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      overrideUrl = String(url);
+      return new Response(JSON.stringify({ recipient_id: 'user_7', message_id: 'mid_7' }), { status: 200 });
+    }) as typeof fetch;
+    const overrideRes = await service.sendDirectMessageWithResult('user_7', 'Version override');
+    assert.strictEqual(overrideRes.delivered, true);
+    assert.strictEqual(overrideRes.graphApiVersion, 'v28.0');
+    assert.strictEqual(overrideUrl, 'https://graph.facebook.com/v28.0/me/messages');
+
+    process.env.META_GRAPH_API_VERSION = 'invalid-ver';
+    const fallbackRes = await service.sendDirectMessageWithResult('user_7', 'Invalid version fallback');
+    assert.strictEqual(fallbackRes.graphApiVersion, 'v27.0');
   } finally {
     globalThis.fetch = originalFetch;
     if (originalToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = originalToken;
     else delete process.env.META_PAGE_ACCESS_TOKEN;
+    if (originalGraphVersion !== undefined) process.env.META_GRAPH_API_VERSION = originalGraphVersion;
+    else delete process.env.META_GRAPH_API_VERSION;
   }
 });
 
@@ -2835,7 +2865,7 @@ test('fetchReelMetadata supports Meta oEmbed fallback with code-10 cooldown and 
 
     globalThis.fetch = (async (url: unknown) => {
       const target = String(url);
-      if (target.includes('graph.facebook.com/v21.0/instagram_oembed')) {
+      if (target.includes('graph.facebook.com/v27.0/instagram_oembed')) {
         return new Response(
           JSON.stringify({
             author_name: 'OEmbedCreator',
@@ -2864,7 +2894,7 @@ test('fetchReelMetadata supports Meta oEmbed fallback with code-10 cooldown and 
 
     globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
       const target = String(url);
-      if (target.includes('graph.facebook.com/v21.0/instagram_oembed')) {
+      if (target.includes('graph.facebook.com/v27.0/instagram_oembed')) {
         oEmbedCalls++;
         return new Response(
           JSON.stringify({ error: { code: 10, message: 'Meta oEmbed Read requires review' } }),

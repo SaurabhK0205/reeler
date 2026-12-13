@@ -7,11 +7,14 @@ import type {
   LibraryStats,
   WatchStatus,
   DateFilterPreset,
-  BatchReelsResult
+  BatchReelsResult,
+  ReminderDeliveryStatus,
+  WebhookEventRecord,
+  WebhookEventStatus
 } from '../types.ts';
 import { classifySavedMediaType } from '../utils/mediaType.ts';
 import { isPlaceholderCreator } from '../utils/reelMessages.ts';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { resolveTimeZone } from '../utils/timezone.ts';
 import { getSupabase, isSupabaseConfigured } from './client.ts';
 import { revokeTokensForSender, clearTokenRevocationsForTesting } from '../services/vaultAuthService.ts';
@@ -138,6 +141,7 @@ class InMemoryStore {
   creators: Map<string, Creator> = new Map();
   reels: Map<string, SavedReel> = new Map();
   latestAdditionReelIdBySender: Map<string, string> = new Map();
+  webhookEvents: Map<string, WebhookEventRecord> = new Map();
 
   async upsertCreator(data: {
     instagram_user_id: string;
@@ -241,7 +245,16 @@ class InMemoryStore {
       );
       if (data.watch_status) existing.watch_status = data.watch_status;
       if (!shouldPreserveSchedule) {
-        if (data.next_reminder_at !== undefined) existing.next_reminder_at = data.next_reminder_at;
+        if (data.next_reminder_at !== undefined) {
+          existing.next_reminder_at = data.next_reminder_at;
+          existing.reminder_delivery_status = data.next_reminder_at ? 'scheduled' : 'idle';
+          existing.reminder_claim_token = null;
+          existing.reminder_claimed_at = null;
+          existing.reminder_claim_expires_at = null;
+          existing.reminder_attempt_count = 0;
+          existing.reminder_last_error_category = null;
+          existing.reminder_last_error = null;
+        }
         if (data.awaiting_reminder_choice_until !== undefined) existing.awaiting_reminder_choice_until = data.awaiting_reminder_choice_until;
         if (data.reminder_interval_hours !== undefined && data.reminder_interval_hours !== null) {
           existing.reminder_interval_hours = data.reminder_interval_hours;
@@ -702,6 +715,10 @@ class InMemoryStore {
     if (status !== 'watch_later') {
       reel.next_reminder_at = null;
       reel.awaiting_reminder_choice_until = null;
+      reel.reminder_delivery_status = 'idle';
+      reel.reminder_claim_token = null;
+      reel.reminder_claimed_at = null;
+      reel.reminder_claim_expires_at = null;
     }
     reel.updated_at = new Date().toISOString();
     return { ...reel, creator: this.creators.get(reel.creator_id) };
@@ -1134,6 +1151,13 @@ export class Repository {
         updatePayload.reminder_interval_seconds = intervalSeconds;
         updatePayload.next_reminder_at = data.next_reminder_at;
         updatePayload.awaiting_reminder_choice_until = data.awaiting_reminder_choice_until ?? null;
+        updatePayload.reminder_delivery_status = data.next_reminder_at ? 'scheduled' : 'idle';
+        updatePayload.reminder_claim_token = null;
+        updatePayload.reminder_claimed_at = null;
+        updatePayload.reminder_claim_expires_at = null;
+        updatePayload.reminder_attempt_count = 0;
+        updatePayload.reminder_last_error_category = null;
+        updatePayload.reminder_last_error = null;
       }
       if (data.watch_status) {
         updatePayload.watch_status = data.watch_status;
@@ -2042,10 +2066,29 @@ export class Repository {
 
   static async getReelsDueForReminder(): Promise<SavedReel[]> {
     const now = new Date().toISOString();
+    const claimableStatuses: ReminderDeliveryStatus[] = [
+      'idle',
+      'scheduled',
+      'due',
+      'retry_scheduled',
+      'dispatching',
+    ];
 
     if (!isSupabaseConfigured()) {
       return Array.from(memoryStore.reels.values())
-        .filter(r => r.watch_status === 'watch_later' && r.next_reminder_at && r.next_reminder_at <= now)
+        .filter((r) => {
+          if (r.watch_status !== 'watch_later' || !r.next_reminder_at || r.next_reminder_at > now) {
+            return false;
+          }
+          const status = r.reminder_delivery_status || 'idle';
+          if (!claimableStatuses.includes(status)) {
+            return false;
+          }
+          if (r.reminder_claim_expires_at && r.reminder_claim_expires_at > now) {
+            return false;
+          }
+          return true;
+        })
         .map(r => ({ ...r, creator: memoryStore.creators.get(r.creator_id) }));
     }
 
@@ -2054,13 +2097,226 @@ export class Repository {
       .from('saved_reels')
       .select('*, creator:creators(*)')
       .eq('watch_status', 'watch_later')
-      .lte('next_reminder_at', now);
+      .lte('next_reminder_at', now)
+      .in('reminder_delivery_status', claimableStatuses)
+      .or(`reminder_claim_expires_at.is.null,reminder_claim_expires_at.lte.${now}`);
 
     if (error) {
       throw new Error(`Failed to fetch reminder due reels: ${error.message}`);
     }
 
     return (data || []) as SavedReel[];
+  }
+
+  /**
+   * Atomically acquires a time-bounded lease for dispatching a due reminder.
+   * Only one worker instance can acquire the claim while the lease is active;
+   * expired leases are automatically recoverable after worker crashes.
+   */
+  static async claimDueReminder(
+    id: string,
+    expectedNextReminderAt: string,
+    leaseSeconds = 120
+  ): Promise<{ claimed: boolean; claimToken?: string; reel?: SavedReel }> {
+    const nowMs = Date.now();
+    const claimedAt = new Date(nowMs).toISOString();
+    const claimExpiresAt = new Date(nowMs + Math.max(0.01, leaseSeconds) * 1000).toISOString();
+    const claimToken = randomUUID();
+    const claimableStatuses: ReminderDeliveryStatus[] = [
+      'idle',
+      'scheduled',
+      'due',
+      'retry_scheduled',
+      'dispatching',
+    ];
+
+    if (!isSupabaseConfigured()) {
+      const reel = memoryStore.reels.get(id);
+      if (!reel || reel.watch_status !== 'watch_later' || !reel.next_reminder_at) {
+        return { claimed: false };
+      }
+      const dueMs = new Date(reel.next_reminder_at).getTime();
+      const expMs = new Date(expectedNextReminderAt).getTime();
+      if (Number.isNaN(dueMs) || Number.isNaN(expMs) || dueMs !== expMs || dueMs > nowMs) {
+        return { claimed: false };
+      }
+      const status = reel.reminder_delivery_status || 'idle';
+      if (!claimableStatuses.includes(status)) {
+        return { claimed: false };
+      }
+      if (reel.reminder_claim_expires_at && reel.reminder_claim_expires_at > claimedAt) {
+        return { claimed: false };
+      }
+
+      reel.reminder_delivery_status = 'dispatching';
+      reel.reminder_claim_token = claimToken;
+      reel.reminder_claimed_at = claimedAt;
+      reel.reminder_claim_expires_at = claimExpiresAt;
+      reel.reminder_attempt_count = (reel.reminder_attempt_count || 0) + 1;
+      reel.updated_at = claimedAt;
+      return {
+        claimed: true,
+        claimToken,
+        reel: { ...reel, creator: memoryStore.creators.get(reel.creator_id) },
+      };
+    }
+
+    const supabase = getSupabase();
+    const { data: current, error: fetchErr } = await supabase
+      .from('saved_reels')
+      .select('reminder_attempt_count')
+      .eq('id', id)
+      .maybeSingle();
+    if (fetchErr) {
+      throw new Error(`Failed to inspect reminder claim state: ${fetchErr.message}`);
+    }
+    if (!current) {
+      return { claimed: false };
+    }
+
+    const nextAttemptCount = ((current as { reminder_attempt_count?: number }).reminder_attempt_count || 0) + 1;
+    const { data, error } = await supabase
+      .from('saved_reels')
+      .update({
+        reminder_delivery_status: 'dispatching',
+        reminder_claim_token: claimToken,
+        reminder_claimed_at: claimedAt,
+        reminder_claim_expires_at: claimExpiresAt,
+        reminder_attempt_count: nextAttemptCount,
+        updated_at: claimedAt,
+      })
+      .eq('id', id)
+      .eq('watch_status', 'watch_later')
+      .eq('next_reminder_at', expectedNextReminderAt)
+      .in('reminder_delivery_status', claimableStatuses)
+      .or(`reminder_claim_expires_at.is.null,reminder_claim_expires_at.lte.${claimedAt}`)
+      .select('*, creator:creators(*)');
+
+    if (error) {
+      throw new Error(`Failed to claim due reminder: ${error.message}`);
+    }
+
+    if (!Array.isArray(data) || data.length === 0) {
+      return { claimed: false };
+    }
+
+    return {
+      claimed: true,
+      claimToken,
+      reel: data[0] as SavedReel,
+    };
+  }
+
+  /**
+   * Releases an active reminder claim without advancing delivery count (e.g., if skipped before send).
+   */
+  static async releaseReminderClaim(
+    id: string,
+    claimToken: string,
+    status: ReminderDeliveryStatus = 'scheduled'
+  ): Promise<boolean> {
+    const now = new Date().toISOString();
+    if (!isSupabaseConfigured()) {
+      const reel = memoryStore.reels.get(id);
+      if (!reel || reel.reminder_claim_token !== claimToken) return false;
+      reel.reminder_delivery_status = status;
+      reel.reminder_claim_token = null;
+      reel.reminder_claimed_at = null;
+      reel.reminder_claim_expires_at = null;
+      reel.updated_at = now;
+      return true;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('saved_reels')
+      .update({
+        reminder_delivery_status: status,
+        reminder_claim_token: null,
+        reminder_claimed_at: null,
+        reminder_claim_expires_at: null,
+        updated_at: now,
+      })
+      .eq('id', id)
+      .eq('reminder_claim_token', claimToken)
+      .select('id');
+
+    if (error) {
+      throw new Error(`Failed to release reminder claim: ${error.message}`);
+    }
+    return Array.isArray(data) && data.length > 0;
+  }
+
+  /**
+   * Records a non-delivered reminder outcome (blocked by 24h window, retry scheduled,
+   * permanent failure, or ambiguous send outcome) while preserving the saved reel.
+   */
+  static async recordReminderDeliveryOutcome(
+    id: string,
+    claimToken: string,
+    outcome: {
+      status: 'window_blocked' | 'retry_scheduled' | 'failed' | 'ambiguous';
+      errorCategory: string;
+      errorMessage?: string;
+      nextRetryAt?: string | null;
+      expectedNextReminderAt?: string | null;
+    }
+  ): Promise<boolean> {
+    const now = new Date().toISOString();
+    const nextReminderAt = outcome.status === 'retry_scheduled' ? (outcome.nextRetryAt ?? null) : null;
+    const sanitizedError = outcome.errorMessage ? outcome.errorMessage.slice(0, 500) : null;
+
+    if (!isSupabaseConfigured()) {
+      const reel = memoryStore.reels.get(id);
+      if (!reel || reel.watch_status !== 'watch_later' || reel.reminder_claim_token !== claimToken) {
+        return false;
+      }
+      if (
+        outcome.expectedNextReminderAt !== undefined &&
+        (reel.next_reminder_at ?? null) !== (outcome.expectedNextReminderAt ?? null)
+      ) {
+        return false;
+      }
+      reel.reminder_delivery_status = outcome.status;
+      reel.reminder_last_error_category = outcome.errorCategory;
+      reel.reminder_last_error = sanitizedError;
+      reel.next_reminder_at = nextReminderAt;
+      reel.reminder_claim_token = null;
+      reel.reminder_claimed_at = null;
+      reel.reminder_claim_expires_at = null;
+      reel.updated_at = now;
+      return true;
+    }
+
+    const supabase = getSupabase();
+    let query = supabase
+      .from('saved_reels')
+      .update({
+        reminder_delivery_status: outcome.status,
+        reminder_last_error_category: outcome.errorCategory,
+        reminder_last_error: sanitizedError,
+        next_reminder_at: nextReminderAt,
+        reminder_claim_token: null,
+        reminder_claimed_at: null,
+        reminder_claim_expires_at: null,
+        updated_at: now,
+      })
+      .eq('id', id)
+      .eq('watch_status', 'watch_later')
+      .eq('reminder_claim_token', claimToken);
+
+    if (outcome.expectedNextReminderAt !== undefined) {
+      query = outcome.expectedNextReminderAt === null
+        ? query.is('next_reminder_at', null)
+        : query.eq('next_reminder_at', outcome.expectedNextReminderAt);
+    }
+
+    const { data, error } = await query.select('id');
+
+    if (error) {
+      throw new Error(`Failed to record reminder delivery outcome: ${error.message}`);
+    }
+    return Array.isArray(data) && data.length > 0;
   }
 
   /**
@@ -2078,6 +2334,7 @@ export class Repository {
       expectedUpdatedAt?: string | null;
       expectedWatchStatus?: WatchStatus;
       expectedAwaitingReminderChoiceUntil?: string | null;
+      expectedClaimToken?: string;
       newCreatorId?: string;
     }
   ): Promise<boolean> {
@@ -2122,10 +2379,23 @@ export class Repository {
         ) {
           return false;
         }
+        if (
+          options.expectedClaimToken !== undefined &&
+          reel.reminder_claim_token !== options.expectedClaimToken
+        ) {
+          return false;
+        }
       }
       reel.next_reminder_at = nextReminderAt;
       reel.watch_status = 'watch_later';
       reel.awaiting_reminder_choice_until = null;
+      reel.reminder_delivery_status = nextReminderAt ? 'scheduled' : 'idle';
+      reel.reminder_claim_token = null;
+      reel.reminder_claimed_at = null;
+      reel.reminder_claim_expires_at = null;
+      reel.reminder_attempt_count = 0;
+      reel.reminder_last_error_category = null;
+      reel.reminder_last_error = null;
       reel.updated_at = now;
       if (options?.newCreatorId) {
         reel.creator_id = options.newCreatorId;
@@ -2142,6 +2412,13 @@ export class Repository {
       next_reminder_at: nextReminderAt,
       watch_status: 'watch_later',
       awaiting_reminder_choice_until: null,
+      reminder_delivery_status: nextReminderAt ? 'scheduled' : 'idle',
+      reminder_claim_token: null,
+      reminder_claimed_at: null,
+      reminder_claim_expires_at: null,
+      reminder_attempt_count: 0,
+      reminder_last_error_category: null,
+      reminder_last_error: null,
       updated_at: now,
     };
     if (options?.newCreatorId) {
@@ -2181,6 +2458,9 @@ export class Repository {
         query = options.expectedAwaitingReminderChoiceUntil === null
           ? query.is('awaiting_reminder_choice_until', null)
           : query.eq('awaiting_reminder_choice_until', options.expectedAwaitingReminderChoiceUntil);
+      }
+      if (options.expectedClaimToken !== undefined) {
+        query = query.eq('reminder_claim_token', options.expectedClaimToken);
       }
     }
 
@@ -2401,6 +2681,7 @@ export class Repository {
       expectedNextReminderAt?: string | null;
       expectedIntervalSeconds?: number | null;
       expectedIntervalHours?: number | null;
+      claimToken?: string;
     }
   ): Promise<boolean> {
     const now = new Date().toISOString();
@@ -2435,9 +2716,19 @@ export class Repository {
         ) {
           return false;
         }
+        if (options?.claimToken && reel.reminder_claim_token !== options.claimToken) {
+          return false;
+        }
         reel.reminders_sent_count = (reel.reminders_sent_count || 0) + 1;
         reel.last_reminded_at = now;
         reel.next_reminder_at = nextReminderAt;
+        reel.reminder_delivery_status = nextReminderAt ? 'scheduled' : 'delivered';
+        reel.reminder_claim_token = null;
+        reel.reminder_claimed_at = null;
+        reel.reminder_claim_expires_at = null;
+        reel.reminder_attempt_count = 0;
+        reel.reminder_last_error_category = null;
+        reel.reminder_last_error = null;
         reel.updated_at = now;
         return true;
       }
@@ -2480,9 +2771,19 @@ export class Repository {
         reminders_sent_count: newCount,
         last_reminded_at: now,
         next_reminder_at: nextReminderAt,
+        reminder_delivery_status: nextReminderAt ? 'scheduled' : 'delivered',
+        reminder_claim_token: null,
+        reminder_claimed_at: null,
+        reminder_claim_expires_at: null,
+        reminder_attempt_count: 0,
+        reminder_last_error_category: null,
+        reminder_last_error: null,
         updated_at: now,
       })
       .eq('id', id);
+    if (options?.claimToken) {
+      upQuery = upQuery.eq('reminder_claim_token', options.claimToken);
+    }
     if (options?.expectedNextReminderAt !== undefined) {
       upQuery = current.next_reminder_at === null
         ? upQuery.is('next_reminder_at', null)
@@ -2577,6 +2878,10 @@ export class Repository {
         stored.next_reminder_at = null;
         stored.reminder_interval_seconds = null;
         stored.awaiting_reminder_choice_until = null;
+        stored.reminder_delivery_status = 'idle';
+        stored.reminder_claim_token = null;
+        stored.reminder_claimed_at = null;
+        stored.reminder_claim_expires_at = null;
         stored.updated_at = now;
         return {
           cancelledReel: { ...stored, creator: memoryStore.creators.get(stored.creator_id) },
@@ -4285,6 +4590,7 @@ export class Repository {
       memoryStore.creators.clear();
       memoryStore.reels.clear();
       memoryStore.latestAdditionReelIdBySender.clear();
+      memoryStore.webhookEvents.clear();
     }
   }
 
@@ -4302,6 +4608,10 @@ export class Repository {
     if (status !== 'watch_later') {
       updatePayload.next_reminder_at = null;
       updatePayload.awaiting_reminder_choice_until = null;
+      updatePayload.reminder_delivery_status = 'idle';
+      updatePayload.reminder_claim_token = null;
+      updatePayload.reminder_claimed_at = null;
+      updatePayload.reminder_claim_expires_at = null;
     }
 
     let query = supabase.from('saved_reels').update(updatePayload).eq('id', id);
@@ -4588,6 +4898,13 @@ export class Repository {
         reel.reminder_interval_hours = defaultHours;
         reel.reminder_interval_seconds = defaultHours * 3600;
         reel.next_reminder_at = targetIso;
+        reel.reminder_delivery_status = 'scheduled';
+        reel.reminder_claim_token = null;
+        reel.reminder_claimed_at = null;
+        reel.reminder_claim_expires_at = null;
+        reel.reminder_attempt_count = 0;
+        reel.reminder_last_error_category = null;
+        reel.reminder_last_error = null;
         reel.updated_at = now.toISOString();
         return { reel: { ...reel, creator: memoryStore.creators.get(reel.creator_id) }, targetTime };
       }
@@ -4602,6 +4919,13 @@ export class Repository {
         reminder_interval_hours: defaultHours,
         reminder_interval_seconds: defaultHours * 3600,
         next_reminder_at: targetIso,
+        reminder_delivery_status: 'scheduled',
+        reminder_claim_token: null,
+        reminder_claimed_at: null,
+        reminder_claim_expires_at: null,
+        reminder_attempt_count: 0,
+        reminder_last_error_category: null,
+        reminder_last_error: null,
         updated_at: now.toISOString(),
       })
       .eq('id', id)
@@ -5108,6 +5432,11 @@ export class Repository {
             count++;
           }
         }
+        for (const [id, evt] of memoryStore.webhookEvents.entries()) {
+          if (evt.sender_id === trimmed) {
+            memoryStore.webhookEvents.delete(id);
+          }
+        }
         return count;
       }
 
@@ -5136,6 +5465,15 @@ export class Repository {
       if (error) {
         throw new Error(`Failed to delete user data for sender ${trimmed}: ${error.message}`);
       }
+
+      const { error: webhookDelErr } = await supabase
+        .from('webhook_events')
+        .delete()
+        .eq('sender_id', trimmed);
+
+      if (webhookDelErr) {
+        throw new Error(`Failed to delete webhook events for sender ${trimmed}: ${webhookDelErr.message}`);
+      }
       return data?.length || 0;
     } finally {
       Repository.recordSenderDeletion(trimmed);
@@ -5153,5 +5491,369 @@ export class Repository {
       Repository.senderTimezoneGenerations.set(trimmed, finalGen);
       Repository.senderTimezones.delete(trimmed);
     }
+  }
+
+  /**
+   * Persists an incoming verified Meta webhook event to durable storage before acknowledgment.
+   * Duplicate `eventKey` deliveries are idempotently ignored (`inserted: false`).
+   */
+  static async enqueueWebhookEvent(input: {
+    eventKey: string;
+    objectType: string;
+    senderId?: string | null;
+    messageId?: string | null;
+    payload: unknown;
+  }): Promise<{ inserted: boolean; record: WebhookEventRecord }> {
+    const now = new Date().toISOString();
+    const cleanKey = String(input.eventKey || '').trim();
+    if (!cleanKey) {
+      throw new Error('Cannot enqueue webhook event without an eventKey');
+    }
+
+    if (!isSupabaseConfigured()) {
+      for (const existing of memoryStore.webhookEvents.values()) {
+        if (existing.event_key === cleanKey) {
+          return { inserted: false, record: { ...existing } };
+        }
+      }
+      const record: WebhookEventRecord = {
+        id: randomUUID(),
+        event_key: cleanKey,
+        object_type: input.objectType,
+        sender_id: input.senderId ?? null,
+        message_id: input.messageId ?? null,
+        payload: input.payload,
+        status: 'pending',
+        attempts: 0,
+        next_attempt_at: now,
+        claimed_at: null,
+        claim_expires_at: null,
+        claim_token: null,
+        last_error: null,
+        processed_at: null,
+        created_at: now,
+        updated_at: now,
+      };
+      memoryStore.webhookEvents.set(record.id, record);
+      return { inserted: true, record: { ...record } };
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('webhook_events')
+      .upsert(
+        {
+          event_key: cleanKey,
+          object_type: input.objectType,
+          sender_id: input.senderId ?? null,
+          message_id: input.messageId ?? null,
+          payload: input.payload,
+          status: 'pending',
+          attempts: 0,
+          next_attempt_at: now,
+          updated_at: now,
+        },
+        { onConflict: 'event_key', ignoreDuplicates: true }
+      )
+      .select('*');
+
+    if (error) {
+      throw new Error(`Failed to persist webhook event: ${error.message}`);
+    }
+
+    if (Array.isArray(data) && data.length > 0) {
+      return { inserted: true, record: data[0] as WebhookEventRecord };
+    }
+
+    const { data: existing, error: fetchErr } = await supabase
+      .from('webhook_events')
+      .select('*')
+      .eq('event_key', cleanKey)
+      .maybeSingle();
+
+    if (fetchErr || !existing) {
+      throw new Error(`Failed to reload existing duplicate webhook event: ${fetchErr?.message || 'not found'}`);
+    }
+    return { inserted: false, record: existing as WebhookEventRecord };
+  }
+
+  /**
+   * Atomically claims due pending, failed, or lease-expired webhook events for processing.
+   */
+  static async claimPendingWebhookEvents(
+    limit = 10,
+    leaseSeconds = 120
+  ): Promise<WebhookEventRecord[]> {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const leaseExpiresIso = new Date(nowMs + Math.max(10, leaseSeconds) * 1000).toISOString();
+    const claimableStatuses: WebhookEventStatus[] = ['pending', 'failed', 'processing'];
+
+    if (!isSupabaseConfigured()) {
+      const candidates = Array.from(memoryStore.webhookEvents.values())
+        .filter((e) => {
+          if (!claimableStatuses.includes(e.status)) return false;
+          if (e.next_attempt_at > nowIso) return false;
+          if (e.claim_expires_at && e.claim_expires_at > nowIso) return false;
+          return true;
+        })
+        .sort((a, b) => a.created_at.localeCompare(b.created_at))
+        .slice(0, limit);
+
+      const claimed: WebhookEventRecord[] = [];
+      for (const evt of candidates) {
+        const claimToken = randomUUID();
+        evt.status = 'processing';
+        evt.attempts = (evt.attempts || 0) + 1;
+        evt.claimed_at = nowIso;
+        evt.claim_expires_at = leaseExpiresIso;
+        evt.claim_token = claimToken;
+        evt.updated_at = nowIso;
+        claimed.push({ ...evt });
+      }
+      return claimed;
+    }
+
+    const supabase = getSupabase();
+    const { data: candidates, error: listErr } = await supabase
+      .from('webhook_events')
+      .select('id, attempts')
+      .in('status', claimableStatuses)
+      .lte('next_attempt_at', nowIso)
+      .or(`claim_expires_at.is.null,claim_expires_at.lte.${nowIso}`)
+      .order('created_at', { ascending: true })
+      .limit(limit);
+
+    if (listErr) {
+      throw new Error(`Failed to query pending webhook events: ${listErr.message}`);
+    }
+
+    const claimed: WebhookEventRecord[] = [];
+    for (const candidate of candidates || []) {
+      const claimToken = randomUUID();
+      const nextAttempts = ((candidate as { attempts?: number }).attempts || 0) + 1;
+      const { data: updated, error: claimErr } = await supabase
+        .from('webhook_events')
+        .update({
+          status: 'processing',
+          attempts: nextAttempts,
+          claimed_at: nowIso,
+          claim_expires_at: leaseExpiresIso,
+          claim_token: claimToken,
+          updated_at: nowIso,
+        })
+        .eq('id', (candidate as { id: string }).id)
+        .in('status', claimableStatuses)
+        .lte('next_attempt_at', nowIso)
+        .or(`claim_expires_at.is.null,claim_expires_at.lte.${nowIso}`)
+        .select('*');
+
+      if (claimErr) {
+        throw new Error(`Failed to claim pending webhook event: ${claimErr.message}`);
+      }
+      if (Array.isArray(updated) && updated.length > 0) {
+        claimed.push(updated[0] as WebhookEventRecord);
+      }
+    }
+    return claimed;
+  }
+
+  /**
+   * Marks a claimed webhook event as processed.
+   */
+  static async markWebhookEventProcessed(id: string, claimToken: string): Promise<boolean> {
+    const now = new Date().toISOString();
+    if (!isSupabaseConfigured()) {
+      const evt = memoryStore.webhookEvents.get(id);
+      if (!evt || evt.claim_token !== claimToken) return false;
+      evt.status = 'processed';
+      evt.processed_at = now;
+      evt.claim_token = null;
+      evt.claimed_at = null;
+      evt.claim_expires_at = null;
+      evt.last_error = null;
+      evt.updated_at = now;
+      return true;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('webhook_events')
+      .update({
+        status: 'processed',
+        processed_at: now,
+        claim_token: null,
+        claimed_at: null,
+        claim_expires_at: null,
+        last_error: null,
+        updated_at: now,
+      })
+      .eq('id', id)
+      .eq('claim_token', claimToken)
+      .select('id');
+
+    if (error) {
+      throw new Error(`Failed to mark webhook event processed: ${error.message}`);
+    }
+    return Array.isArray(data) && data.length > 0;
+  }
+
+  /**
+   * Marks a claimed webhook event as failed with exponential backoff, or dead_letter once maxAttempts is reached.
+   */
+  static async markWebhookEventFailed(
+    id: string,
+    claimToken: string,
+    errorMessage: string,
+    options?: { maxAttempts?: number; baseRetryDelayMs?: number }
+  ): Promise<'retry_scheduled' | 'dead_letter' | 'not_owner'> {
+    const maxAttempts = options?.maxAttempts ?? 5;
+    const baseDelayMs = options?.baseRetryDelayMs ?? 15_000;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const sanitizedError = String(errorMessage || 'Unknown error').slice(0, 500);
+
+    if (!isSupabaseConfigured()) {
+      const evt = memoryStore.webhookEvents.get(id);
+      if (!evt || evt.claim_token !== claimToken) return 'not_owner';
+      const isDeadLetter = (evt.attempts || 1) >= maxAttempts;
+      evt.status = isDeadLetter ? 'dead_letter' : 'failed';
+      evt.last_error = sanitizedError;
+      evt.claim_token = null;
+      evt.claimed_at = null;
+      evt.claim_expires_at = null;
+      evt.updated_at = nowIso;
+      if (isDeadLetter) {
+        evt.processed_at = nowIso;
+      } else {
+        const delayMs = Math.min(3600_000, baseDelayMs * Math.pow(2, Math.max(0, (evt.attempts || 1) - 1)));
+        evt.next_attempt_at = new Date(nowMs + delayMs).toISOString();
+      }
+      return isDeadLetter ? 'dead_letter' : 'retry_scheduled';
+    }
+
+    const supabase = getSupabase();
+    const { data: current, error: fetchErr } = await supabase
+      .from('webhook_events')
+      .select('attempts, claim_token')
+      .eq('id', id)
+      .maybeSingle();
+    if (fetchErr) {
+      throw new Error(`Failed to read webhook event for failure update: ${fetchErr.message}`);
+    }
+    if (!current || (current as { claim_token?: string | null }).claim_token !== claimToken) {
+      return 'not_owner';
+    }
+
+    const attempts = (current as { attempts?: number }).attempts || 1;
+    const isDeadLetter = attempts >= maxAttempts;
+    const delayMs = Math.min(3600_000, baseDelayMs * Math.pow(2, Math.max(0, attempts - 1)));
+    const nextAttemptAt = new Date(nowMs + delayMs).toISOString();
+
+    const { data, error } = await supabase
+      .from('webhook_events')
+      .update({
+        status: isDeadLetter ? 'dead_letter' : 'failed',
+        last_error: sanitizedError,
+        claim_token: null,
+        claimed_at: null,
+        claim_expires_at: null,
+        next_attempt_at: isDeadLetter ? nowIso : nextAttemptAt,
+        processed_at: isDeadLetter ? nowIso : null,
+        updated_at: nowIso,
+      })
+      .eq('id', id)
+      .eq('claim_token', claimToken)
+      .select('id');
+
+    if (error) {
+      throw new Error(`Failed to update failed webhook event: ${error.message}`);
+    }
+    if (!Array.isArray(data) || data.length === 0) return 'not_owner';
+    return isDeadLetter ? 'dead_letter' : 'retry_scheduled';
+  }
+
+  /**
+   * Deletes old processed/dead-letter webhook records past the retention window.
+   */
+  static async cleanupProcessedWebhookEvents(
+    retentionMs = 7 * 24 * 60 * 60 * 1000
+  ): Promise<number> {
+    const cutoffIso = new Date(Date.now() - Math.max(60_000, retentionMs)).toISOString();
+    if (!isSupabaseConfigured()) {
+      let deleted = 0;
+      for (const [id, evt] of memoryStore.webhookEvents.entries()) {
+        if (
+          (evt.status === 'processed' || evt.status === 'dead_letter') &&
+          evt.processed_at &&
+          evt.processed_at < cutoffIso
+        ) {
+          memoryStore.webhookEvents.delete(id);
+          deleted++;
+        }
+      }
+      return deleted;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('webhook_events')
+      .delete()
+      .in('status', ['processed', 'dead_letter'])
+      .lt('processed_at', cutoffIso)
+      .select('id');
+
+    if (error) {
+      throw new Error(`Failed to clean up processed webhook events: ${error.message}`);
+    }
+    return data?.length || 0;
+  }
+
+  /**
+   * Returns aggregate webhook inbox counts for health/observability endpoints.
+   */
+  static async getWebhookInboxStats(): Promise<{
+    pending: number;
+    processing: number;
+    failed: number;
+    deadLetter: number;
+    processed: number;
+  }> {
+    if (!isSupabaseConfigured()) {
+      const counts = { pending: 0, processing: 0, failed: 0, deadLetter: 0, processed: 0 };
+      for (const evt of memoryStore.webhookEvents.values()) {
+        if (evt.status === 'pending') counts.pending++;
+        else if (evt.status === 'processing') counts.processing++;
+        else if (evt.status === 'failed') counts.failed++;
+        else if (evt.status === 'dead_letter') counts.deadLetter++;
+        else if (evt.status === 'processed') counts.processed++;
+      }
+      return counts;
+    }
+
+    const supabase = getSupabase();
+    const statuses: Array<{ status: WebhookEventStatus; key: 'pending' | 'processing' | 'failed' | 'deadLetter' | 'processed' }> = [
+      { status: 'pending', key: 'pending' },
+      { status: 'processing', key: 'processing' },
+      { status: 'failed', key: 'failed' },
+      { status: 'dead_letter', key: 'deadLetter' },
+      { status: 'processed', key: 'processed' },
+    ];
+    const counts = { pending: 0, processing: 0, failed: 0, deadLetter: 0, processed: 0 };
+    await Promise.all(
+      statuses.map(async ({ status, key }) => {
+        const { count, error } = await supabase
+          .from('webhook_events')
+          .select('*', { count: 'exact', head: true })
+          .eq('status', status);
+        if (error) {
+          throw new Error(`Failed to query webhook_events count for ${status}: ${error.message}`);
+        }
+        if (typeof count === 'number') {
+          counts[key] = count;
+        }
+      })
+    );
+    return counts;
   }
 }
