@@ -1,5 +1,6 @@
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { ArchiveImportTimeoutError, Repository, SenderDeletionBarrierError } from '../db/repository.ts';
 import { isSupabaseConfigured } from '../db/client.ts';
 import { ArchiveImportService } from '../services/archiveImportService.ts';
@@ -209,9 +210,25 @@ apiRouter.get('/session', (req: Request, res: Response) => {
   });
 });
 
+const otpVerifyExpressLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => getClientIp(req),
+  validate: false,
+  handler: (_req, res) => {
+    res.status(429).json({
+      error: 'TOO_MANY_ATTEMPTS',
+      message: 'Too many failed code attempts. Please wait 15 minutes before trying again.',
+    });
+  },
+});
+
 /**
  * Verifies a 6-digit login code and returns the user's permanent vault access key.
  */
+apiRouter.use('/auth/otp/verify', otpVerifyExpressLimiter);
 apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, res: Response) => {
   setResponseHeader(res, 'Cache-Control', 'no-store');
   const ip = getClientIp(req);
