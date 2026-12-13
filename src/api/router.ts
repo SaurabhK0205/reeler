@@ -16,9 +16,8 @@ import {
   otpVerifyRateLimiter,
   otpRequestRateLimiter,
   recordOtpFailure,
-  recordOtpFailureDurable,
   resetOtpAttempts,
-  resetOtpAttemptsDurable,
+  releaseOtpAttemptDurable,
   requestOtpForUsername,
 } from '../services/vaultAuthService.ts';
 import { createRateLimiter, getClientIp, setResponseHeader } from '../middleware/security.ts';
@@ -263,7 +262,7 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, re
   }
 
   if (typeof req.body?.code !== 'string' || req.body.code.length > 20) {
-    await recordOtpFailureDurable(ip);
+    // Attempt is already reserved in vault_rate_limit_attempts by otpVerifyRateLimiter
     res.status(400).json({
       error: 'INVALID_REQUEST',
       message: 'The code field must be a valid string.',
@@ -276,6 +275,7 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, re
     verification = await verifyOtpDurable(req.body.code);
   } catch (err: any) {
     console.error('[Auth] Durable OTP verification failed:', err?.message || err);
+    await releaseOtpAttemptDurable(req.otpRateLimitAttemptId).catch(() => {});
     res.status(503).json({
       error: 'AUTH_UNAVAILABLE',
       message: 'Authentication service temporarily unavailable. Please try again.',
@@ -284,16 +284,7 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, re
   }
 
   if (!verification.valid || !verification.vaultKey) {
-    try {
-      await recordOtpFailureDurable(ip);
-    } catch (err: any) {
-      console.error('[Auth] Failed to persist OTP failure attempt:', err?.message || err);
-      res.status(503).json({
-        error: 'AUTH_UNAVAILABLE',
-        message: 'Authentication service temporarily unavailable. Please try again.',
-      });
-      return;
-    }
+    // Failed attempt remains recorded in vault_rate_limit_attempts
     res.status(400).json({
       error: 'INVALID_OR_EXPIRED_CODE',
       message: 'This 6-digit code is invalid, expired, or already used (codes are single-use). Send "code" to @er_reel_er on Instagram for a fresh code.',
@@ -301,7 +292,11 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, re
     return;
   }
 
-  await resetOtpAttemptsDurable(ip);
+  try {
+    await releaseOtpAttemptDurable(req.otpRateLimitAttemptId);
+  } catch (err: any) {
+    console.error('[Auth] Failed to release rate-limit attempt reservation:', err?.message || err);
+  }
   res.json({
     success: true,
     vaultKey: verification.vaultKey,

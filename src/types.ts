@@ -46,11 +46,17 @@ export interface WebhookOperationCheckpoint {
 
 export interface VaultOtpRecord {
   code_hash: string;
+  issuance_id: string;
   principal_key: string;
   role: 'admin' | 'user';
   sender_id?: string | null;
   expires_at: string;
   created_at: string;
+  prev_code_hash?: string | null;
+  prev_issuance_id?: string | null;
+  prev_role?: 'admin' | 'user' | null;
+  prev_sender_id?: string | null;
+  prev_expires_at?: string | null;
 }
 
 export interface VaultTokenRevocationRecord {
@@ -64,6 +70,13 @@ export interface VaultRateLimitRecord {
   attempt_count: number;
   reset_at: string;
   updated_at: string;
+}
+
+export interface VaultRateLimitAttemptRecord {
+  id: string;
+  bucket_key: string;
+  expires_at: string;
+  created_at: string;
 }
 
 export interface Creator {

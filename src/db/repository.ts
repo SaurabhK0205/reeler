@@ -5814,6 +5814,7 @@ export class Repository {
     const nowIso = new Date().toISOString();
     await supabase.from('webhook_operation_checkpoints').delete().lt('created_at', cpCutoffIso);
     await supabase.from('vault_rate_limits').delete().lte('reset_at', nowIso);
+    await supabase.from('vault_rate_limit_attempts').delete().lte('expires_at', nowIso);
     await supabase.from('vault_otps').delete().lte('expires_at', nowIso);
     return data?.length || 0;
   }

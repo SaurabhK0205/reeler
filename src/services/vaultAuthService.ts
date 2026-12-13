@@ -11,11 +11,13 @@ export interface VaultUserSession {
 
 interface PendingOtp {
   code: string;
+  issuanceId: string;
   principalKey: string;
   role: 'admin' | 'user';
   senderId?: string;
   createdAt: number;
   expiresAt: number;
+  previous?: Omit<PendingOtp, 'previous'>;
 }
 
 export class OtpCapacityError extends Error {
@@ -72,7 +74,20 @@ export function createOtp(session: VaultUserSession, ttlMs: number = OTP_DEFAULT
 
   const principalKey = resolveOtpPrincipalKey(session);
   const existingCode = principalToOtp.get(principalKey);
+  const existingRecord = existingCode ? pendingOtps.get(existingCode) : undefined;
+  let previous: Omit<PendingOtp, 'previous'> | undefined;
   if (existingCode) {
+    if (existingRecord && existingRecord.expiresAt > Date.now()) {
+      previous = {
+        code: existingRecord.code,
+        issuanceId: existingRecord.issuanceId,
+        principalKey: existingRecord.principalKey,
+        role: existingRecord.role,
+        senderId: existingRecord.senderId,
+        createdAt: existingRecord.createdAt,
+        expiresAt: existingRecord.expiresAt,
+      };
+    }
     pendingOtps.delete(existingCode);
     principalToOtp.delete(principalKey);
   }
@@ -89,16 +104,22 @@ export function createOtp(session: VaultUserSession, ttlMs: number = OTP_DEFAULT
     if (attempts > 100) {
       throw new Error('Failed to generate unique OTP code due to high concurrency');
     }
-  } while (pendingOtps.has(code));
+  } while (
+    pendingOtps.has(code) ||
+    Array.from(pendingOtps.values()).some((item) => item.previous?.code === code)
+  );
 
   const now = Date.now();
+  const issuanceId = crypto.randomUUID();
   pendingOtps.set(code, {
     code,
+    issuanceId,
     principalKey,
     role: session.role,
     senderId: session.senderId,
     createdAt: now,
     expiresAt: now + ttlMs,
+    ...(previous ? { previous } : {}),
   });
   principalToOtp.set(principalKey, code);
 
@@ -169,98 +190,45 @@ function hashOtpCode(code: string): string {
   return crypto.createHmac('sha256', getVaultSecret()).update(`otp:${code}`).digest('hex');
 }
 
-export interface DurableOtpRollbackSnapshot {
-  codeHash: string;
-  principalKey: string;
-  role: 'admin' | 'user';
-  senderId?: string | null;
-  expiresAtIso: string;
+export interface RollbackOtpResult {
+  status: 'rolled_back' | 'superseded';
 }
 
 /**
  * Creates a durable 6-digit OTP stored as an HMAC-SHA256 hash in `vault_otps`
- * when Supabase is configured (falling back to in-memory store in test/demo mode).
+ * via atomic PostgreSQL RPC `issue_vault_otp` when Supabase is configured.
  */
 export async function createOtpDurable(
   session: VaultUserSession,
   ttlMs: number = OTP_DEFAULT_TTL_MS
-): Promise<{ code: string; principalKey: string; previousSnapshot: DurableOtpRollbackSnapshot | null }> {
+): Promise<{ code: string; principalKey: string; issuanceId: string }> {
   const principalKey = resolveOtpPrincipalKey(session);
   if (!isSupabaseConfigured()) {
-    cleanupExpiredOtps();
-    const prevCode = principalToOtp.get(principalKey);
-    const prevRec = prevCode ? pendingOtps.get(prevCode) : undefined;
-    const previousSnapshot: DurableOtpRollbackSnapshot | null =
-      prevRec && prevRec.expiresAt > Date.now()
-        ? {
-            codeHash: prevRec.code,
-            principalKey: prevRec.principalKey,
-            role: prevRec.role,
-            senderId: prevRec.senderId ?? null,
-            expiresAtIso: new Date(prevRec.expiresAt).toISOString(),
-          }
-        : null;
     const code = createOtp(session, ttlMs);
-    return { code, principalKey, previousSnapshot };
+    const rec = pendingOtps.get(code)!;
+    return { code, principalKey, issuanceId: rec.issuanceId };
   }
 
   const supabase = getSupabase();
-  const nowIso = new Date().toISOString();
-  await supabase.from('vault_otps').delete().lte('expires_at', nowIso);
-
-  const { data: existingRow, error: lookupErr } = await supabase
-    .from('vault_otps')
-    .select('code_hash, principal_key, role, sender_id, expires_at')
-    .eq('principal_key', principalKey)
-    .gt('expires_at', nowIso)
-    .maybeSingle();
-
-  if (lookupErr) {
-    throw new Error(`Failed to inspect existing durable OTP: ${lookupErr.message}`);
-  }
-
-  if (!existingRow) {
-    const { count, error: countErr } = await supabase
-      .from('vault_otps')
-      .select('*', { count: 'exact', head: true })
-      .gt('expires_at', nowIso);
-    if (countErr) {
-      throw new Error(`Failed to inspect durable OTP capacity: ${countErr.message}`);
-    }
-    if ((count || 0) >= MAX_PENDING_OTPS) {
-      throw new OtpCapacityError();
-    }
-  }
-
-  const previousSnapshot: DurableOtpRollbackSnapshot | null = existingRow
-    ? {
-        codeHash: (existingRow as any).code_hash,
-        principalKey: (existingRow as any).principal_key,
-        role: (existingRow as any).role,
-        senderId: (existingRow as any).sender_id ?? null,
-        expiresAtIso: (existingRow as any).expires_at,
-      }
-    : null;
-
-  const expiresAtIso = new Date(Date.now() + ttlMs).toISOString();
+  const ttlSeconds = Math.max(1, Math.round(ttlMs / 1000));
   for (let attempt = 0; attempt < 10; attempt++) {
     const code = String(crypto.randomInt(100000, 1000000));
     const codeHash = hashOtpCode(code);
 
-    const { error } = await supabase.from('vault_otps').upsert(
-      {
-        code_hash: codeHash,
-        principal_key: principalKey,
-        role: session.role,
-        sender_id: session.senderId ?? null,
-        expires_at: expiresAtIso,
-        created_at: nowIso,
-      },
-      { onConflict: 'principal_key' }
-    );
+    const { data, error } = await supabase.rpc('issue_vault_otp', {
+      p_code_hash: codeHash,
+      p_principal_key: principalKey,
+      p_role: session.role,
+      p_sender_id: session.senderId ?? null,
+      p_ttl_seconds: ttlSeconds,
+      p_max_pending: MAX_PENDING_OTPS,
+    });
 
     if (!error) {
-      return { code, principalKey, previousSnapshot };
+      return { code, principalKey, issuanceId: String(data) };
+    }
+    if (error.message?.includes('OTP_CAPACITY_REACHED')) {
+      throw new OtpCapacityError();
     }
     if (error.code !== '23505') {
       throw new Error(`Failed to persist durable OTP: ${error.message}`);
@@ -270,57 +238,45 @@ export async function createOtpDurable(
 }
 
 /**
- * Rolls back an undelivered OTP and restores any prior unexpired OTP for the same principal.
+ * Atomically rolls back only the exact undelivered OTP issuance (`issuanceId`).
+ * Never restores stale snapshots and never overwrites a newer or consumed OTP.
+ * Propagates genuine database errors instead of masking them as superseded.
  */
 export async function rollbackOtpDurable(
   principalKey: string,
-  code: string,
-  previousSnapshot: DurableOtpRollbackSnapshot | null
-): Promise<void> {
+  issuanceId: string
+): Promise<RollbackOtpResult> {
   if (!isSupabaseConfigured()) {
-    if (principalToOtp.get(principalKey) !== code) return;
-    pendingOtps.delete(code);
-    principalToOtp.delete(principalKey);
-    if (previousSnapshot && Date.parse(previousSnapshot.expiresAtIso) > Date.now()) {
-      pendingOtps.set(previousSnapshot.codeHash, {
-        code: previousSnapshot.codeHash,
-        principalKey: previousSnapshot.principalKey,
-        role: previousSnapshot.role,
-        senderId: previousSnapshot.senderId ?? undefined,
-        createdAt: Date.now(),
-        expiresAt: Date.parse(previousSnapshot.expiresAtIso),
-      });
-      principalToOtp.set(principalKey, previousSnapshot.codeHash);
+    const currentCode = principalToOtp.get(principalKey);
+    const currentRecord = currentCode ? pendingOtps.get(currentCode) : undefined;
+    if (!currentRecord || currentRecord.issuanceId !== issuanceId) {
+      if (currentRecord?.previous?.issuanceId === issuanceId) {
+        delete currentRecord.previous;
+      }
+      return { status: 'superseded' };
     }
-    return;
+    pendingOtps.delete(currentCode!);
+    principalToOtp.delete(principalKey);
+    if (currentRecord.previous && currentRecord.previous.expiresAt > Date.now()) {
+      pendingOtps.set(currentRecord.previous.code, { ...currentRecord.previous });
+      principalToOtp.set(principalKey, currentRecord.previous.code);
+    }
+    return { status: 'rolled_back' };
   }
 
   const supabase = getSupabase();
-  const codeHash = hashOtpCode(code);
-  const { data: deletedRows, error: delErr } = await supabase
-    .from('vault_otps')
-    .delete()
-    .eq('code_hash', codeHash)
-    .eq('principal_key', principalKey)
-    .select('code_hash');
+  const { data, error } = await supabase.rpc('rollback_vault_otp', {
+    p_principal_key: principalKey,
+    p_issuance_id: issuanceId,
+  });
 
-  if (delErr || !Array.isArray(deletedRows) || deletedRows.length === 0) {
-    // A newer OTP already superseded this failed attempt; do not overwrite it.
-    return;
+  if (error) {
+    throw new Error(`Failed to roll back durable OTP: ${error.message}`);
   }
 
-  if (previousSnapshot && Date.parse(previousSnapshot.expiresAtIso) > Date.now()) {
-    await supabase.from('vault_otps').upsert(
-      {
-        code_hash: previousSnapshot.codeHash,
-        principal_key: previousSnapshot.principalKey,
-        role: previousSnapshot.role,
-        sender_id: previousSnapshot.senderId ?? null,
-        expires_at: previousSnapshot.expiresAtIso,
-      },
-      { onConflict: 'principal_key' }
-    );
-  }
+  return {
+    status: data === 'rolled_back' ? 'rolled_back' : 'superseded',
+  };
 }
 
 /**
@@ -485,11 +441,12 @@ export function otpVerifyRateLimiter(req: Request, res: Response, next: NextFunc
 
   const bucketKey = `otp_verify:${ip}`;
   const supabase = getSupabase();
-  // Atomically reserve an attempt slot before calling next() so concurrent guesses cannot bypass the cap
+  // Atomically reserve an attempt slot in the durable ledger before calling next()
   supabase
-    .rpc('record_rate_limit_attempt', {
+    .rpc('reserve_rate_limit_attempt', {
       p_bucket_key: bucketKey,
       p_window_seconds: Math.round(OTP_RATE_LIMIT_WINDOW_MS / 1000),
+      p_max_attempts: MAX_OTP_VERIFY_ATTEMPTS,
     })
     .then(({ data, error }) => {
       if (error) {
@@ -501,18 +458,23 @@ export function otpVerifyRateLimiter(req: Request, res: Response, next: NextFunc
         return;
       }
       const row = Array.isArray(data) ? data[0] : data;
-      if (row) {
-        const resetMs = Date.parse((row as { reset_at: string }).reset_at);
-        const count = (row as { attempt_count: number }).attempt_count || 0;
-        if (Number.isFinite(resetMs) && resetMs > Date.now() && count > MAX_OTP_VERIFY_ATTEMPTS) {
-          const retryAfterSec = Math.max(1, Math.ceil((resetMs - Date.now()) / 1000));
-          setResponseHeader(res, 'Retry-After', String(retryAfterSec));
-          res.status(429).json({
-            error: 'TOO_MANY_ATTEMPTS',
-            message: `Too many failed verification attempts. Please wait ${retryAfterSec} seconds before trying again.`,
-          });
-          return;
-        }
+      const typedRow = row as
+        | { allowed?: boolean; attempt_id?: string | null; attempt_count?: number; reset_at?: string | null }
+        | undefined;
+      if (!typedRow || !typedRow.allowed) {
+        const resetMs = typedRow?.reset_at ? Date.parse(typedRow.reset_at) : NaN;
+        const retryAfterSec = Number.isFinite(resetMs)
+          ? Math.max(1, Math.ceil((resetMs - Date.now()) / 1000))
+          : Math.round(OTP_RATE_LIMIT_WINDOW_MS / 1000);
+        setResponseHeader(res, 'Retry-After', String(retryAfterSec));
+        res.status(429).json({
+          error: 'TOO_MANY_ATTEMPTS',
+          message: `Too many failed verification attempts. Please wait ${retryAfterSec} seconds before trying again.`,
+        });
+        return;
+      }
+      if (typedRow.attempt_id) {
+        req.otpRateLimitAttemptId = typedRow.attempt_id;
       }
       next();
     })
@@ -565,7 +527,29 @@ export async function resetOtpAttemptsDurable(ip: string): Promise<void> {
   otpIpAttempts.delete(ip);
   if (!isSupabaseConfigured()) return;
   const supabase = getSupabase();
-  await supabase.from('vault_rate_limits').delete().eq('bucket_key', `otp_verify:${ip}`);
+  const { error } = await supabase
+    .from('vault_rate_limit_attempts')
+    .delete()
+    .eq('bucket_key', `otp_verify:${ip}`);
+  if (error) {
+    throw new Error(`Failed to reset durable OTP rate-limit attempts: ${error.message}`);
+  }
+}
+
+/**
+ * Releases only the caller's own reserved rate-limit attempt upon successful OTP verification,
+ * leaving unrelated in-flight reservations and prior failed attempts intact.
+ */
+export async function releaseOtpAttemptDurable(attemptId?: string): Promise<boolean> {
+  if (!attemptId || !isSupabaseConfigured()) return false;
+  const supabase = getSupabase();
+  const { data, error } = await supabase.rpc('release_rate_limit_attempt', {
+    p_attempt_id: attemptId,
+  });
+  if (error) {
+    throw new Error(`Failed to release durable OTP rate-limit attempt: ${error.message}`);
+  }
+  return Boolean(data);
 }
 
 /**
@@ -599,12 +583,12 @@ export async function requestOtpForUsername(
   if (username && username === adminUser && targetSenderId) {
     let code: string;
     let principalKey: string;
-    let previousSnapshot: DurableOtpRollbackSnapshot | null;
+    let issuanceId: string;
     try {
       const created = await createOtpDurable({ role: 'admin' });
       code = created.code;
       principalKey = created.principalKey;
-      previousSnapshot = created.previousSnapshot;
+      issuanceId = created.issuanceId;
     } catch (error) {
       if (error instanceof OtpCapacityError) {
         return {
@@ -623,11 +607,11 @@ export async function requestOtpForUsername(
     try {
       delivered = await sendDm(targetSenderId, message);
     } catch (error) {
-      await rollbackOtpDurable(principalKey, code, previousSnapshot).catch(() => {});
+      await rollbackOtpDurable(principalKey, issuanceId);
       throw error;
     }
     if (!delivered) {
-      await rollbackOtpDurable(principalKey, code, previousSnapshot).catch(() => {});
+      await rollbackOtpDurable(principalKey, issuanceId);
       return {
         success: false,
         code: 'DELIVERY_FAILED',
@@ -651,6 +635,7 @@ declare global {
   namespace Express {
     interface Request {
       vaultUser?: VaultUserSession;
+      otpRateLimitAttemptId?: string;
     }
   }
 }
@@ -742,35 +727,44 @@ const revokedSenderTimestamps = new Map<string, number>();
 export function revokeTokensForSender(senderId: string): void {
   const trimmed = String(senderId || '').trim();
   if (trimmed) {
-    revokedSenderTimestamps.set(trimmed, Date.now());
+    const prev = revokedSenderTimestamps.get(trimmed) ?? 0;
+    revokedSenderTimestamps.set(trimmed, Math.max(prev, Date.now()));
   }
 }
 
 /**
- * Durably revokes all vault tokens for a sender in `vault_token_revocations` (and updates
- * local cache) so revocations take effect immediately across all instances and restarts.
+ * Durably revokes all vault tokens for a sender in `vault_token_revocations` using a
+ * monotonic PostgreSQL `GREATEST(...)` upsert so concurrent revocations never move backward.
  */
-export async function revokeTokensForSenderDurable(senderId: string): Promise<void> {
+export async function revokeTokensForSenderDurable(senderId: string, revokedAtMs?: number): Promise<number> {
   const trimmed = String(senderId || '').trim();
-  if (!trimmed) return;
-  const nowMs = Date.now();
-  revokedSenderTimestamps.set(trimmed, nowMs);
+  if (!trimmed) return 0;
+  const targetMs =
+    typeof revokedAtMs === 'number' && Number.isFinite(revokedAtMs) ? revokedAtMs : Date.now();
+  revokedSenderTimestamps.set(trimmed, Math.max(revokedSenderTimestamps.get(trimmed) ?? 0, targetMs));
 
   if (isSupabaseConfigured()) {
-    const nowIso = new Date(nowMs).toISOString();
+    const targetIso = new Date(targetMs).toISOString();
     const supabase = getSupabase();
-    const { error } = await supabase.from('vault_token_revocations').upsert(
-      {
-        sender_id: trimmed,
-        revoked_at: nowIso,
-        updated_at: nowIso,
-      },
-      { onConflict: 'sender_id' }
-    );
+    const { data, error } = await supabase.rpc('revoke_vault_tokens_for_sender', {
+      p_sender_id: trimmed,
+      p_revoked_at: targetIso,
+    });
     if (error) {
       throw new Error(`Failed to persist durable token revocation: ${error.message}`);
     }
+    const persistedMs = Date.parse(String(data));
+    const effectiveMs = Number.isFinite(persistedMs) ? persistedMs : targetMs;
+    const prev = revokedSenderTimestamps.get(trimmed) ?? 0;
+    const monotonicMs = Math.max(prev, effectiveMs);
+    revokedSenderTimestamps.set(trimmed, monotonicMs);
+    return monotonicMs;
   }
+
+  const prev = revokedSenderTimestamps.get(trimmed) ?? 0;
+  const monotonicMs = Math.max(prev, targetMs);
+  revokedSenderTimestamps.set(trimmed, monotonicMs);
+  return monotonicMs;
 }
 
 /**
@@ -800,9 +794,10 @@ export async function isTokenRevokedForSenderDurable(senderId: string, issuedAt?
 
   const revokedMs = Date.parse((data as { revoked_at: string }).revoked_at);
   if (!Number.isFinite(revokedMs)) return true;
-  revokedSenderTimestamps.set(trimmed, revokedMs);
+  const effectiveRevokedMs = Math.max(revokedSenderTimestamps.get(trimmed) ?? 0, revokedMs);
+  revokedSenderTimestamps.set(trimmed, effectiveRevokedMs);
   if (!issuedAt || !Number.isFinite(issuedAt)) return true;
-  return issuedAt <= revokedMs;
+  return issuedAt <= effectiveRevokedMs;
 }
 
 /**

@@ -223,12 +223,25 @@ CREATE INDEX IF NOT EXISTS idx_webhook_op_checkpoints_created
 -- ==============================================================================
 CREATE TABLE IF NOT EXISTS public.vault_otps (
   code_hash TEXT PRIMARY KEY,
+  issuance_id UUID NOT NULL DEFAULT gen_random_uuid(),
   principal_key TEXT UNIQUE NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('admin', 'user')),
   sender_id TEXT,
   expires_at TIMESTAMPTZ NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  prev_code_hash TEXT,
+  prev_issuance_id UUID,
+  prev_role TEXT,
+  prev_sender_id TEXT,
+  prev_expires_at TIMESTAMPTZ
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_otps_issuance_id
+  ON public.vault_otps (issuance_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_otps_prev_code_hash
+  ON public.vault_otps (prev_code_hash)
+  WHERE prev_code_hash IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_vault_otps_expires_at
   ON public.vault_otps (expires_at);
@@ -248,6 +261,19 @@ CREATE TABLE IF NOT EXISTS public.vault_rate_limits (
 
 CREATE INDEX IF NOT EXISTS idx_vault_rate_limits_reset_at
   ON public.vault_rate_limits (reset_at);
+
+CREATE TABLE IF NOT EXISTS public.vault_rate_limit_attempts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  bucket_key TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_vault_rate_limit_attempts_bucket_expires
+  ON public.vault_rate_limit_attempts (bucket_key, expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_vault_rate_limit_attempts_expires_at
+  ON public.vault_rate_limit_attempts (expires_at);
 
 -- ==============================================================================
 -- 4. Helper Functions (Search, Atomic Claims, Single-Use OTP)
@@ -395,6 +421,228 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.issue_vault_otp(
+  p_code_hash TEXT,
+  p_principal_key TEXT,
+  p_role TEXT,
+  p_sender_id TEXT,
+  p_ttl_seconds INTEGER DEFAULT 600,
+  p_max_pending INTEGER DEFAULT 500
+)
+RETURNS UUID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_issuance_id UUID := gen_random_uuid();
+  v_expires_at TIMESTAMPTZ := now() + make_interval(secs => GREATEST(1, COALESCE(p_ttl_seconds, 600)));
+  v_has_existing BOOLEAN := false;
+  v_active_count INTEGER := 0;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('vault_otp:' || p_principal_key));
+
+  DELETE FROM public.vault_otps WHERE expires_at <= now();
+
+  SELECT EXISTS (
+    SELECT 1 FROM public.vault_otps WHERE principal_key = p_principal_key
+  ) INTO v_has_existing;
+
+  IF NOT v_has_existing THEN
+    PERFORM pg_advisory_xact_lock(hashtext('vault_otp_global_capacity'));
+    DELETE FROM public.vault_otps WHERE expires_at <= now();
+    SELECT count(*)::INTEGER INTO v_active_count FROM public.vault_otps;
+    IF v_active_count >= GREATEST(1, COALESCE(p_max_pending, 500)) THEN
+      RAISE EXCEPTION 'OTP_CAPACITY_REACHED' USING ERRCODE = 'P0001';
+    END IF;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.vault_otps WHERE prev_code_hash = p_code_hash
+  ) THEN
+    RAISE EXCEPTION 'OTP_HASH_COLLISION' USING ERRCODE = '23505';
+  END IF;
+
+  INSERT INTO public.vault_otps (
+    code_hash,
+    issuance_id,
+    principal_key,
+    role,
+    sender_id,
+    expires_at,
+    created_at
+  )
+  VALUES (
+    p_code_hash,
+    v_issuance_id,
+    p_principal_key,
+    p_role,
+    p_sender_id,
+    v_expires_at,
+    now()
+  )
+  ON CONFLICT (principal_key) DO UPDATE
+  SET
+    prev_code_hash = CASE WHEN public.vault_otps.expires_at > now() THEN public.vault_otps.code_hash ELSE NULL END,
+    prev_issuance_id = CASE WHEN public.vault_otps.expires_at > now() THEN public.vault_otps.issuance_id ELSE NULL END,
+    prev_role = CASE WHEN public.vault_otps.expires_at > now() THEN public.vault_otps.role ELSE NULL END,
+    prev_sender_id = CASE WHEN public.vault_otps.expires_at > now() THEN public.vault_otps.sender_id ELSE NULL END,
+    prev_expires_at = CASE WHEN public.vault_otps.expires_at > now() THEN public.vault_otps.expires_at ELSE NULL END,
+    code_hash = EXCLUDED.code_hash,
+    issuance_id = EXCLUDED.issuance_id,
+    role = EXCLUDED.role,
+    sender_id = EXCLUDED.sender_id,
+    expires_at = EXCLUDED.expires_at,
+    created_at = EXCLUDED.created_at;
+
+  RETURN v_issuance_id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.rollback_vault_otp(
+  p_principal_key TEXT,
+  p_issuance_id UUID
+)
+RETURNS TEXT
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_row public.vault_otps%ROWTYPE;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('vault_otp:' || p_principal_key));
+
+  SELECT *
+  INTO v_row
+  FROM public.vault_otps
+  WHERE principal_key = p_principal_key
+    AND issuance_id = p_issuance_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    UPDATE public.vault_otps
+    SET
+      prev_code_hash = NULL,
+      prev_issuance_id = NULL,
+      prev_role = NULL,
+      prev_sender_id = NULL,
+      prev_expires_at = NULL
+    WHERE principal_key = p_principal_key
+      AND prev_issuance_id = p_issuance_id;
+    RETURN 'superseded';
+  END IF;
+
+  IF v_row.prev_code_hash IS NOT NULL AND v_row.prev_expires_at > now() THEN
+    UPDATE public.vault_otps
+    SET
+      code_hash = v_row.prev_code_hash,
+      issuance_id = v_row.prev_issuance_id,
+      role = v_row.prev_role,
+      sender_id = v_row.prev_sender_id,
+      expires_at = v_row.prev_expires_at,
+      prev_code_hash = NULL,
+      prev_issuance_id = NULL,
+      prev_role = NULL,
+      prev_sender_id = NULL,
+      prev_expires_at = NULL
+    WHERE principal_key = p_principal_key
+      AND issuance_id = p_issuance_id;
+  ELSE
+    DELETE FROM public.vault_otps
+    WHERE principal_key = p_principal_key
+      AND issuance_id = p_issuance_id;
+  END IF;
+
+  RETURN 'rolled_back';
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.revoke_vault_tokens_for_sender(
+  p_sender_id TEXT,
+  p_revoked_at TIMESTAMPTZ DEFAULT now()
+)
+RETURNS TIMESTAMPTZ
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_effective TIMESTAMPTZ;
+BEGIN
+  INSERT INTO public.vault_token_revocations (sender_id, revoked_at, updated_at)
+  VALUES (p_sender_id, COALESCE(p_revoked_at, now()), now())
+  ON CONFLICT (sender_id) DO UPDATE
+  SET
+    revoked_at = GREATEST(public.vault_token_revocations.revoked_at, EXCLUDED.revoked_at),
+    updated_at = now()
+  RETURNING public.vault_token_revocations.revoked_at INTO v_effective;
+
+  RETURN v_effective;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.reserve_rate_limit_attempt(
+  p_bucket_key TEXT,
+  p_window_seconds INTEGER DEFAULT 300,
+  p_max_attempts INTEGER DEFAULT 5
+)
+RETURNS TABLE(allowed BOOLEAN, attempt_id UUID, attempt_count INTEGER, reset_at TIMESTAMPTZ)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_window_secs INTEGER := GREATEST(1, COALESCE(p_window_seconds, 300));
+  v_max INTEGER := GREATEST(1, COALESCE(p_max_attempts, 5));
+  v_count INTEGER := 0;
+  v_oldest_expires TIMESTAMPTZ;
+  v_new_id UUID;
+  v_new_expires TIMESTAMPTZ := now() + make_interval(secs => v_window_secs);
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('rate_limit:' || p_bucket_key));
+
+  DELETE FROM public.vault_rate_limit_attempts
+  WHERE bucket_key = p_bucket_key
+    AND expires_at <= now();
+
+  SELECT count(*)::INTEGER, min(expires_at)
+  INTO v_count, v_oldest_expires
+  FROM public.vault_rate_limit_attempts
+  WHERE bucket_key = p_bucket_key;
+
+  IF v_count >= v_max THEN
+    RETURN QUERY SELECT false, NULL::UUID, v_count + 1, v_oldest_expires;
+    RETURN;
+  END IF;
+
+  INSERT INTO public.vault_rate_limit_attempts (bucket_key, expires_at)
+  VALUES (p_bucket_key, v_new_expires)
+  RETURNING id INTO v_new_id;
+
+  RETURN QUERY SELECT true, v_new_id, v_count + 1, v_new_expires;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.release_rate_limit_attempt(
+  p_attempt_id UUID
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_deleted UUID;
+BEGIN
+  DELETE FROM public.vault_rate_limit_attempts
+  WHERE id = p_attempt_id
+  RETURNING id INTO v_deleted;
+
+  RETURN v_deleted IS NOT NULL;
+END;
+$$;
+
 -- ==============================================================================
 -- 5. Row Level Security (RLS) & Access Permissions
 -- ==============================================================================
@@ -410,12 +658,18 @@ ALTER TABLE public.webhook_operation_checkpoints ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_otps ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_token_revocations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_rate_limits ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.vault_rate_limit_attempts ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.claim_pending_webhook_events(INTEGER, DOUBLE PRECISION) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.consume_vault_otp(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.record_rate_limit_attempt(TEXT, INTEGER) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.issue_vault_otp(TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.rollback_vault_otp(TEXT, UUID) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.revoke_vault_tokens_for_sender(TEXT, TIMESTAMPTZ) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.reserve_rate_limit_attempt(TEXT, INTEGER, INTEGER) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.release_rate_limit_attempt(UUID) FROM PUBLIC;
 
 -- Conditionally revoke direct table and function access from Supabase client roles if present,
 -- allowing schema.sql to execute cleanly on both vanilla PostgreSQL and Supabase environments.
@@ -430,11 +684,17 @@ BEGIN
     REVOKE ALL ON public.vault_otps FROM anon;
     REVOKE ALL ON public.vault_token_revocations FROM anon;
     REVOKE ALL ON public.vault_rate_limits FROM anon;
+    REVOKE ALL ON public.vault_rate_limit_attempts FROM anon;
     REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM anon;
     REVOKE ALL ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION) FROM anon;
     REVOKE ALL ON FUNCTION public.claim_pending_webhook_events(INTEGER, DOUBLE PRECISION) FROM anon;
     REVOKE ALL ON FUNCTION public.consume_vault_otp(TEXT) FROM anon;
     REVOKE ALL ON FUNCTION public.record_rate_limit_attempt(TEXT, INTEGER) FROM anon;
+    REVOKE ALL ON FUNCTION public.issue_vault_otp(TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER) FROM anon;
+    REVOKE ALL ON FUNCTION public.rollback_vault_otp(TEXT, UUID) FROM anon;
+    REVOKE ALL ON FUNCTION public.revoke_vault_tokens_for_sender(TEXT, TIMESTAMPTZ) FROM anon;
+    REVOKE ALL ON FUNCTION public.reserve_rate_limit_attempt(TEXT, INTEGER, INTEGER) FROM anon;
+    REVOKE ALL ON FUNCTION public.release_rate_limit_attempt(UUID) FROM anon;
   END IF;
 
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
@@ -446,11 +706,17 @@ BEGIN
     REVOKE ALL ON public.vault_otps FROM authenticated;
     REVOKE ALL ON public.vault_token_revocations FROM authenticated;
     REVOKE ALL ON public.vault_rate_limits FROM authenticated;
+    REVOKE ALL ON public.vault_rate_limit_attempts FROM authenticated;
     REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM authenticated;
     REVOKE ALL ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION) FROM authenticated;
     REVOKE ALL ON FUNCTION public.claim_pending_webhook_events(INTEGER, DOUBLE PRECISION) FROM authenticated;
     REVOKE ALL ON FUNCTION public.consume_vault_otp(TEXT) FROM authenticated;
     REVOKE ALL ON FUNCTION public.record_rate_limit_attempt(TEXT, INTEGER) FROM authenticated;
+    REVOKE ALL ON FUNCTION public.issue_vault_otp(TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER) FROM authenticated;
+    REVOKE ALL ON FUNCTION public.rollback_vault_otp(TEXT, UUID) FROM authenticated;
+    REVOKE ALL ON FUNCTION public.revoke_vault_tokens_for_sender(TEXT, TIMESTAMPTZ) FROM authenticated;
+    REVOKE ALL ON FUNCTION public.reserve_rate_limit_attempt(TEXT, INTEGER, INTEGER) FROM authenticated;
+    REVOKE ALL ON FUNCTION public.release_rate_limit_attempt(UUID) FROM authenticated;
   END IF;
 
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
@@ -459,10 +725,16 @@ BEGIN
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_otps TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_token_revocations TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_rate_limits TO service_role;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_rate_limit_attempts TO service_role;
     GRANT EXECUTE ON FUNCTION public.search_reels(TEXT) TO service_role;
     GRANT EXECUTE ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION) TO service_role;
     GRANT EXECUTE ON FUNCTION public.claim_pending_webhook_events(INTEGER, DOUBLE PRECISION) TO service_role;
     GRANT EXECUTE ON FUNCTION public.consume_vault_otp(TEXT) TO service_role;
     GRANT EXECUTE ON FUNCTION public.record_rate_limit_attempt(TEXT, INTEGER) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.issue_vault_otp(TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.rollback_vault_otp(TEXT, UUID) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.revoke_vault_tokens_for_sender(TEXT, TIMESTAMPTZ) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.reserve_rate_limit_attempt(TEXT, INTEGER, INTEGER) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.release_rate_limit_attempt(UUID) TO service_role;
   END IF;
 END $$;

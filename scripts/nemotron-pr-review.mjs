@@ -36,7 +36,7 @@ if (!GITHUB_TOKEN || !PR_NUMBER || !REPO) {
   process.exit(1);
 }
 
-const MAX_DIFF_CHARS = 300000;
+const MAX_DIFF_CHARS = 600000;
 let diff = '';
 try {
   diff = await fetchPrDiff({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN, maxDiffChars: MAX_DIFF_CHARS });
@@ -137,18 +137,14 @@ const providers = [
       url: 'https://integrate.api.nvidia.com/v1/chat/completions',
       apiKey: NVIDIA_API_KEY,
       model: 'nvidia/nemotron-3-ultra-550b-a55b',
-    },
-    {
-      name: 'NVIDIA NIM',
-      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
-      apiKey: NVIDIA_API_KEY,
-      model: 'deepseek-ai/deepseek-v4.1-flash',
+      overallTimeoutMs: 900000,
     },
     {
       name: 'NVIDIA NIM',
       url: 'https://integrate.api.nvidia.com/v1/chat/completions',
       apiKey: NVIDIA_API_KEY,
       model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      overallTimeoutMs: 600000,
     },
   ] : []),
   ...(OPENROUTER_API_KEY ? [
