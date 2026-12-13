@@ -672,6 +672,19 @@ export class ReminderWorker {
           continue;
         }
 
+        // Revalidate claim ownership and active schedule immediately before sending DM
+        // so a concurrently cancelled or rescheduled reminder is never delivered.
+        const latestBeforeSend = await Repository.getSavedItemById(freshReel.id).catch(() => freshReel);
+        if (
+          !latestBeforeSend ||
+          latestBeforeSend.watch_status !== 'watch_later' ||
+          latestBeforeSend.reminder_claim_token !== claimToken ||
+          !isSameInstant(latestBeforeSend.next_reminder_at, freshReel.next_reminder_at)
+        ) {
+          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled').catch(() => {});
+          continue;
+        }
+
         const reminderText = formatWatchLaterReminderMessage(freshReel);
         const graphApiVersion = getMetaGraphApiVersion();
         let deliveryResult: DirectMessageDeliveryResult = {
@@ -781,6 +794,7 @@ export class ReminderWorker {
                   expectedNextReminderAt: freshReel.next_reminder_at,
                   expectedIntervalSeconds: freshReel.reminder_interval_seconds ?? null,
                   expectedIntervalHours: freshReel.reminder_interval_hours ?? null,
+                  expectedClaimToken: claimToken,
                 }
               );
               const existingCheckpoint = this.deliveredPersistenceCheckpoints.get(suppressionKey);
@@ -814,6 +828,7 @@ export class ReminderWorker {
               status: 'window_blocked',
               errorCategory: deliveryResult.errorCategory,
               errorMessage: deliveryResult.errorMessage,
+              expectedNextReminderAt: freshReel.next_reminder_at,
             });
           } catch (err: any) {
             console.error(`[ReminderWorker] Failed to record window_blocked outcome for ${freshReel.shortcode}:`, err.message || err);
@@ -838,6 +853,7 @@ export class ReminderWorker {
               status: 'ambiguous',
               errorCategory: deliveryResult.errorCategory,
               errorMessage: deliveryResult.errorMessage,
+              expectedNextReminderAt: freshReel.next_reminder_at,
             });
           } catch (err: any) {
             console.error(`[ReminderWorker] Failed to record ambiguous outcome for ${freshReel.shortcode}:`, err.message || err);
@@ -869,6 +885,7 @@ export class ReminderWorker {
               errorCategory: deliveryResult.errorCategory,
               errorMessage: deliveryResult.errorMessage,
               nextRetryAt: retryDate,
+              expectedNextReminderAt: freshReel.next_reminder_at,
             });
           } catch (err: any) {
             console.error(`[ReminderWorker] Failed to schedule retry for reel ${freshReel.shortcode}:`, err.message || err);
@@ -893,6 +910,7 @@ export class ReminderWorker {
               status: 'failed',
               errorCategory: deliveryResult.errorCategory,
               errorMessage: deliveryResult.errorMessage,
+              expectedNextReminderAt: freshReel.next_reminder_at,
             });
           } catch (err: any) {
             console.error(`[ReminderWorker] Failed to record permanent failure for ${freshReel.shortcode}:`, err.message || err);

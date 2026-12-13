@@ -157,24 +157,40 @@ apiRouter.post('/instagram/webhook', async (req: Request, res: Response) => {
 
 /**
  * Returns server health and active storage/Instagram configuration status.
+ * Kept free of database queries so container health probes never stall on DB latency.
  */
-apiRouter.get('/health', async (_req: Request, res: Response) => {
+apiRouter.get('/health', (_req: Request, res: Response) => {
   const config = loadConfig();
-  let webhookInbox: Record<string, number> | undefined;
-  try {
-    webhookInbox = await Repository.getWebhookInboxStats();
-  } catch {
-    // Best-effort health indicator; omit if webhook_events table is unavailable
-  }
-
   res.json({
     status: 'ok',
     database: config.supabase.isConfigured ? 'supabase' : 'in-memory-demo',
     instagramConfigured: config.instagram.isConfigured,
     metaBotConfigured: Boolean(process.env.META_PAGE_ACCESS_TOKEN),
     graphApiVersion: config.meta.graphApiVersion,
-    ...(webhookInbox ? { webhookInbox } : {}),
   });
+});
+
+/**
+ * Returns authenticated webhook inbox queue counts for operational diagnostics.
+ */
+apiRouter.get('/webhook/inbox/stats', async (req: Request, res: Response) => {
+  if (!req.vaultUser || req.vaultUser.role !== 'admin') {
+    res.status(403).json({
+      error: 'FORBIDDEN',
+      message: 'Admin authentication is required to inspect webhook inbox statistics.',
+    });
+    return;
+  }
+  try {
+    const webhookInbox = await Repository.getWebhookInboxStats();
+    res.json({ webhookInbox });
+  } catch (err: any) {
+    console.error('[API] Failed to fetch webhook inbox stats:', err?.message || err);
+    res.status(503).json({
+      error: 'WEBHOOK_STATS_UNAVAILABLE',
+      message: 'Failed to retrieve webhook inbox statistics.',
+    });
+  }
 });
 
 /**

@@ -2478,6 +2478,8 @@ test('MetaInstagramBotService.sendDirectMessageWithResult enforces standard 24h 
     assert.strictEqual(windowCalls.length, 1, 'Must never retry automated messages with HUMAN_AGENT');
     assert.strictEqual(windowCalls[0].tag, undefined);
     assert.strictEqual(await service.sendDirectMessage('user_2', 'Reminder after 24h'), false);
+    assert.strictEqual(windowCalls.length, 2, 'Compatibility wrapper must also make only 1 request without HUMAN_AGENT');
+    assert.strictEqual(windowCalls[1].tag, undefined);
 
     // 3. Invalid token / auth failure
     globalThis.fetch = (async () =>

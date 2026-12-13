@@ -245,7 +245,16 @@ class InMemoryStore {
       );
       if (data.watch_status) existing.watch_status = data.watch_status;
       if (!shouldPreserveSchedule) {
-        if (data.next_reminder_at !== undefined) existing.next_reminder_at = data.next_reminder_at;
+        if (data.next_reminder_at !== undefined) {
+          existing.next_reminder_at = data.next_reminder_at;
+          existing.reminder_delivery_status = data.next_reminder_at ? 'scheduled' : 'idle';
+          existing.reminder_claim_token = null;
+          existing.reminder_claimed_at = null;
+          existing.reminder_claim_expires_at = null;
+          existing.reminder_attempt_count = 0;
+          existing.reminder_last_error_category = null;
+          existing.reminder_last_error = null;
+        }
         if (data.awaiting_reminder_choice_until !== undefined) existing.awaiting_reminder_choice_until = data.awaiting_reminder_choice_until;
         if (data.reminder_interval_hours !== undefined && data.reminder_interval_hours !== null) {
           existing.reminder_interval_hours = data.reminder_interval_hours;
@@ -706,6 +715,10 @@ class InMemoryStore {
     if (status !== 'watch_later') {
       reel.next_reminder_at = null;
       reel.awaiting_reminder_choice_until = null;
+      reel.reminder_delivery_status = 'idle';
+      reel.reminder_claim_token = null;
+      reel.reminder_claimed_at = null;
+      reel.reminder_claim_expires_at = null;
     }
     reel.updated_at = new Date().toISOString();
     return { ...reel, creator: this.creators.get(reel.creator_id) };
@@ -1138,6 +1151,13 @@ export class Repository {
         updatePayload.reminder_interval_seconds = intervalSeconds;
         updatePayload.next_reminder_at = data.next_reminder_at;
         updatePayload.awaiting_reminder_choice_until = data.awaiting_reminder_choice_until ?? null;
+        updatePayload.reminder_delivery_status = data.next_reminder_at ? 'scheduled' : 'idle';
+        updatePayload.reminder_claim_token = null;
+        updatePayload.reminder_claimed_at = null;
+        updatePayload.reminder_claim_expires_at = null;
+        updatePayload.reminder_attempt_count = 0;
+        updatePayload.reminder_last_error_category = null;
+        updatePayload.reminder_last_error = null;
       }
       if (data.watch_status) {
         updatePayload.watch_status = data.watch_status;
@@ -2100,7 +2120,7 @@ export class Repository {
   ): Promise<{ claimed: boolean; claimToken?: string; reel?: SavedReel }> {
     const nowMs = Date.now();
     const claimedAt = new Date(nowMs).toISOString();
-    const claimExpiresAt = new Date(nowMs + Math.max(10, leaseSeconds) * 1000).toISOString();
+    const claimExpiresAt = new Date(nowMs + Math.max(0.01, leaseSeconds) * 1000).toISOString();
     const claimToken = randomUUID();
     const claimableStatuses: ReminderDeliveryStatus[] = [
       'idle',
@@ -2239,6 +2259,7 @@ export class Repository {
       errorCategory: string;
       errorMessage?: string;
       nextRetryAt?: string | null;
+      expectedNextReminderAt?: string | null;
     }
   ): Promise<boolean> {
     const now = new Date().toISOString();
@@ -2247,7 +2268,15 @@ export class Repository {
 
     if (!isSupabaseConfigured()) {
       const reel = memoryStore.reels.get(id);
-      if (!reel || reel.reminder_claim_token !== claimToken) return false;
+      if (!reel || reel.watch_status !== 'watch_later' || reel.reminder_claim_token !== claimToken) {
+        return false;
+      }
+      if (
+        outcome.expectedNextReminderAt !== undefined &&
+        (reel.next_reminder_at ?? null) !== (outcome.expectedNextReminderAt ?? null)
+      ) {
+        return false;
+      }
       reel.reminder_delivery_status = outcome.status;
       reel.reminder_last_error_category = outcome.errorCategory;
       reel.reminder_last_error = sanitizedError;
@@ -2260,7 +2289,7 @@ export class Repository {
     }
 
     const supabase = getSupabase();
-    const { data, error } = await supabase
+    let query = supabase
       .from('saved_reels')
       .update({
         reminder_delivery_status: outcome.status,
@@ -2273,8 +2302,16 @@ export class Repository {
         updated_at: now,
       })
       .eq('id', id)
-      .eq('reminder_claim_token', claimToken)
-      .select('id');
+      .eq('watch_status', 'watch_later')
+      .eq('reminder_claim_token', claimToken);
+
+    if (outcome.expectedNextReminderAt !== undefined) {
+      query = outcome.expectedNextReminderAt === null
+        ? query.is('next_reminder_at', null)
+        : query.eq('next_reminder_at', outcome.expectedNextReminderAt);
+    }
+
+    const { data, error } = await query.select('id');
 
     if (error) {
       throw new Error(`Failed to record reminder delivery outcome: ${error.message}`);
@@ -2297,6 +2334,7 @@ export class Repository {
       expectedUpdatedAt?: string | null;
       expectedWatchStatus?: WatchStatus;
       expectedAwaitingReminderChoiceUntil?: string | null;
+      expectedClaimToken?: string;
       newCreatorId?: string;
     }
   ): Promise<boolean> {
@@ -2338,6 +2376,12 @@ export class Repository {
         if (
           options.expectedAwaitingReminderChoiceUntil !== undefined &&
           (reel.awaiting_reminder_choice_until ?? null) !== (options.expectedAwaitingReminderChoiceUntil ?? null)
+        ) {
+          return false;
+        }
+        if (
+          options.expectedClaimToken !== undefined &&
+          reel.reminder_claim_token !== options.expectedClaimToken
         ) {
           return false;
         }
@@ -2414,6 +2458,9 @@ export class Repository {
         query = options.expectedAwaitingReminderChoiceUntil === null
           ? query.is('awaiting_reminder_choice_until', null)
           : query.eq('awaiting_reminder_choice_until', options.expectedAwaitingReminderChoiceUntil);
+      }
+      if (options.expectedClaimToken !== undefined) {
+        query = query.eq('reminder_claim_token', options.expectedClaimToken);
       }
     }
 
@@ -2679,6 +2726,7 @@ export class Repository {
         reel.reminder_claim_token = null;
         reel.reminder_claimed_at = null;
         reel.reminder_claim_expires_at = null;
+        reel.reminder_attempt_count = 0;
         reel.reminder_last_error_category = null;
         reel.reminder_last_error = null;
         reel.updated_at = now;
@@ -2727,6 +2775,7 @@ export class Repository {
         reminder_claim_token: null,
         reminder_claimed_at: null,
         reminder_claim_expires_at: null,
+        reminder_attempt_count: 0,
         reminder_last_error_category: null,
         reminder_last_error: null,
         updated_at: now,
@@ -2829,6 +2878,10 @@ export class Repository {
         stored.next_reminder_at = null;
         stored.reminder_interval_seconds = null;
         stored.awaiting_reminder_choice_until = null;
+        stored.reminder_delivery_status = 'idle';
+        stored.reminder_claim_token = null;
+        stored.reminder_claimed_at = null;
+        stored.reminder_claim_expires_at = null;
         stored.updated_at = now;
         return {
           cancelledReel: { ...stored, creator: memoryStore.creators.get(stored.creator_id) },
@@ -4555,6 +4608,10 @@ export class Repository {
     if (status !== 'watch_later') {
       updatePayload.next_reminder_at = null;
       updatePayload.awaiting_reminder_choice_until = null;
+      updatePayload.reminder_delivery_status = 'idle';
+      updatePayload.reminder_claim_token = null;
+      updatePayload.reminder_claimed_at = null;
+      updatePayload.reminder_claim_expires_at = null;
     }
 
     let query = supabase.from('saved_reels').update(updatePayload).eq('id', id);
@@ -4841,6 +4898,13 @@ export class Repository {
         reel.reminder_interval_hours = defaultHours;
         reel.reminder_interval_seconds = defaultHours * 3600;
         reel.next_reminder_at = targetIso;
+        reel.reminder_delivery_status = 'scheduled';
+        reel.reminder_claim_token = null;
+        reel.reminder_claimed_at = null;
+        reel.reminder_claim_expires_at = null;
+        reel.reminder_attempt_count = 0;
+        reel.reminder_last_error_category = null;
+        reel.reminder_last_error = null;
         reel.updated_at = now.toISOString();
         return { reel: { ...reel, creator: memoryStore.creators.get(reel.creator_id) }, targetTime };
       }
@@ -4855,6 +4919,13 @@ export class Repository {
         reminder_interval_hours: defaultHours,
         reminder_interval_seconds: defaultHours * 3600,
         next_reminder_at: targetIso,
+        reminder_delivery_status: 'scheduled',
+        reminder_claim_token: null,
+        reminder_claimed_at: null,
+        reminder_claim_expires_at: null,
+        reminder_attempt_count: 0,
+        reminder_last_error_category: null,
+        reminder_last_error: null,
         updated_at: now.toISOString(),
       })
       .eq('id', id)
@@ -5361,6 +5432,11 @@ export class Repository {
             count++;
           }
         }
+        for (const [id, evt] of memoryStore.webhookEvents.entries()) {
+          if (evt.sender_id === trimmed) {
+            memoryStore.webhookEvents.delete(id);
+          }
+        }
         return count;
       }
 
@@ -5388,6 +5464,15 @@ export class Repository {
 
       if (error) {
         throw new Error(`Failed to delete user data for sender ${trimmed}: ${error.message}`);
+      }
+
+      const { error: webhookDelErr } = await supabase
+        .from('webhook_events')
+        .delete()
+        .eq('sender_id', trimmed);
+
+      if (webhookDelErr) {
+        throw new Error(`Failed to delete webhook events for sender ${trimmed}: ${webhookDelErr.message}`);
       }
       return data?.length || 0;
     } finally {
@@ -5559,10 +5644,14 @@ export class Repository {
         })
         .eq('id', (candidate as { id: string }).id)
         .in('status', claimableStatuses)
+        .lte('next_attempt_at', nowIso)
         .or(`claim_expires_at.is.null,claim_expires_at.lte.${nowIso}`)
         .select('*');
 
-      if (!claimErr && Array.isArray(updated) && updated.length > 0) {
+      if (claimErr) {
+        throw new Error(`Failed to claim pending webhook event: ${claimErr.message}`);
+      }
+      if (Array.isArray(updated) && updated.length > 0) {
         claimed.push(updated[0] as WebhookEventRecord);
       }
     }
@@ -5757,7 +5846,10 @@ export class Repository {
           .from('webhook_events')
           .select('*', { count: 'exact', head: true })
           .eq('status', status);
-        if (!error && typeof count === 'number') {
+        if (error) {
+          throw new Error(`Failed to query webhook_events count for ${status}: ${error.message}`);
+        }
+        if (typeof count === 'number') {
           counts[key] = count;
         }
       })

@@ -3,6 +3,7 @@ import { buildMetaGraphUrl, getMetaGraphApiVersion } from '../config.ts';
 import { generateUserVaultKey, getAdminVaultKey, createOtp, isOtpActive, OtpCapacityError, isHostedOrProductionEnvironment } from './vaultAuthService.ts';
 import { safeStringEqual } from '../middleware/security.ts';
 import { Repository, SenderReminderConflictError, SenderDeletionBarrierError } from '../db/repository.ts';
+import { isSupabaseConfigured } from '../db/client.ts';
 import { fetchReelMetadata } from './reelMetadataResolver.ts';
 import { parseDuration, formatTargetTime, isSameInstant } from '../utils/duration.ts';
 import { getTimeZoneSummary } from '../utils/timezone.ts';
@@ -1400,7 +1401,7 @@ export class MetaInstagramBotService {
       }
     }
 
-    const uniqueMids = Array.from(new Set(mids));
+    const uniqueMids = Array.from(new Set(mids)).sort();
     const eventKey =
       uniqueMids.length > 0
         ? `mid:${uniqueMids.join(',')}`
@@ -1428,6 +1429,10 @@ export class MetaInstagramBotService {
     const meta = this.extractWebhookInboxMetadata(body);
     if (!meta.valid || !meta.eventKey || !meta.objectType) {
       return { valid: false, reason: meta.reason || 'Malformed webhook payload' };
+    }
+
+    if (isHostedOrProductionEnvironment() && !isSupabaseConfigured()) {
+      throw new Error('Cannot durably persist webhook event in hosted/production environment without Supabase configured');
     }
 
     const { inserted, record } = await Repository.enqueueWebhookEvent({
@@ -1468,9 +1473,10 @@ export class MetaInstagramBotService {
     let failed = 0;
 
     try {
-      const events = await Repository.claimPendingWebhookEvents(limit, 120);
-      for (const evt of events) {
-        if (!evt.claim_token) continue;
+      for (let processedCount = 0; processedCount < limit; processedCount++) {
+        const events = await Repository.claimPendingWebhookEvents(1, 120);
+        const evt = events[0];
+        if (!evt || !evt.claim_token) break;
         const startMs = Date.now();
         try {
           await this.handleWebhookPayload(evt.payload);

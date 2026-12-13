@@ -116,24 +116,17 @@ test('ReminderWorker - expired claim lease is recovered after worker crash; watc
       nextReminderAt: dueIso,
     });
 
-    // Simulate worker A acquiring lease and crashing after lease expiry
-    const claim = await Repository.claimDueReminder(crashedReel.id, dueIso, 1);
+    // Simulate worker A acquiring a short 50ms lease and crashing before completion
+    const claim = await Repository.claimDueReminder(crashedReel.id, dueIso, 0.05);
     assert.strictEqual(claim.claimed, true);
-    // Force expiry into the past directly via memory item timestamp
-    const storeItem = await Repository.getSavedItemById(crashedReel.id);
-    assert.ok(storeItem);
     const dueReelsBeforeExpiry = await Repository.getReelsDueForReminder();
     assert.strictEqual(dueReelsBeforeExpiry.length, 0, 'Active lease must hide item from other workers');
 
-    // Wait 1.1s for 1s lease? Even faster: claimDueReminder accepts negative/0? We clamped Math.max(10, leaseSeconds).
-    // Let's test lease recovery directly by checking claimDueReminder refuses while active, and test window_expired + ambiguous outcomes below.
     const secondClaimWhileActive = await Repository.claimDueReminder(crashedReel.id, dueIso, 60);
     assert.strictEqual(secondClaimWhileActive.claimed, false, 'Second worker cannot steal an active claim');
 
-    // Release claim as if worker gracefully aborted pre-send, then dispatch recurring reminder
-    assert.ok(claim.claimToken);
-    const released = await Repository.releaseReminderClaim(crashedReel.id, claim.claimToken, 'scheduled');
-    assert.strictEqual(released, true);
+    // Wait for lease to expire naturally (no manual releaseReminderClaim)
+    await new Promise((r) => setTimeout(r, 80));
 
     const worker = new ReminderWorker();
     const sentRecipients: string[] = [];
@@ -300,14 +293,27 @@ test('POST /api/instagram/webhook - validates signature, rejects malformed, fail
     }
 
     // 4. Valid event persisted BEFORE 200 + duplicate redelivery deduplicated
-    const okRes1 = await fetch(`${baseUrl}/api/instagram/webhook`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-hub-signature-256': signWebhookBody(validPayload, 'test_webhook_secret_123'),
-      },
-      body: validPayload,
-    });
+    let persistedCountBeforeResponse = 0;
+    const realEnqueue = Repository.enqueueWebhookEvent;
+    Repository.enqueueWebhookEvent = async (...args: Parameters<typeof realEnqueue>) => {
+      const result = await realEnqueue(...args);
+      persistedCountBeforeResponse++;
+      return result;
+    };
+    let okRes1: Response;
+    try {
+      okRes1 = await fetch(`${baseUrl}/api/instagram/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-hub-signature-256': signWebhookBody(validPayload, 'test_webhook_secret_123'),
+        },
+        body: validPayload,
+      });
+      assert.strictEqual(persistedCountBeforeResponse, 1, 'Webhook must be persisted before HTTP 200 is returned');
+    } finally {
+      Repository.enqueueWebhookEvent = realEnqueue;
+    }
     assert.strictEqual(okRes1.status, 200);
     assert.strictEqual(await okRes1.text(), 'EVENT_RECEIVED');
 
@@ -378,6 +384,15 @@ test('MetaInstagramBotService.drainWebhookInbox - recovers pending events after 
 
   const firstDrain = await bot.drainWebhookInbox(10);
   assert.strictEqual(firstDrain.failed, 1);
+
+  const statsAfterFail = await Repository.getWebhookInboxStats();
+  assert.strictEqual(statsAfterFail.failed, 1, 'Failed event must remain in failed state with backoff');
+  assert.strictEqual(statsAfterFail.processing, 0);
+
+  // Also verify deleteUserDataForSender removes sender webhook inbox records
+  await Repository.deleteUserDataForSender('sender_crash_wb');
+  const statsAfterDelete = await Repository.getWebhookInboxStats();
+  assert.strictEqual(statsAfterDelete.failed, 0, 'deleteUserDataForSender must clear sender webhook_events');
 
   // Also test direct markWebhookEventFailed -> dead_letter after maxAttempts
   const dead = await Repository.enqueueWebhookEvent({
