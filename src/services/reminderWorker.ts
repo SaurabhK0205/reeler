@@ -1,5 +1,6 @@
 import { loadConfig, getMetaGraphApiVersion } from '../config.ts';
 import { Repository } from '../db/repository.ts';
+import { isSupabaseConfigured } from '../db/client.ts';
 import { InstagramActionClient } from './instagramActionClient.ts';
 import type { InboundMessage } from './instagramActionClient.ts';
 import { MetaInstagramBotService, type DirectMessageDeliveryResult } from './metaInstagramBotService.ts';
@@ -27,6 +28,8 @@ export class ReminderWorker {
   private isRunning = false;
   private dmInterval: NodeJS.Timeout | null = null;
   private reminderInterval: NodeJS.Timeout | null = null;
+  private inboxInterval: NodeJS.Timeout | null = null;
+  private activeTasks = new Set<Promise<void>>();
   private adminThreadId: string | null = null;
   private adminUserId: string | null = null;
   private isDispatching = false;
@@ -125,51 +128,107 @@ export class ReminderWorker {
     this.failedItemAttempts.set(itemId, attempts);
   }
 
+  private trackActiveTask(task: Promise<void>): Promise<void> {
+    const tracked = task.finally(() => {
+      this.activeTasks.delete(tracked);
+    });
+    this.activeTasks.add(tracked);
+    return tracked;
+  }
+
   /**
-   * Starts the background DM polling and reminder dispatch loops.
+   * Starts the independent background worker loops based on each responsibility's own prerequisites:
+   * 1. Legacy DM scraper (only when Instagram web-session credentials + admin username are configured)
+   * 2. Reminder & awaiting-choice dispatcher (when Meta Bot or legacy scraper is configured)
+   * 3. Durable webhook inbox drainer (when Supabase or Meta Bot is configured)
    */
-  start() {
+  start(): void {
+    if (this.isRunning) return;
     const config = loadConfig();
     const hasScraperAuth = config.instagram.isConfigured && Boolean(config.instagram.adminUsername);
     const hasMetaBotAuth = this.metaBot.isConfigured;
+    const hasInboxBacking = isSupabaseConfigured() || hasMetaBotAuth;
 
-    if (!hasScraperAuth && !hasMetaBotAuth) {
-      console.log('[ReminderWorker] Neither Instagram credentials nor Meta Bot credentials configured. Inbound DM and reminder worker idle.');
+    if (!hasScraperAuth && !hasMetaBotAuth && !hasInboxBacking) {
+      console.log('[ReminderWorker] No worker responsibilities configured; background loops idle.');
       return;
     }
 
     this.isRunning = true;
 
-    // 1. Initial check & loop for inbound DMs (legacy scraper only)
+    // 1. Legacy DM scraper loop (independent)
     if (hasScraperAuth) {
-      console.log('[ReminderWorker] Starting DM listener for configured admin account...');
-      this.pollInboundDMs();
+      console.log('[ReminderWorker] Starting legacy DM listener for configured admin account...');
+      void this.trackActiveTask(
+        this.pollInboundDMs().catch((err) => console.error('[ReminderWorker][scraper] DM poll error:', err?.message || err))
+      );
       this.dmInterval = setInterval(() => {
-        this.pollInboundDMs().catch((err) => console.error('[ReminderWorker] DM poll error:', err.message));
+        if (!this.isRunning) return;
+        void this.trackActiveTask(
+          this.pollInboundDMs().catch((err) => console.error('[ReminderWorker][scraper] DM poll error:', err?.message || err))
+        );
       }, config.reminders.dmPollingIntervalMs);
+      this.dmInterval.unref();
     } else {
-      console.log('[ReminderWorker] Legacy DM scraper not configured. Relying on Meta Webhooks for inbound messages.');
+      console.log('[ReminderWorker] Legacy DM scraper not configured; skipping scraper loop.');
     }
 
-    // 2. Loop for dispatching due reminders, draining durable webhook inbox, and checking 10-minute awaiting choice windows
-    console.log('[ReminderWorker] Starting reminder dispatcher and choice scheduler...');
-    this.checkDueReminders().catch((err) => console.error('[ReminderWorker] Reminder dispatch error:', err.message));
-    this.checkAwaitingChoices().catch((err) => console.error('[ReminderWorker] Choice check error:', err.message));
-    this.metaBot.drainWebhookInbox().catch((err) => console.error('[ReminderWorker] Webhook inbox drain error:', err.message));
-    this.reminderInterval = setInterval(() => {
-      this.checkDueReminders().catch((err) => console.error('[ReminderWorker] Reminder dispatch error:', err.message));
-      this.checkAwaitingChoices().catch((err) => console.error('[ReminderWorker] Choice check error:', err.message));
-      this.metaBot.drainWebhookInbox().catch((err) => console.error('[ReminderWorker] Webhook inbox drain error:', err.message));
-    }, 3000);
+    // 2. Reminder & awaiting-choice dispatch loop (independent of scraper and inbox)
+    if (hasMetaBotAuth || hasScraperAuth) {
+      console.log('[ReminderWorker] Starting reminder dispatcher and choice scheduler...');
+      const runReminderTick = () => {
+        if (!this.isRunning) return;
+        void this.trackActiveTask(
+          this.checkDueReminders().catch((err) => console.error('[ReminderWorker][reminders] Dispatch error:', err?.message || err))
+        );
+        void this.trackActiveTask(
+          this.checkAwaitingChoices().catch((err) => console.error('[ReminderWorker][choices] Check error:', err?.message || err))
+        );
+      };
+      runReminderTick();
+      this.reminderInterval = setInterval(runReminderTick, 3000);
+      this.reminderInterval.unref();
+    } else {
+      console.log('[ReminderWorker] Outbound DM channels not configured; skipping reminder dispatch loop.');
+    }
+
+    // 3. Durable webhook inbox drain loop (independent of outbound DM credentials)
+    if (hasInboxBacking) {
+      console.log('[ReminderWorker] Starting durable webhook inbox drainer...');
+      const runInboxTick = () => {
+        if (!this.isRunning) return;
+        void this.trackActiveTask(
+          this.metaBot.drainWebhookInbox().then(() => undefined).catch((err) =>
+            console.error('[ReminderWorker][webhook_inbox] Drain error:', err?.message || err)
+          )
+        );
+      };
+      runInboxTick();
+      this.inboxInterval = setInterval(runInboxTick, 3000);
+      this.inboxInterval.unref();
+    }
   }
 
   /**
-   * Stops background polling and interval timers cleanly.
+   * Stops all background polling/dispatch intervals and waits for active in-flight tasks.
    */
-  stop() {
+  async stop(): Promise<void> {
     this.isRunning = false;
-    if (this.dmInterval) clearInterval(this.dmInterval);
-    if (this.reminderInterval) clearInterval(this.reminderInterval);
+    if (this.dmInterval) {
+      clearInterval(this.dmInterval);
+      this.dmInterval = null;
+    }
+    if (this.reminderInterval) {
+      clearInterval(this.reminderInterval);
+      this.reminderInterval = null;
+    }
+    if (this.inboxInterval) {
+      clearInterval(this.inboxInterval);
+      this.inboxInterval = null;
+    }
+    if (this.activeTasks.size > 0) {
+      await Promise.allSettled(Array.from(this.activeTasks));
+    }
     console.log('[ReminderWorker] Stopped.');
   }
 

@@ -113,7 +113,7 @@ A complete, self-contained SQL script is maintained in [`schema.sql`](schema.sql
 > **Repository Invariant**: Whenever a new migration is created or any change is made to the database schema, `schema.sql` MUST be updated in sync so local and self-hosted environments always match the latest schema.
 
 ### Incremental Migrations
-Alternatively, apply the migrations in [`supabase/migrations/`](supabase/migrations/) sequentially (`001_initial_schema.sql` through `016_saved_reels_sender_watch_order_index.sql`).
+Alternatively, apply the migrations in [`supabase/migrations/`](supabase/migrations/) sequentially (`001_initial_schema.sql` through `018_atomic_claims_idempotency_and_durable_auth.sql`).
 
 ### Configure `.env`
 Copy your Project API URL and `service_role` key into `.env`:
@@ -146,7 +146,7 @@ Endpoints exposed by the server:
 Reeler enforces a multi-tier automated quality gate to guarantee senior engineering standards, protect database parity, and eliminate AI slop:
 
 ### 1. Pre-Push Local Suite
-Run `npm test` before committing. All 24 test suites / 64 tests must pass cleanly.
+Run `npm test` before committing. All 9 test suites must pass cleanly.
 
 ### 2. NVIDIA Nemotron 3 Ultra 550B Deep Reasoning Auditor (`.github/workflows/ai-code-review.yml`)
 - High-capacity reasoning auditor (`scripts/nemotron-pr-review.mjs`) running on same-repository, non-bot pull requests via NVIDIA's OpenAI-compatible NIM endpoint (`https://integrate.api.nvidia.com/v1`), with OpenRouter, Groq, and SambaNova fallbacks.

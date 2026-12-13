@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { buildMetaGraphUrl, getMetaGraphApiVersion } from '../config.ts';
-import { generateUserVaultKey, getAdminVaultKey, createOtp, isOtpActive, OtpCapacityError, isHostedOrProductionEnvironment } from './vaultAuthService.ts';
+import { generateUserVaultKey, getAdminVaultKey, createOtpDurable, isOtpActiveDurable, OtpCapacityError, isHostedOrProductionEnvironment } from './vaultAuthService.ts';
 import { safeStringEqual } from '../middleware/security.ts';
 import { Repository, SenderReminderConflictError, SenderDeletionBarrierError } from '../db/repository.ts';
 import { isSupabaseConfigured } from '../db/client.ts';
@@ -772,12 +772,37 @@ export class MetaInstagramBotService {
     text: string,
     delivery?: WebhookDeliveryContext
   ): Promise<boolean> {
-    const ok = await this.sendDirectMessage(recipientId, text);
-    if (!ok && delivery) {
+    const hasCustomWrapper =
+      this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
+    if (hasCustomWrapper) {
+      const ok = await this.sendDirectMessage(recipientId, text);
+      if (!ok && delivery) {
+        delivery.anyDeliveryFailed = true;
+        delivery.unsentMessages.push(text);
+      }
+      return ok;
+    }
+
+    const result = await this.sendDirectMessageWithResult(recipientId, text);
+    if (!result.delivered && delivery) {
+      if (result.ambiguous) {
+        console.warn(
+          JSON.stringify({
+            level: 'warn',
+            component: 'meta_webhook_reply',
+            event: 'webhook_reply_ambiguous',
+            recipient: redactSenderId(recipientId),
+            opId: delivery.opId,
+            errorCategory: result.errorCategory,
+          })
+        );
+        // Do not enqueue ambiguous replies for automatic retry to prevent duplicate DMs.
+        return false;
+      }
       delivery.anyDeliveryFailed = true;
       delivery.unsentMessages.push(text);
     }
-    return ok;
+    return result.delivered;
   }
 
   /**
@@ -1109,7 +1134,8 @@ export class MetaInstagramBotService {
     sourceLabel: 'messaging' | 'change' | 'deferred_share_prompt_retry',
     attempt: number = 0,
     existingOpId?: string,
-    retryState: WebhookRetryState = {}
+    retryState: WebhookRetryState = {},
+    options?: { persistInInboxMode?: boolean }
   ): Promise<void> {
     let reelUrl: string | null = null;
     let attachmentType: string | null = null;
@@ -1201,15 +1227,33 @@ export class MetaInstagramBotService {
     }
 
     let shouldScheduleRetry = false;
+    let deferredFailureError: Error | null = null;
+    const persistInInboxMode = Boolean(options?.persistInInboxMode);
 
     try {
-      // If a prior attempt already committed state and only failed sending reply DM(s),
-      // retry only the remaining unsent DM(s) without repeating the mutation.
-      const pending = this.pendingRepliesByMid.get(opId);
+      // Load durable business-operation checkpoint (survives restarts and multi-instance claims)
+      const durableCheckpoint = await Repository.getWebhookOperationCheckpoint(opId).catch(() => null);
+
+      // Hydrate pending reply context from durable checkpoint if process-local map lacks it
+      let pending = this.pendingRepliesByMid.get(opId);
+      if (
+        !pending &&
+        durableCheckpoint?.pending_replies &&
+        durableCheckpoint.reply_expires_at &&
+        Date.parse(durableCheckpoint.reply_expires_at) > Date.now()
+      ) {
+        pending = {
+          ...durableCheckpoint.pending_replies,
+          expiresAt: Date.parse(durableCheckpoint.reply_expires_at),
+        };
+        this.pendingRepliesByMid.set(opId, pending);
+      }
+
       if (pending && pending.expiresAt > Date.now()) {
-        if (pending.otpCode && !isOtpActive(pending.otpCode)) {
+        if (pending.otpCode && !(await isOtpActiveDurable(pending.otpCode))) {
           // A newer login code superseded (or already consumed/expired) this OTP; discard stale reply.
           this.markWebhookMidCompleted(opId);
+          await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
           return;
         }
         if (pending.targetReelId) {
@@ -1226,6 +1270,7 @@ export class MetaInstagramBotService {
           ) {
             // Choice already settled, deadline expired, status superseded, or item cancelled/watched; discard stale prompt replay.
             this.markWebhookMidCompleted(opId);
+            await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
             return;
           }
         }
@@ -1244,7 +1289,17 @@ export class MetaInstagramBotService {
         }
         if (!failed) {
           this.markWebhookMidCompleted(opId);
+          await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
         } else {
+          const pendingPayload = {
+            recipientId: pending.recipientId,
+            messages: remaining,
+            otpCode: pending.otpCode,
+            targetReelId: pending.targetReelId,
+            expectedAwaitingUntil: pending.expectedAwaitingUntil,
+            isStatusReply: pending.isStatusReply,
+            expectedNextReminderAt: pending.expectedNextReminderAt,
+          };
           this.recordPendingWebhookReplies(
             opId,
             pending.recipientId,
@@ -1255,6 +1310,7 @@ export class MetaInstagramBotService {
             pending.isStatusReply,
             pending.expectedNextReminderAt
           );
+          await Repository.saveWebhookOperationPendingReplies(opId, senderId, pendingPayload).catch(() => {});
           shouldScheduleRetry = true;
         }
         return;
@@ -1263,8 +1319,8 @@ export class MetaInstagramBotService {
         this.pendingRepliesByMid.delete(opId);
       }
       // If the mutation already committed within Meta's 24h redelivery window (even after pending
-      // reply text expired), never re-execute the command and risk repeating a stateful mutation.
-      if (this.hasCommittedWebhookMutation(opId)) {
+      // reply text expired or across restarts), never re-execute the command and risk repeating a stateful mutation.
+      if (this.hasCommittedWebhookMutation(opId) || durableCheckpoint?.state_mutated) {
         const isDeferredPending = this.pendingSharePrompts.get(senderId)?.opId === opId;
         if (!isDeferredPending) {
           this.markWebhookMidCompleted(opId);
@@ -1294,11 +1350,13 @@ export class MetaInstagramBotService {
 
       if (delivery.stateMutated) {
         this.markWebhookMutationCommitted(opId);
+        await Repository.markWebhookOperationMutationCommitted(opId, senderId).catch(() => {});
       }
 
       if (!delivery.anyDeliveryFailed) {
         if (!delivery.isDeferredReply) {
           this.markWebhookMidCompleted(opId);
+          await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
         }
       } else {
         if (delivery.stateMutated && delivery.unsentMessages.length > 0) {
@@ -1306,6 +1364,15 @@ export class MetaInstagramBotService {
             delivery.retryState.expectedNextReminderAt ||
             delivery.retryState.pinnedDurationUpdatesReshare
           );
+          const pendingPayload = {
+            recipientId: senderId,
+            messages: delivery.unsentMessages,
+            otpCode: delivery.issuedOtpCode,
+            targetReelId: delivery.retryState.pinnedDurationTargetReel?.id,
+            expectedAwaitingUntil: isStatusReply ? null : delivery.retryState.expectedAwaitingReminderChoiceUntil,
+            isStatusReply,
+            expectedNextReminderAt: delivery.retryState.expectedNextReminderAt,
+          };
           this.recordPendingWebhookReplies(
             opId,
             senderId,
@@ -1316,18 +1383,21 @@ export class MetaInstagramBotService {
             isStatusReply,
             delivery.retryState.expectedNextReminderAt
           );
+          await Repository.saveWebhookOperationPendingReplies(opId, senderId, pendingPayload).catch(() => {});
         }
         // The route already returned 200 EVENT_RECEIVED before dispatch, so Meta will not redeliver
         // this event; schedule a bounded internal retry preserving the opId and mutation checkpoint.
         shouldScheduleRetry = true;
+        deferredFailureError = new Error(`Webhook reply delivery failed for operation ${opId}`);
       }
-    } catch (error) {
+    } catch (error: any) {
       console.error('[MetaIG] Failed to process %s event for sender %s:', sourceLabel, senderId, error);
       // The route already sent 200 before dispatch; schedule a bounded internal retry after releasing claim.
       shouldScheduleRetry = true;
+      deferredFailureError = error instanceof Error ? error : new Error(String(error));
     } finally {
       this.inFlightMessageIds.delete(opId);
-      if (shouldScheduleRetry) {
+      if (shouldScheduleRetry && !persistInInboxMode) {
         this.scheduleWebhookRetry(opId, attempt, () =>
           this.dispatchWebhookMessage(
             senderId,
@@ -1341,6 +1411,10 @@ export class MetaInstagramBotService {
           )
         );
       }
+    }
+
+    if (shouldScheduleRetry && persistInInboxMode) {
+      throw deferredFailureError || new Error(`Webhook processing requires durable retry for ${opId}`);
     }
   }
 
@@ -1479,7 +1553,7 @@ export class MetaInstagramBotService {
         if (!evt || !evt.claim_token) break;
         const startMs = Date.now();
         try {
-          await this.handleWebhookPayload(evt.payload);
+          await this.handleWebhookPayload(evt.payload, { throwOnRetryableFailure: true });
           await Repository.markWebhookEventProcessed(evt.id, evt.claim_token);
           processed++;
           console.log(
@@ -1533,7 +1607,8 @@ export class MetaInstagramBotService {
   /**
    * Handles incoming webhook event payload from Meta Graph API
    */
-  async handleWebhookPayload(body: any): Promise<void> {
+  async handleWebhookPayload(body: any, options?: { throwOnRetryableFailure?: boolean }): Promise<void> {
+    const persistInInboxMode = Boolean(options?.throwOnRetryableFailure);
     if (isHostedOrProductionEnvironment()) {
       const entryCount = Array.isArray(body?.entry) ? body.entry.length : 0;
       console.log(`[MetaIG] Webhook received event object="${body?.object || 'unknown'}" entries=${entryCount}`);
@@ -1563,7 +1638,11 @@ export class MetaInstagramBotService {
             mid,
             text,
             event.message?.attachments,
-            'messaging'
+            'messaging',
+            0,
+            undefined,
+            {},
+            { persistInInboxMode }
           );
         }
 
@@ -1587,7 +1666,11 @@ export class MetaInstagramBotService {
               mid,
               text,
               val.message?.attachments,
-              'change'
+              'change',
+              0,
+              undefined,
+              {},
+              { persistInInboxMode }
             );
           }
         }
@@ -2531,7 +2614,8 @@ export class MetaInstagramBotService {
       const session = isSenderAdmin ? { role: 'admin' as const } : { role: 'user' as const, senderId };
       let otpCode: string;
       try {
-        otpCode = createOtp(session);
+        const created = await createOtpDurable(session);
+        otpCode = created.code;
       } catch (error) {
         if (error instanceof OtpCapacityError) {
           await this.deliverReply(

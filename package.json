@@ -13,7 +13,7 @@
     "lint": "eslint src",
     "format:check": "prettier --check \"src/**/*.ts\"",
     "format": "prettier --write \"src/**/*.ts\"",
-    "test": "node --experimental-strip-types tests/archiveImportService.test.ts && node --experimental-strip-types tests/metaInstagramBotService.test.ts && node --experimental-strip-types tests/adaptivePlayer.test.ts && node --experimental-strip-types tests/vaultAuth.test.ts && node --experimental-strip-types tests/compliancePages.test.ts && node --experimental-strip-types tests/durationTimezone.test.ts && node --experimental-strip-types tests/securityIdempotency.test.ts && node --experimental-strip-types tests/reminderReliabilityAndWebhookInbox.test.ts"
+    "test": "node --experimental-strip-types tests/archiveImportService.test.ts && node --experimental-strip-types tests/metaInstagramBotService.test.ts && node --experimental-strip-types tests/adaptivePlayer.test.ts && node --experimental-strip-types tests/vaultAuth.test.ts && node --experimental-strip-types tests/compliancePages.test.ts && node --experimental-strip-types tests/durationTimezone.test.ts && node --experimental-strip-types tests/securityIdempotency.test.ts && node --experimental-strip-types tests/reminderReliabilityAndWebhookInbox.test.ts && node --experimental-strip-types tests/pgConcurrency.test.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.48.1",
