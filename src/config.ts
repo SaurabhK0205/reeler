@@ -17,9 +17,43 @@ export interface AppConfig {
     dmPollingIntervalMs: number;
     reminderCheckIntervalMs: number;
   };
+  meta: {
+    graphApiVersion: string;
+  };
   server: {
     port: number;
   };
+}
+
+export const DEFAULT_META_GRAPH_API_VERSION = 'v27.0';
+const META_GRAPH_VERSION_PATTERN = /^v\d+\.\d+$/;
+let warnedInvalidGraphVersion: string | null = null;
+
+/**
+ * Resolves the configured Meta Graph API version, defaulting to a currently
+ * supported version and validating the `v<major>.<minor>` format.
+ */
+export function getMetaGraphApiVersion(): string {
+  const raw = process.env.META_GRAPH_API_VERSION?.trim();
+  if (!raw) return DEFAULT_META_GRAPH_API_VERSION;
+  if (META_GRAPH_VERSION_PATTERN.test(raw)) return raw;
+  if (warnedInvalidGraphVersion !== raw) {
+    warnedInvalidGraphVersion = raw;
+    console.warn(
+      '[Config] Invalid META_GRAPH_API_VERSION %j; falling back to %s.',
+      raw,
+      DEFAULT_META_GRAPH_API_VERSION
+    );
+  }
+  return DEFAULT_META_GRAPH_API_VERSION;
+}
+
+/**
+ * Builds a Meta Graph API URL using the centralized Graph API version.
+ */
+export function buildMetaGraphUrl(path: string, version: string = getMetaGraphApiVersion()): string {
+  const cleanPath = path.replace(/^\/+/, '');
+  return `https://graph.facebook.com/${version}/${cleanPath}`;
 }
 
 export function loadConfig(): AppConfig {
@@ -57,6 +91,9 @@ export function loadConfig(): AppConfig {
       defaultIntervalHours,
       dmPollingIntervalMs,
       reminderCheckIntervalMs,
+    },
+    meta: {
+      graphApiVersion: getMetaGraphApiVersion(),
     },
     server: {
       port,

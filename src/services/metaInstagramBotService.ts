@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { buildMetaGraphUrl, getMetaGraphApiVersion } from '../config.ts';
 import { generateUserVaultKey, getAdminVaultKey, createOtp, isOtpActive, OtpCapacityError, isHostedOrProductionEnvironment } from './vaultAuthService.ts';
 import { safeStringEqual } from '../middleware/security.ts';
 import { Repository, SenderReminderConflictError, SenderDeletionBarrierError } from '../db/repository.ts';
@@ -33,19 +34,117 @@ import {
   format24HourWindowNotice,
 } from '../utils/reelMessages.ts';
 
-/**
- * Options for sending messages via Meta Graph API.
- */
-export interface SendDirectMessageOptions {
-  /**
-   * Optional message tag (e.g. 'HUMAN_AGENT' to message users up to 7 days after their last interaction).
-   */
-  tag?: 'HUMAN_AGENT';
-  /**
-   * If true (default), automatically attempts fallback with the HUMAN_AGENT tag
-   * when standard delivery fails due to the 24-hour messaging window having elapsed.
-   */
-  allowHumanAgentFallback?: boolean;
+export type DirectMessageErrorCategory =
+  | 'none'
+  | 'not_configured'
+  | 'window_expired'
+  | 'auth_failed'
+  | 'recipient_unavailable'
+  | 'rate_limited'
+  | 'transient'
+  | 'api_error';
+
+export interface DirectMessageDeliveryResult {
+  delivered: boolean;
+  errorCategory: DirectMessageErrorCategory;
+  retryable: boolean;
+  ambiguous?: boolean;
+  statusCode?: number;
+  graphCode?: number;
+  graphSubcode?: number;
+  messageId?: string;
+  errorMessage?: string;
+  graphApiVersion: string;
+}
+
+function redactSenderId(senderId: string): string {
+  const trimmed = String(senderId || '').trim();
+  if (!trimmed) return '(unknown)';
+  if (trimmed.length <= 6) return `***${trimmed.slice(-2)}`;
+  return `***${trimmed.slice(-4)}`;
+}
+
+export function classifyMetaGraphError(
+  statusCode: number,
+  errorData: unknown
+): {
+  errorCategory: DirectMessageErrorCategory;
+  retryable: boolean;
+  graphCode?: number;
+  graphSubcode?: number;
+  errorMessage?: string;
+} {
+  const errObj =
+    errorData && typeof errorData === 'object' && (errorData as Record<string, unknown>).error && typeof (errorData as Record<string, unknown>).error === 'object'
+      ? ((errorData as Record<string, unknown>).error as Record<string, unknown>)
+      : null;
+
+  const graphCode = typeof errObj?.code === 'number' ? errObj.code : undefined;
+  const graphSubcode = typeof errObj?.error_subcode === 'number' ? errObj.error_subcode : undefined;
+  const errorMessage = typeof errObj?.message === 'string' ? errObj.message : undefined;
+
+  if (isMetaMessagingWindowError(errorData)) {
+    return {
+      errorCategory: 'window_expired',
+      retryable: false,
+      graphCode,
+      graphSubcode,
+      errorMessage: errorMessage || '24-hour standard messaging window has expired',
+    };
+  }
+
+  if (statusCode === 429 || graphCode === 4 || graphCode === 17 || graphCode === 32 || graphCode === 613) {
+    return {
+      errorCategory: 'rate_limited',
+      retryable: true,
+      graphCode,
+      graphSubcode,
+      errorMessage: errorMessage || `Rate limited by Meta Graph API (HTTP ${statusCode})`,
+    };
+  }
+
+  if (statusCode === 401 || statusCode === 403 || graphCode === 190 || graphCode === 200 || graphCode === 10) {
+    return {
+      errorCategory: 'auth_failed',
+      retryable: false,
+      graphCode,
+      graphSubcode,
+      errorMessage: errorMessage || `Meta Graph API authentication/permission failure (HTTP ${statusCode})`,
+    };
+  }
+
+  if (
+    graphCode === 551 ||
+    graphSubcode === 2018109 ||
+    graphSubcode === 2018001 ||
+    (statusCode >= 400 && statusCode < 500 && typeof errorMessage === 'string' && /not available|cannot receive|recipient/i.test(errorMessage))
+  ) {
+    return {
+      errorCategory: 'recipient_unavailable',
+      retryable: false,
+      graphCode,
+      graphSubcode,
+      errorMessage: errorMessage || 'Recipient is unavailable or cannot receive messages',
+    };
+  }
+
+  if (statusCode >= 500 || graphCode === 1 || graphCode === 2) {
+    return {
+      errorCategory: 'transient',
+      retryable: true,
+      graphCode,
+      graphSubcode,
+      errorMessage: errorMessage || `Temporary Meta Graph API failure (HTTP ${statusCode})`,
+    };
+  }
+
+  return {
+    errorCategory: 'api_error',
+    retryable: false,
+    graphCode,
+    graphSubcode,
+    errorMessage: errorMessage || `Meta Graph API error (HTTP ${statusCode})`,
+  };
 }
 
 /**
@@ -711,86 +810,144 @@ export class MetaInstagramBotService {
   }
 
   /**
-   * Sends a message to a user via Meta Graph API (automatically splits into safe chunks <= 950 chars).
-   * Supports HUMAN_AGENT tag and automatic fallback when the standard 24-hour messaging window has elapsed.
-   * @param {string} recipientId - The Instagram-scoped ID of the message recipient.
-   * @param {string} text - Message text to send.
-   * @param {SendDirectMessageOptions} [options] - Optional messaging configuration including tags and fallback behavior.
-   * @returns {Promise<boolean>} Resolves to true if all message chunks were delivered successfully.
+   * Sends a Direct Message via Meta Graph API using only the standard 24-hour messaging window
+   * and returns structured delivery/error classification.
+   * Automated replies and scheduled reminders must never attach a HUMAN_AGENT tag.
    */
-  async sendDirectMessage(recipientId: string, text: string, options?: SendDirectMessageOptions): Promise<boolean> {
+  async sendDirectMessageWithResult(recipientId: string, text: string): Promise<DirectMessageDeliveryResult> {
+    const graphApiVersion = getMetaGraphApiVersion();
     if (!this.accessToken) {
       console.warn('[MetaIG] No META_PAGE_ACCESS_TOKEN configured. Cannot send DM reply.');
-      return false;
+      return {
+        delivered: false,
+        errorCategory: 'not_configured',
+        retryable: false,
+        errorMessage: 'META_PAGE_ACCESS_TOKEN is not configured',
+        graphApiVersion,
+      };
     }
 
     const chunks = this.splitMessageIntoChunks(text, 950);
-    let allSuccess = true;
-    const initialTag = options?.tag;
-    const allowFallback = options?.allowHumanAgentFallback !== false;
+    const url = buildMetaGraphUrl('me/messages', graphApiVersion);
+    let lastMessageId: string | undefined;
 
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i];
       try {
-        const url = 'https://graph.facebook.com/v21.0/me/messages';
-        const authHeaders = {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.accessToken}`,
-        };
-        const basePayload: Record<string, unknown> = {
-          recipient: { id: recipientId },
-          message: { text: chunk },
-        };
-        if (initialTag) {
-          basePayload.tag = initialTag;
-        }
-
-        let res = await fetch(url, {
+        const res = await fetch(url, {
           method: 'POST',
-          headers: authHeaders,
-          body: JSON.stringify(basePayload),
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.accessToken}`,
+          },
+          body: JSON.stringify({
+            recipient: { id: recipientId },
+            message: { text: chunk },
+          }),
           signal: AbortSignal.timeout(10000),
         });
 
-        let data = (await res.json()) as any;
-
-        // If standard delivery failed because the 24h window closed, attempt fallback with HUMAN_AGENT tag
-        if (!res.ok && !initialTag && allowFallback && isMetaMessagingWindowError(data)) {
-          console.warn('[MetaIG] 24-hour messaging window closed. Attempting fallback with HUMAN_AGENT tag...');
-          const fallbackPayload = {
-            recipient: { id: recipientId },
-            message: { text: chunk },
-            tag: 'HUMAN_AGENT',
-          };
-          res = await fetch(url, {
-            method: 'POST',
-            headers: authHeaders,
-            body: JSON.stringify(fallbackPayload),
-            signal: AbortSignal.timeout(10000),
-          });
-          data = (await res.json()) as any;
-          if (res.ok) {
-            console.log('[MetaIG] DM delivered via HUMAN_AGENT tag');
-          } else {
-            console.error(
-              '[MetaIG] HUMAN_AGENT tag fallback failed (requires Meta App Review approval for the Human Agent feature)'
-            );
-          }
-        }
+        const data = (await res.json().catch(() => null)) as Record<string, any> | null;
 
         if (!res.ok) {
-          console.error('[MetaIG] Failed to send DM (status %d)', res.status);
-          allSuccess = false;
-          // Stop sending subsequent chunks on failure to avoid out-of-order partial messages
-          break;
-        } else {
-          console.log('[MetaIG] DM sent successfully');
+          const classified = classifyMetaGraphError(res.status, data);
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              component: 'meta_graph_api',
+              event: 'dm_send_failed',
+              recipient: redactSenderId(recipientId),
+              graphApiVersion,
+              statusCode: res.status,
+              errorCategory: classified.errorCategory,
+              graphCode: classified.graphCode,
+              graphSubcode: classified.graphSubcode,
+              retryable: classified.retryable,
+            })
+          );
+          return {
+            delivered: false,
+            errorCategory: classified.errorCategory,
+            retryable: classified.retryable,
+            statusCode: res.status,
+            graphCode: classified.graphCode,
+            graphSubcode: classified.graphSubcode,
+            errorMessage: classified.errorMessage,
+            graphApiVersion,
+          };
         }
+
+        if (!data || typeof data !== 'object' || data.error) {
+          const classified = classifyMetaGraphError(res.status, data);
+          const category = data?.error ? classified.errorCategory : 'api_error';
+          const retryable = data?.error ? classified.retryable : false;
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              component: 'meta_graph_api',
+              event: 'dm_send_unexpected_payload',
+              recipient: redactSenderId(recipientId),
+              graphApiVersion,
+              statusCode: res.status,
+              errorCategory: category,
+            })
+          );
+          return {
+            delivered: false,
+            errorCategory: category,
+            retryable,
+            statusCode: res.status,
+            graphCode: classified.graphCode,
+            graphSubcode: classified.graphSubcode,
+            errorMessage: classified.errorMessage || 'Unexpected or malformed response from Meta Graph API',
+            graphApiVersion,
+          };
+        }
+
+        if (typeof data.message_id !== 'string' || !data.message_id.trim()) {
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              component: 'meta_graph_api',
+              event: 'dm_send_missing_message_id',
+              recipient: redactSenderId(recipientId),
+              graphApiVersion,
+              statusCode: res.status,
+            })
+          );
+          return {
+            delivered: false,
+            errorCategory: 'api_error',
+            retryable: false,
+            statusCode: res.status,
+            errorMessage: 'Meta Graph API response missing message_id',
+            graphApiVersion,
+          };
+        }
+
+        lastMessageId = data.message_id.trim();
       } catch (e: any) {
-        console.error('[MetaIG] Error calling Meta messages API:', e.message);
-        allSuccess = false;
-        // Stop sending on network or timeout exceptions
-        break;
+        const isTimeout = e?.name === 'TimeoutError' || e?.name === 'AbortError';
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            component: 'meta_graph_api',
+            event: 'dm_send_exception',
+            recipient: redactSenderId(recipientId),
+            graphApiVersion,
+            errorCategory: 'transient',
+            ambiguous: isTimeout,
+            errorMessage: e?.message || String(e),
+          })
+        );
+        return {
+          delivered: false,
+          errorCategory: 'transient',
+          retryable: true,
+          ambiguous: isTimeout,
+          errorMessage: e?.message || String(e),
+          graphApiVersion,
+        };
       }
 
       // Apply inter-chunk delay only between consecutive chunks, never after the final chunk
@@ -799,7 +956,21 @@ export class MetaInstagramBotService {
       }
     }
 
-    return allSuccess;
+    return {
+      delivered: true,
+      errorCategory: 'none',
+      retryable: false,
+      messageId: lastMessageId,
+      graphApiVersion,
+    };
+  }
+
+  /**
+   * Sends a Direct Message via Meta Graph API (boolean compatibility wrapper).
+   */
+  async sendDirectMessage(recipientId: string, text: string): Promise<boolean> {
+    const result = await this.sendDirectMessageWithResult(recipientId, text);
+    return result.delivered;
   }
 
   /**
@@ -903,8 +1074,13 @@ export class MetaInstagramBotService {
   async resolveMediaPermalinkFromId(mediaId: string): Promise<string | null> {
     if (!this.accessToken || !mediaId) return null;
     try {
-      const url = `https://graph.facebook.com/v21.0/${encodeURIComponent(mediaId)}?fields=permalink,shortcode&access_token=${encodeURIComponent(this.accessToken)}`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(4000) });
+      const url = buildMetaGraphUrl(`${encodeURIComponent(mediaId)}?fields=permalink,shortcode`);
+      const res = await fetch(url, {
+        headers: {
+          Authorization: `Bearer ${this.accessToken}`,
+        },
+        signal: AbortSignal.timeout(4000),
+      });
       if (!res.ok) return null;
       const data = (await res.json()) as any;
       if (typeof data?.permalink === 'string' && data.permalink.trim()) {
