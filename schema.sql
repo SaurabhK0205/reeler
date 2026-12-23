@@ -321,6 +321,26 @@ CREATE TABLE IF NOT EXISTS public.vault_pins (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS public.sender_notification_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  instagram_sender_id TEXT NOT NULL,
+  token TEXT NOT NULL,
+  token_type TEXT NOT NULL DEFAULT 'notification_messages'
+    CHECK (token_type IN ('notification_messages', 'one_time_notif')),
+  payload TEXT,
+  frequency TEXT,
+  status TEXT NOT NULL DEFAULT 'ACTIVE'
+    CHECK (status IN ('ACTIVE', 'USED', 'EXPIRED', 'REVOKED')),
+  expires_at TIMESTAMPTZ,
+  last_used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT sender_notification_tokens_sender_token_key UNIQUE (instagram_sender_id, token)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sender_notification_tokens_lookup
+  ON public.sender_notification_tokens (instagram_sender_id, status, expires_at, updated_at DESC);
+
 -- ==============================================================================
 -- 4. Helper Functions (Search, Atomic Claims, Single-Use OTP)
 -- ==============================================================================
@@ -853,6 +873,9 @@ BEGIN
   DELETE FROM public.sender_preferences
   WHERE sender_id = p_sender_id;
 
+  DELETE FROM public.sender_notification_tokens
+  WHERE instagram_sender_id = p_sender_id;
+
   DELETE FROM public.vault_pins
   WHERE principal_key = 'user:' || p_sender_id;
 
@@ -1127,6 +1150,7 @@ ALTER TABLE public.vault_rate_limits ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_rate_limit_attempts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_magic_tokens ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_pins ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sender_notification_tokens ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION) FROM PUBLIC;
@@ -1168,6 +1192,7 @@ BEGIN
     REVOKE ALL ON public.vault_rate_limit_attempts FROM anon;
     REVOKE ALL ON public.vault_magic_tokens FROM anon;
     REVOKE ALL ON public.vault_pins FROM anon;
+    REVOKE ALL ON public.sender_notification_tokens FROM anon;
     REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM anon;
     REVOKE ALL ON FUNCTION public.consume_vault_magic_token(TEXT) FROM anon;
     REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM anon;
@@ -1208,6 +1233,7 @@ BEGIN
     REVOKE ALL ON public.vault_rate_limit_attempts FROM authenticated;
     REVOKE ALL ON public.vault_magic_tokens FROM authenticated;
     REVOKE ALL ON public.vault_pins FROM authenticated;
+    REVOKE ALL ON public.sender_notification_tokens FROM authenticated;
     REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM authenticated;
     REVOKE ALL ON FUNCTION public.consume_vault_magic_token(TEXT) FROM authenticated;
     REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM authenticated;
@@ -1245,6 +1271,7 @@ BEGIN
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_rate_limit_attempts TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_magic_tokens TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_pins TO service_role;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.sender_notification_tokens TO service_role;
     GRANT EXECUTE ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) TO service_role;
     GRANT EXECUTE ON FUNCTION public.consume_vault_magic_token(TEXT) TO service_role;
     GRANT EXECUTE ON FUNCTION public.search_reels(TEXT) TO service_role;

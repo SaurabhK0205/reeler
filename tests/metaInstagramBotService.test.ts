@@ -5704,3 +5704,187 @@ test('isScheduleBeyond24Hours - detects >24h durations and appends 24h window no
     }
   });
 });
+
+test('Milestone 3 - interactive quick-reply creator disambiguation and REEL_PICK scheduling', async () => {
+    Repository.resetMemoryStoreForTests();
+    const origFetch = globalThis.fetch;
+    const origToken = process.env.META_PAGE_ACCESS_TOKEN;
+    process.env.META_PAGE_ACCESS_TOKEN = 'test_page_token';
+
+    const sentPayloads: any[] = [];
+    globalThis.fetch = (async (_input: any, init?: any) => {
+      if (init?.body) {
+        sentPayloads.push(JSON.parse(init.body));
+      }
+      return new Response(JSON.stringify({ message_id: `mid_${sentPayloads.length}` }), { status: 200 });
+    }) as any;
+
+    try {
+      const senderId = 'sender_disambig_1';
+      const creatorA = await Repository.upsertCreator({
+        instagram_user_id: 'creator_unattributed_P1',
+        username: 'Instagram Creator',
+        display_name: 'Instagram Creator',
+      });
+      const creatorB = await Repository.upsertCreator({
+        instagram_user_id: 'creator_unattributed_P2',
+        username: 'Instagram Creator',
+        display_name: 'Instagram Creator',
+      });
+      const futureChoice = new Date(Date.now() + 300_000).toISOString();
+      const reel1 = await Repository.upsertSavedReel({
+        instagram_media_id: 'm3_r1',
+        shortcode: 'M3POST1',
+        creator_id: creatorA.id,
+        caption: 'Dune trailer',
+        watch_status: 'watch_later',
+        instagram_sender_id: senderId,
+        awaiting_reminder_choice_until: futureChoice,
+      });
+      const reel2 = await Repository.upsertSavedReel({
+        instagram_media_id: 'm3_r2',
+        shortcode: 'M3POST2',
+        creator_id: creatorB.id,
+        caption: 'Nike drop',
+        watch_status: 'watch_later',
+        instagram_sender_id: senderId,
+        awaiting_reminder_choice_until: futureChoice,
+      });
+
+      const bot = new MetaInstagramBotService();
+      await bot.handleWebhookPayload({
+        object: 'instagram',
+        entry: [{ messaging: [{ sender: { id: senderId }, message: { mid: 'mid_ask', text: '2h' } }] }],
+      });
+
+      const qrSend = sentPayloads.find((p) => Array.isArray(p?.message?.quick_replies));
+      assert.ok(qrSend, 'Must send quick_replies disambiguation prompt when >=2 unattributed posts await choice');
+      assert.equal(qrSend.message.quick_replies.length, 2);
+      const pickForReel1 = qrSend.message.quick_replies.find((qr: any) =>
+        String(qr.payload).startsWith(`REEL_PICK:${reel1.id}:`)
+      );
+      assert.ok(pickForReel1, 'Quick reply payload must include REEL_PICK:<reelId>');
+
+      // Wrong sender cannot hijack the quick reply payload
+      await bot.handleWebhookPayload({
+        object: 'instagram',
+        entry: [
+          {
+            messaging: [
+              {
+                sender: { id: 'other_sender_999' },
+                message: { mid: 'mid_hijack', quick_reply: { payload: pickForReel1.payload } },
+              },
+            ],
+          },
+        ],
+      });
+      const reel1AfterHijack = await Repository.getSavedItemById(reel1.id);
+      assert.equal(reel1AfterHijack?.next_reminder_at ?? null, null);
+
+      // Actual sender taps quick reply pill
+      await bot.handleWebhookPayload({
+        object: 'instagram',
+        entry: [
+          {
+            messaging: [
+              {
+                sender: { id: senderId },
+                message: { mid: 'mid_pick', quick_reply: { payload: pickForReel1.payload } },
+              },
+            ],
+          },
+        ],
+      });
+      const reel1Scheduled = await Repository.getSavedItemById(reel1.id);
+      const reel2Unchanged = await Repository.getSavedItemById(reel2.id);
+      assert.ok(reel1Scheduled?.next_reminder_at, 'Picked reel must be scheduled');
+      assert.equal(reel2Unchanged?.next_reminder_at ?? null, null, 'Other reel must remain unscheduled');
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = origToken;
+      else delete process.env.META_PAGE_ACCESS_TOKEN;
+      Repository.resetMemoryStoreForTests();
+    }
+  });
+
+  test('Milestone 4 - messaging_optins persists notification_messages_token and >24h reminder sends opt-in card', async () => {
+    Repository.resetMemoryStoreForTests();
+    const origFetch = globalThis.fetch;
+    const origToken = process.env.META_PAGE_ACCESS_TOKEN;
+    process.env.META_PAGE_ACCESS_TOKEN = 'test_page_token';
+
+    const sentPayloads: any[] = [];
+    globalThis.fetch = (async (_input: any, init?: any) => {
+      if (init?.body) {
+        sentPayloads.push(JSON.parse(init.body));
+      }
+      return new Response(JSON.stringify({ message_id: `mid_m4_${sentPayloads.length}` }), { status: 200 });
+    }) as any;
+
+    try {
+      const senderId = 'sender_m4_optin';
+      const creator = await Repository.upsertCreator({
+        instagram_user_id: 'c_m4',
+        username: 'm4creator',
+        display_name: 'M4 Creator',
+      });
+      const reel = await Repository.upsertSavedReel({
+        instagram_media_id: 'm4_r1',
+        shortcode: 'M4REEL1',
+        creator_id: creator.id,
+        watch_status: 'watch_later',
+        instagram_sender_id: senderId,
+        awaiting_reminder_choice_until: new Date(Date.now() + 300_000).toISOString(),
+      });
+
+      const bot = new MetaInstagramBotService();
+      // 1. Schedule >24h reminder -> sends confirmation + notification_messages opt-in card
+      await bot.handleWebhookPayload({
+        object: 'instagram',
+        entry: [{ messaging: [{ sender: { id: senderId }, message: { mid: 'mid_3d', text: '3d' } }] }],
+      });
+      const optInCard = sentPayloads.find(
+        (p) => p?.message?.attachment?.payload?.template_type === 'notification_messages'
+      );
+      assert.ok(optInCard, 'Must send notification_messages opt-in card for >24h reminder');
+      assert.equal(optInCard.message.attachment.payload.payload, `REMIND:${reel.id}`);
+
+      // 2. User taps Notify Me -> Meta sends optin webhook
+      await bot.handleWebhookPayload({
+        object: 'instagram',
+        entry: [
+          {
+            messaging: [
+              {
+                sender: { id: senderId },
+                optin: {
+                  type: 'notification_messages',
+                  payload: `REMIND:${reel.id}`,
+                  notification_messages_token: 'notif_tok_abc123',
+                  notification_messages_frequency: 'DAILY',
+                  user_token_status: 'ACTIVE',
+                  token_expiry_timestamp: Math.floor(Date.now() / 1000) + 86400 * 30,
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      const stored = await Repository.getActiveNotificationTokenForSender(senderId, reel.id);
+      assert.ok(stored, 'Notification token must be persisted');
+      assert.equal(stored?.token, 'notif_tok_abc123');
+      assert.equal(stored?.token_type, 'notification_messages');
+
+      // 3. Data deletion must purge notification tokens
+      await Repository.deleteUserDataForSender(senderId);
+      const afterDelete = await Repository.getActiveNotificationTokenForSender(senderId, reel.id);
+      assert.equal(afterDelete, null, 'deleteUserDataForSender must purge notification tokens');
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = origToken;
+      else delete process.env.META_PAGE_ACCESS_TOKEN;
+      Repository.resetMemoryStoreForTests();
+    }
+  });

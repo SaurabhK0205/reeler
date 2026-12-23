@@ -791,6 +791,39 @@ export class ReminderWorker {
               };
             } else {
               deliveryResult = await this.metaBot.sendDirectMessageWithResult(recipientSenderId, reminderText);
+              if (!deliveryResult.delivered && deliveryResult.errorCategory === 'window_expired') {
+                const activeToken = await Repository.getActiveNotificationTokenForSender(
+                  recipientSenderId,
+                  freshReel.id
+                ).catch(() => null);
+                if (activeToken) {
+                  const tokenResult = await this.metaBot.sendDirectMessageWithResult(
+                    recipientSenderId,
+                    reminderText,
+                    {
+                      notificationToken: {
+                        token: activeToken.token,
+                        type: activeToken.token_type,
+                      },
+                    }
+                  );
+                  if (tokenResult.delivered) {
+                    const nextStatus = activeToken.token_type === 'one_time_notif' ? 'USED' : 'ACTIVE';
+                    await Repository.markNotificationTokenStatus(activeToken.id, nextStatus, {
+                      markUsedNow: true,
+                    }).catch(() => {});
+                    deliveryResult = tokenResult;
+                  } else if (
+                    tokenResult.graphCode === 10 ||
+                    tokenResult.graphCode === 100 ||
+                    tokenResult.graphCode === 200 ||
+                    tokenResult.errorCategory === 'auth_failed' ||
+                    tokenResult.errorCategory === 'recipient_unavailable'
+                  ) {
+                    await Repository.markNotificationTokenStatus(activeToken.id, 'EXPIRED').catch(() => {});
+                  }
+                }
+              }
             }
           } else if (!recipientSenderId && this.adminUserId && config.instagram.isConfigured) {
             const sendResult = await this.actionClient.sendDirectMessage(this.adminUserId, reminderText);

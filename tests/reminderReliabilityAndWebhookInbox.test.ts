@@ -784,3 +784,79 @@ test('Repository - resetMemoryStoreForTests and resetDeletionTimestampsForTestin
   });
   assert.strictEqual((enqAfterReset.record as any).seq, 1, 'webhookEventSeq must reset to 1 after resetMemoryStoreForTests');
 });
+
+test('Milestone 4 - ReminderWorker uses active notification_token when 24h standard window is expired', async () => {
+  Repository.resetMemoryStoreForTests();
+  const origFetch = globalThis.fetch;
+  const origToken = process.env.META_PAGE_ACCESS_TOKEN;
+  process.env.META_PAGE_ACCESS_TOKEN = 'test_page_token';
+
+  const requests: any[] = [];
+  globalThis.fetch = (async (_input: any, init?: any) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    requests.push(body);
+    if (body?.recipient?.id) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 10,
+            error_subcode: 2018278,
+            message: 'This message is sent outside of allowed window.',
+          },
+        }),
+        { status: 400 }
+      );
+    }
+    if (body?.recipient?.one_time_notif_token === 'otn_tok_999') {
+      return new Response(JSON.stringify({ message_id: 'mid_otn_ok' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ error: { code: 100, message: 'Invalid token' } }), { status: 400 });
+  }) as any;
+
+  try {
+    const senderId = 'sender_worker_otn';
+    const creator = await Repository.upsertCreator({
+      instagram_user_id: 'c_worker_otn',
+      username: 'otncreator',
+      display_name: 'OTN Creator',
+    });
+    const reel = await Repository.upsertSavedReel({
+      instagram_media_id: 'm_worker_otn',
+      shortcode: 'OTNREEL1',
+      creator_id: creator.id,
+      watch_status: 'watch_later',
+      instagram_sender_id: senderId,
+      next_reminder_at: new Date(Date.now() - 60_000).toISOString(),
+      reminder_interval_seconds: 86400 * 3,
+    });
+
+    await Repository.saveSenderNotificationToken({
+      senderId,
+      token: 'otn_tok_999',
+      tokenType: 'one_time_notif',
+      payload: `REMIND:${reel.id}`,
+      status: 'ACTIVE',
+    });
+
+    const worker = new ReminderWorker();
+    await worker.checkDueReminders();
+
+    assert.ok(requests.some((r) => r?.recipient?.id === senderId), 'Standard send attempted first');
+    assert.ok(
+      requests.some((r) => r?.recipient?.one_time_notif_token === 'otn_tok_999'),
+      'Fallback to one_time_notif_token attempted after 24h window_expired'
+    );
+
+    const updatedReel = await Repository.getSavedItemById(reel.id);
+    assert.equal(updatedReel?.reminder_delivery_status, 'scheduled');
+    assert.equal(updatedReel?.reminders_sent_count, 1);
+
+    const remainingToken = await Repository.getActiveNotificationTokenForSender(senderId, reel.id);
+    assert.equal(remainingToken, null, 'Single-use one_time_notif token must be marked USED after delivery');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = origToken;
+    else delete process.env.META_PAGE_ACCESS_TOKEN;
+    Repository.resetMemoryStoreForTests();
+  }
+});
