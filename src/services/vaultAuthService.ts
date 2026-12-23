@@ -30,7 +30,7 @@ export class OtpCapacityError extends Error {
 const pendingOtps = new Map<string, PendingOtp>();
 const principalToOtp = new Map<string, string>();
 const principalOtpHistory = new Map<string, PendingOtp[]>();
-const pendingMagicTokens = new Map<string, { role: 'admin' | 'user'; senderId?: string; expiresAt: number }>();
+const pendingMagicTokens = new Map<string, { role: 'admin' | 'user'; senderId?: string; createdAt: number; expiresAt: number }>();
 const memoryVaultPins = new Map<string, string>();
 const MAX_PENDING_OTPS = 500;
 const REEL_META_PATH_RE = /^\/reels\/[^/]+\/meta$/;
@@ -1008,7 +1008,8 @@ export function vaultAuthMiddleware(req: Request, res: Response, next: NextFunct
     reqPath.startsWith('/instagram/webhook/') ||
     REEL_META_PATH_RE.test(reqPath) ||
     normalizedOtpPath === '/auth/otp/verify' ||
-    normalizedOtpPath === '/auth/otp/request'
+    normalizedOtpPath === '/auth/otp/request' ||
+    normalizedOtpPath === '/auth/logout'
   ) {
     return next();
   }
@@ -1178,6 +1179,7 @@ export async function createMagicTokenDurable(
     pendingMagicTokens.set(token, {
       role: session.role,
       senderId: session.senderId,
+      createdAt: now,
       expiresAt,
     });
     return { token, expiresAt };
@@ -1213,13 +1215,14 @@ export async function consumeMagicTokenDurable(
     if (rec.expiresAt <= startedAt) return { valid: false };
     const session: VaultUserSession =
       rec.role === 'admin' ? { role: 'admin' } : { role: 'user', senderId: rec.senderId };
+    const issuedAt = rec.createdAt;
     if (session.role === 'user' && session.senderId) {
-      if (await isTokenRevokedForSenderDurable(session.senderId, startedAt)) {
+      if (await isTokenRevokedForSenderDurable(session.senderId, issuedAt)) {
         return { valid: false };
       }
     }
     const vaultKey =
-      session.role === 'admin' ? getAdminVaultKey() : generateUserVaultKey(session.senderId!, startedAt);
+      session.role === 'admin' ? getAdminVaultKey() : generateUserVaultKey(session.senderId!, issuedAt);
     return { valid: true, session, vaultKey };
   }
 
@@ -1236,13 +1239,15 @@ export async function consumeMagicTokenDurable(
 
   const session: VaultUserSession =
     row.role === 'admin' ? { role: 'admin' } : { role: 'user', senderId: row.sender_id ?? undefined };
+  const parsedCreatedAt = row.created_at ? Date.parse(String(row.created_at)) : NaN;
+  const issuedAt = Number.isFinite(parsedCreatedAt) ? parsedCreatedAt : startedAt;
   if (session.role === 'user' && session.senderId) {
-    if (await isTokenRevokedForSenderDurable(session.senderId, startedAt)) {
+    if (await isTokenRevokedForSenderDurable(session.senderId, issuedAt)) {
       return { valid: false };
     }
   }
   const vaultKey =
-    session.role === 'admin' ? getAdminVaultKey() : generateUserVaultKey(session.senderId!, startedAt);
+    session.role === 'admin' ? getAdminVaultKey() : generateUserVaultKey(session.senderId!, issuedAt);
   return { valid: true, session, vaultKey };
 }
 
@@ -1300,16 +1305,39 @@ export async function setVaultPinDurable(
     }
   }
   const nextHash = hashVaultPin(cleanPin);
+  const nowIso = new Date().toISOString();
   if (!isSupabaseConfigured()) {
+    const currentStored = memoryVaultPins.get(principalKey) || null;
+    if (currentStored !== existingHash) {
+      return { ok: false, reason: 'Vault PIN was modified concurrently. Please retry.' };
+    }
     memoryVaultPins.set(principalKey, nextHash);
     return { ok: true };
   }
   const supabase = getSupabase();
-  const { error } = await supabase
+  if (!existingHash) {
+    const { error } = await supabase
+      .from('vault_pins')
+      .insert({ principal_key: principalKey, pin_hash: nextHash, updated_at: nowIso });
+    if (error) {
+      if (error.code === '23505') {
+        return { ok: false, reason: 'Vault PIN was already configured concurrently. Please retry.' };
+      }
+      throw new Error(`Failed to save vault PIN: ${error.message}`);
+    }
+    return { ok: true };
+  }
+  const { data, error } = await supabase
     .from('vault_pins')
-    .upsert({ principal_key: principalKey, pin_hash: nextHash, updated_at: new Date().toISOString() }, { onConflict: 'principal_key' });
+    .update({ pin_hash: nextHash, updated_at: nowIso })
+    .eq('principal_key', principalKey)
+    .eq('pin_hash', existingHash)
+    .select('principal_key');
   if (error) {
-    throw new Error(`Failed to save vault PIN: ${error.message}`);
+    throw new Error(`Failed to update vault PIN: ${error.message}`);
+  }
+  if (!Array.isArray(data) || data.length === 0) {
+    return { ok: false, reason: 'Vault PIN was modified concurrently. Please retry.' };
   }
   return { ok: true };
 }
@@ -1328,15 +1356,32 @@ export async function removeVaultPinDurable(session: VaultUserSession, currentPi
   if (!existingHash) return true;
   if (!verifyVaultPinHash(String(currentPin || '').trim(), existingHash)) return false;
   if (!isSupabaseConfigured()) {
+    if (memoryVaultPins.get(principalKey) !== existingHash) return false;
     memoryVaultPins.delete(principalKey);
     return true;
   }
   const supabase = getSupabase();
-  const { error } = await supabase.from('vault_pins').delete().eq('principal_key', principalKey);
+  const { data, error } = await supabase
+    .from('vault_pins')
+    .delete()
+    .eq('principal_key', principalKey)
+    .eq('pin_hash', existingHash)
+    .select('principal_key');
   if (error) {
     throw new Error(`Failed to remove vault PIN: ${error.message}`);
   }
-  return true;
+  return Array.isArray(data) && data.length > 0;
+}
+
+export function clearMagicAndPinForSender(senderId: string): void {
+  const trimmed = String(senderId || '').trim();
+  if (!trimmed) return;
+  for (const [token, rec] of pendingMagicTokens.entries()) {
+    if (rec.senderId === trimmed) {
+      pendingMagicTokens.delete(token);
+    }
+  }
+  memoryVaultPins.delete(`user:${trimmed}`);
 }
 
 export function generatePinVerifiedToken(session: VaultUserSession): string {

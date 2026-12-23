@@ -1339,6 +1339,23 @@ test('Milestone 6 - burn-on-read magic link (/vault/unlock), HttpOnly cookie ses
 
     assert.equal(await removeVaultPinDurable(pinUserSession, '2580'), true);
     assert.equal(await hasVaultPinDurable(pinUserSession), false);
+
+    // 4. Logout succeeds even with expired/invalid session cookie and clears cookies
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: 'reeler_vault_session=invalid_expired_token' },
+    });
+    assert.equal(logoutRes.status, 200);
+    const logoutCookie = logoutRes.headers.get('set-cookie') || '';
+    assert.ok(logoutCookie.includes('Max-Age=0'), 'Logout must clear session cookies even when invalid');
+
+    // 5. Concurrent in-memory magic token consumption allows only 1 winner
+    const raceTok = await createMagicTokenDurable({ role: 'user', senderId: 'm6_race_user' }, 120_000);
+    const [raceA, raceB] = await Promise.all([
+      consumeMagicTokenDurable(raceTok.token),
+      consumeMagicTokenDurable(raceTok.token),
+    ]);
+    assert.equal([raceA.valid, raceB.valid].filter(Boolean).length, 1, 'Only one concurrent consumer may win');
   } finally {
     clearMagicAndPinsForTesting();
     await new Promise<void>((resolve) => server.close(() => resolve()));

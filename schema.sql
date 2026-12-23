@@ -914,7 +914,7 @@ END;
 $$;
 
 CREATE OR REPLACE FUNCTION public.consume_vault_magic_token(p_token_hash TEXT)
-RETURNS TABLE(role TEXT, sender_id TEXT)
+RETURNS TABLE(role TEXT, sender_id TEXT, created_at TIMESTAMPTZ)
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
@@ -931,7 +931,7 @@ BEGIN
     RETURN;
   END IF;
 
-  RETURN QUERY SELECT v_deleted.role, v_deleted.sender_id;
+  RETURN QUERY SELECT v_deleted.role, v_deleted.sender_id, v_deleted.created_at;
 END;
 $$;
 

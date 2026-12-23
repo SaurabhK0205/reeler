@@ -21,6 +21,7 @@ import {
   revokeTokensForSender,
   revokeTokensForSenderDurable,
   clearOtpsForSender,
+  clearMagicAndPinForSender,
   clearTokenRevocationsForTesting,
 } from '../services/vaultAuthService.ts';
 
@@ -5472,6 +5473,7 @@ export class Repository {
       const preserveToken = options?.preserveClaimToken?.trim();
 
       if (!isSupabaseConfigured()) {
+        clearMagicAndPinForSender(trimmed);
         const now = new Date().toISOString();
         const prevTombstone = memoryStore.senderDeletionTombstones.get(trimmed);
         memoryStore.senderDeletionTombstones.set(trimmed, {

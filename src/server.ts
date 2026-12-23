@@ -1,4 +1,5 @@
 import express from 'express';
+import { rateLimit } from 'express-rate-limit';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.ts';
@@ -347,7 +348,17 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   app.use(express.json({ limit: '1mb' }));
 
   // Burn-on-read ephemeral magic link exchange -> HttpOnly session cookie + clean redirect
-  app.get('/vault/unlock', async (req, res) => {
+  const magicUnlockLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    validate: false,
+    handler: (_req, res) => {
+      res.status(429).send('Too many unlock attempts. Please wait a few minutes and try again.');
+    },
+  });
+  app.get('/vault/unlock', magicUnlockLimiter, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const rawToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
     if (!rawToken) {
