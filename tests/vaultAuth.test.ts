@@ -1218,6 +1218,24 @@ test('VaultAuth Durable Hardening - issuance-scoped rollback, monotonic revocati
       releaseOtpAttemptDurable('33333333-3333-4333-8333-333333333333'),
       /Failed to release durable OTP rate-limit attempt/
     );
+
+    // 4. In-memory multi-issuance OTP history preserves A when B and C both fail delivery
+    clearOtpsForTesting();
+    const {
+      createOtp: createSyncOtp,
+      createOtpDurable: createInMemOtpDurable,
+      rollbackOtpDurable: rollbackInMemOtpDurable,
+      verifyOtp: verifySyncOtp,
+    } = await import('../src/services/vaultAuthService.ts');
+    delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    resetSupabaseClientForTests();
+    const otpA = createSyncOtp({ role: 'user', senderId: 'hist_mem_user' });
+    const otpB = await createInMemOtpDurable({ role: 'user', senderId: 'hist_mem_user' });
+    const otpC = await createInMemOtpDurable({ role: 'user', senderId: 'hist_mem_user' });
+    assert.equal((await rollbackInMemOtpDurable(otpC.principalKey, otpC.issuanceId)).status, 'rolled_back');
+    assert.equal((await rollbackInMemOtpDurable(otpB.principalKey, otpB.issuanceId)).status, 'rolled_back');
+    assert.equal(verifySyncOtp(otpA).valid, true, 'Original delivered OTP A must remain valid after B and C fail');
   } finally {
     globalThis.fetch = origFetch;
     if (origUrl === undefined) delete process.env.SUPABASE_URL;

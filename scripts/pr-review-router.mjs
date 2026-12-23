@@ -6,6 +6,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 
 export function stripThinkBlocks(text) {
   if (typeof text !== 'string') return '';
@@ -166,11 +167,17 @@ export async function fetchPrDiff({ repo, prNumber, baseRef, githubToken, maxDif
   return diff;
 }
 
-export function formatUntrustedDiff(diff) {
-  const escaped = String(diff || '').replace(/<\/?untrusted_pr_diff>/gi, (m) =>
+export function formatUntrustedDiffWithTag(diff) {
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const tag = `untrusted_pr_diff_${nonce}`;
+  const escaped = String(diff || '').replace(new RegExp(`</?${tag}>`, 'gi'), (m) =>
     m.replace('<', '&lt;').replace('>', '&gt;')
   );
-  return `<untrusted_pr_diff>\n${escaped}\n</untrusted_pr_diff>`;
+  return { tag, text: `<${tag}>\n${escaped}\n</${tag}>` };
+}
+
+export function formatUntrustedDiff(diff) {
+  return formatUntrustedDiffWithTag(diff).text;
 }
 
 export async function isPrHeadCurrent({ repo, prNumber, expectedHeadSha, githubToken }) {
@@ -259,8 +266,19 @@ export async function callOpenAICompatibleStream({
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
     if (!response.body || (contentType.includes('application/json') && !contentType.includes('text/event-stream'))) {
       const data = await response.json();
-      const raw = data?.choices?.[0]?.message?.content || '';
-      return stripThinkBlocks(raw);
+      const choice = data?.choices?.[0];
+      if (choice?.finish_reason === 'length') {
+        throw new Error('Provider truncated JSON response (finish_reason=length)');
+      }
+      if (data?.error || choice?.finish_reason === 'error' || choice?.finish_reason === 'content_filter') {
+        throw new Error(`Provider JSON response failed (${data?.error?.message || choice?.finish_reason})`);
+      }
+      const raw = choice?.message?.content || '';
+      const cleaned = stripThinkBlocks(raw);
+      if (!cleaned) {
+        throw new Error('Provider JSON response returned empty final content');
+      }
+      return cleaned;
     }
 
     const reader = response.body.getReader();
@@ -268,6 +286,8 @@ export async function callOpenAICompatibleStream({
     let sseBuffer = '';
     let contentText = '';
     let hasReceivedChunk = false;
+    let finishReason = null;
+    let sawCompletion = false;
 
     try {
       while (true) {
@@ -283,28 +303,55 @@ export async function callOpenAICompatibleStream({
 
         const lines = sseBuffer.split('\n');
         sseBuffer = lines.pop() || '';
+        let stopReading = false;
         for (const line of lines) {
           const trimmed = line.trim();
           if (!trimmed || !trimmed.startsWith('data:')) continue;
           const payload = trimmed.slice(5).trim();
-          if (payload === '[DONE]') continue;
+          if (payload === '[DONE]') {
+            sawCompletion = true;
+            stopReading = true;
+            break;
+          }
           let chunk;
           try {
             chunk = JSON.parse(payload);
           } catch {
             continue;
           }
-          const delta = chunk?.choices?.[0]?.delta;
+          if (chunk?.error) {
+            throw new Error(`Provider stream reported an error (${chunk.error.message || 'unknown'})`);
+          }
+          const choice = chunk?.choices?.[0];
+          if (typeof choice?.finish_reason === 'string') {
+            finishReason = choice.finish_reason;
+            if (finishReason === 'error' || finishReason === 'content_filter') {
+              throw new Error(`Provider stream ended unsuccessfully (${finishReason})`);
+            }
+            if (finishReason === 'stop') sawCompletion = true;
+          }
+          const delta = choice?.delta;
           if (typeof delta?.content === 'string') {
             contentText += delta.content;
           }
         }
+        if (stopReading) break;
       }
     } finally {
       reader.cancel().catch(() => {});
     }
 
-    return stripThinkBlocks(contentText);
+    if (!sawCompletion) {
+      throw new Error('Provider stream ended without a completion signal');
+    }
+    if (finishReason === 'length') {
+      throw new Error('Provider truncated stream response (finish_reason=length)');
+    }
+    const stripped = stripThinkBlocks(contentText);
+    if (!stripped) {
+      throw new Error('Provider stream returned empty final content');
+    }
+    return stripped;
   } finally {
     clearTimeout(overallTimer);
     if (controller.signal.aborted) {
@@ -374,8 +421,9 @@ function parseRetryDelayMs(res, errorText, attempt) {
 
 async function hasExistingMarkerComment({ repo, prNumber, githubToken, marker }) {
   if (!marker) return false;
-  try {
-    const res = await fetch(`https://api.github.com/repos/${repo}/issues/${prNumber}/comments?per_page=30&direction=desc`, {
+  let nextUrl = `https://api.github.com/repos/${repo}/issues/${prNumber}/comments?per_page=100`;
+  while (nextUrl) {
+    const res = await fetch(nextUrl, {
       headers: {
         Authorization: `Bearer ${githubToken}`,
         Accept: 'application/vnd.github.v3+json',
@@ -383,12 +431,18 @@ async function hasExistingMarkerComment({ repo, prNumber, githubToken, marker })
       },
       signal: AbortSignal.timeout(10000),
     });
-    if (!res.ok) return false;
+    if (!res.ok) {
+      throw new Error(`Failed to verify existing PR comments (HTTP ${res.status})`);
+    }
     const comments = await res.json();
-    return Array.isArray(comments) && comments.some((c) => typeof c?.body === 'string' && c.body.includes(marker));
-  } catch {
-    return false;
+    if (Array.isArray(comments) && comments.some((c) => typeof c?.body === 'string' && c.body.includes(marker))) {
+      return true;
+    }
+    const linkHeader = res.headers.get('link') || '';
+    const nextMatch = linkHeader.match(/<([^>]+)>;\s*rel="next"/i);
+    nextUrl = nextMatch ? nextMatch[1] : null;
   }
+  return false;
 }
 
 export async function postCommentWithRetry({ repo, prNumber, githubToken, body, marker = '', maxAttempts = 4 }) {
@@ -397,10 +451,18 @@ export async function postCommentWithRetry({ repo, prNumber, githubToken, body, 
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (attempt > 1 && marker) {
-      const alreadyPosted = await hasExistingMarkerComment({ repo, prNumber, githubToken, marker });
-      if (alreadyPosted) {
-        console.log(`Review comment (${marker}) already exists on PR #${prNumber}; skipping duplicate POST.`);
-        return true;
+      try {
+        const alreadyPosted = await hasExistingMarkerComment({ repo, prNumber, githubToken, marker });
+        if (alreadyPosted) {
+          console.log(`Review comment (${marker}) already exists on PR #${prNumber}; skipping duplicate POST.`);
+          return true;
+        }
+      } catch (lookupErr) {
+        console.warn(`Could not verify existing PR comments before retry (attempt ${attempt}/${maxAttempts}):`, lookupErr?.message || lookupErr);
+        if (attempt === maxAttempts) return false;
+        const backoffMs = Math.min(2000 * Math.pow(2, attempt - 1), 16000);
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
+        continue;
       }
     }
 

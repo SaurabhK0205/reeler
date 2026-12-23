@@ -17,7 +17,6 @@ interface PendingOtp {
   senderId?: string;
   createdAt: number;
   expiresAt: number;
-  previous?: Omit<PendingOtp, 'previous'>;
 }
 
 export class OtpCapacityError extends Error {
@@ -30,6 +29,7 @@ export class OtpCapacityError extends Error {
 
 const pendingOtps = new Map<string, PendingOtp>();
 const principalToOtp = new Map<string, string>();
+const principalOtpHistory = new Map<string, PendingOtp[]>();
 const MAX_PENDING_OTPS = 500;
 const REEL_META_PATH_RE = /^\/reels\/[^/]+\/meta$/;
 
@@ -62,6 +62,14 @@ function cleanupExpiredOtps(): void {
       }
     }
   }
+  for (const [pk, stack] of principalOtpHistory.entries()) {
+    const valid = stack.filter((entry) => entry.expiresAt > now);
+    if (valid.length === 0) {
+      principalOtpHistory.delete(pk);
+    } else if (valid.length !== stack.length) {
+      principalOtpHistory.set(pk, valid);
+    }
+  }
 }
 
 /**
@@ -75,18 +83,11 @@ export function createOtp(session: VaultUserSession, ttlMs: number = OTP_DEFAULT
   const principalKey = resolveOtpPrincipalKey(session);
   const existingCode = principalToOtp.get(principalKey);
   const existingRecord = existingCode ? pendingOtps.get(existingCode) : undefined;
-  let previous: Omit<PendingOtp, 'previous'> | undefined;
   if (existingCode) {
     if (existingRecord && existingRecord.expiresAt > Date.now()) {
-      previous = {
-        code: existingRecord.code,
-        issuanceId: existingRecord.issuanceId,
-        principalKey: existingRecord.principalKey,
-        role: existingRecord.role,
-        senderId: existingRecord.senderId,
-        createdAt: existingRecord.createdAt,
-        expiresAt: existingRecord.expiresAt,
-      };
+      const stack = principalOtpHistory.get(principalKey) || [];
+      stack.push({ ...existingRecord });
+      principalOtpHistory.set(principalKey, stack);
     }
     pendingOtps.delete(existingCode);
     principalToOtp.delete(principalKey);
@@ -106,7 +107,7 @@ export function createOtp(session: VaultUserSession, ttlMs: number = OTP_DEFAULT
     }
   } while (
     pendingOtps.has(code) ||
-    Array.from(pendingOtps.values()).some((item) => item.previous?.code === code)
+    Array.from(principalOtpHistory.values()).some((stack) => stack.some((entry) => entry.code === code))
   );
 
   const now = Date.now();
@@ -119,7 +120,6 @@ export function createOtp(session: VaultUserSession, ttlMs: number = OTP_DEFAULT
     senderId: session.senderId,
     createdAt: now,
     expiresAt: now + ttlMs,
-    ...(previous ? { previous } : {}),
   });
   principalToOtp.set(principalKey, code);
 
@@ -155,11 +155,12 @@ export function verifyOtp(code: string): { valid: boolean; session?: VaultUserSe
     return { valid: false };
   }
 
-  // Immediately delete upon consumption (one-time use)
+  // Immediately delete upon consumption (one-time use) and clear superseded history
   pendingOtps.delete(normalizedCode);
   if (principalToOtp.get(record.principalKey) === normalizedCode) {
     principalToOtp.delete(record.principalKey);
   }
+  principalOtpHistory.delete(record.principalKey);
 
   const session: VaultUserSession = {
     role: record.role,
@@ -249,18 +250,26 @@ export async function rollbackOtpDurable(
   if (!isSupabaseConfigured()) {
     const currentCode = principalToOtp.get(principalKey);
     const currentRecord = currentCode ? pendingOtps.get(currentCode) : undefined;
+    const stack = principalOtpHistory.get(principalKey) || [];
     if (!currentRecord || currentRecord.issuanceId !== issuanceId) {
-      if (currentRecord?.previous?.issuanceId === issuanceId) {
-        delete currentRecord.previous;
-      }
+      const filtered = stack.filter((entry) => entry.issuanceId !== issuanceId);
+      if (filtered.length === 0) principalOtpHistory.delete(principalKey);
+      else principalOtpHistory.set(principalKey, filtered);
       return { status: 'superseded' };
     }
     pendingOtps.delete(currentCode!);
     principalToOtp.delete(principalKey);
-    if (currentRecord.previous && currentRecord.previous.expiresAt > Date.now()) {
-      pendingOtps.set(currentRecord.previous.code, { ...currentRecord.previous });
-      principalToOtp.set(principalKey, currentRecord.previous.code);
+    const now = Date.now();
+    while (stack.length > 0) {
+      const prior = stack.pop()!;
+      if (prior.expiresAt > now) {
+        pendingOtps.set(prior.code, { ...prior });
+        principalToOtp.set(principalKey, prior.code);
+        break;
+      }
     }
+    if (stack.length === 0) principalOtpHistory.delete(principalKey);
+    else principalOtpHistory.set(principalKey, stack);
     return { status: 'rolled_back' };
   }
 
@@ -296,6 +305,7 @@ export async function verifyOtpDurable(
     return { valid: false };
   }
 
+  const verificationStartedAt = Date.now();
   const supabase = getSupabase();
   const codeHash = hashOtpCode(trimmed);
   const { data, error } = await supabase.rpc('consume_vault_otp', { p_code_hash: codeHash });
@@ -312,10 +322,17 @@ export async function verifyOtpDurable(
       ? { role: 'admin' }
       : { role: 'user', senderId: row.sender_id ?? undefined };
 
+  if (session.role === 'user' && session.senderId) {
+    const revoked = await isTokenRevokedForSenderDurable(session.senderId, verificationStartedAt);
+    if (revoked) {
+      return { valid: false };
+    }
+  }
+
   const vaultKey =
     session.role === 'admin'
       ? getAdminVaultKey()
-      : generateUserVaultKey(session.senderId!, Date.now());
+      : generateUserVaultKey(session.senderId!, verificationStartedAt);
 
   return { valid: true, session, vaultKey };
 }
@@ -354,12 +371,10 @@ export async function clearOtpsForSender(senderId: string): Promise<void> {
     pendingOtps.delete(existing);
     principalToOtp.delete(principalKey);
   }
+  principalOtpHistory.delete(principalKey);
   if (!isSupabaseConfigured()) return;
-  const supabase = getSupabase();
-  const { error } = await supabase.from('vault_otps').delete().eq('principal_key', principalKey);
-  if (error) {
-    throw new Error(`Failed to delete durable OTPs for sender: ${error.message}`);
-  }
+  const { Repository } = await import('../db/repository.ts');
+  await Repository.deleteOtpRecordsForPrincipal(principalKey);
 }
 
 /**
@@ -368,6 +383,7 @@ export async function clearOtpsForSender(senderId: string): Promise<void> {
 export function clearOtpsForTesting(): void {
   pendingOtps.clear();
   principalToOtp.clear();
+  principalOtpHistory.clear();
 }
 
 const MAX_OTP_VERIFY_ATTEMPTS = 5;

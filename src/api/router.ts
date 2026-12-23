@@ -133,8 +133,18 @@ apiRouter.post('/instagram/webhook', async (req: Request, res: Response) => {
     return;
   }
 
+  const WEBHOOK_PERSIST_DEADLINE_MS = 4000;
+  let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
   try {
-    const ingestResult = await metaBotService.ingestAndPersistWebhook(req.body);
+    const ingestResult = await Promise.race([
+      metaBotService.ingestAndPersistWebhook(req.body),
+      new Promise<never>((_, reject) => {
+        deadlineTimer = setTimeout(
+          () => reject(new Error(`Webhook persistence exceeded ${WEBHOOK_PERSIST_DEADLINE_MS}ms deadline`)),
+          WEBHOOK_PERSIST_DEADLINE_MS
+        );
+      }),
+    ]);
     if (!ingestResult.valid) {
       console.warn('[MetaIG] Rejected malformed webhook payload:', ingestResult.reason);
       res.status(400).json({
@@ -156,6 +166,8 @@ apiRouter.post('/instagram/webhook', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('[MetaIG] Failed to durably persist webhook event:', err?.message || err);
     res.status(503).send('Webhook persistence unavailable');
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer);
   }
 });
 

@@ -7,18 +7,16 @@ Inspired by Michael De Santa's line in GTA V (*"You forget a thousand things eve
 Reeler pairs an Instagram DM bot (`@er_reel_er`) with a private web vault ([reeler-staging.onrender.com](https://reeler-staging.onrender.com)). Share a Reel or Post to the bot, tell it when to remind you, and browse everything you have saved in one searchable place without giving up your Instagram password.
 
 ### Meta App Review Status
-Reeler is currently undergoing official Meta App Review for Instagram Messaging API permissions. As soon as public scopes are approved, live access opens for everyone.
+Reeler has completed official Meta App Review for Instagram Messaging API permissions (`pages_show_list`, `pages_manage_metadata`, `pages_messaging`, `instagram_manage_messages`, `instagram_basic`) and is **Live** for public Instagram users.
 
-In the meantime, feel free to explore the repository, run the server locally, or open an issue with suggestions and feedback.
-
-Note on early access: Meta currently delivers bot responses for select Instagram accounts outside the tester list. If `@er_reel_er` responds to your DM, you have early access; otherwise, full access unlocks once review finishes.
+Feel free to message `@er_reel_er` on Instagram, explore the repository, run the server locally, or open an issue with suggestions and feedback.
 
 ---
 
 ## How It Works
 
 ### 1. Instagram DM Bot (`@er_reel_er`)
-Built on Meta's official Messenger API for Instagram (`graph.facebook.com/v21.0/me/messages`). Every user's data is isolated per Instagram Scoped User ID (`instagram_sender_id`).
+Built on Meta's official Messenger API for Instagram (`graph.facebook.com/v27.0/me/messages`, **Meta App Review approved & Live**). Every user's data is isolated per Instagram Scoped User ID (`instagram_sender_id`).
 
 | DM Command | What It Does |
 |---|---|
@@ -113,7 +111,7 @@ A complete, self-contained SQL script is maintained in [`schema.sql`](schema.sql
 > **Repository Invariant**: Whenever a new migration is created or any change is made to the database schema, `schema.sql` MUST be updated in sync so local and self-hosted environments always match the latest schema.
 
 ### Incremental Migrations
-Alternatively, apply the migrations in [`supabase/migrations/`](supabase/migrations/) sequentially (`001_initial_schema.sql` through `018_atomic_claims_idempotency_and_durable_auth.sql`).
+Alternatively, apply the migrations in [`supabase/migrations/`](supabase/migrations/) sequentially (`001_initial_schema.sql` through `020_otp_history_and_deletion_tombstones.sql`).
 
 ### Configure `.env`
 Copy your Project API URL and `service_role` key into `.env`:

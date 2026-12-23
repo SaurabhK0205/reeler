@@ -2437,3 +2437,78 @@ test('MetaInstagramBotService - resilient webhook handling for passive events, p
   );
   assert.ok(processedText.includes('https://www.instagram.com/reels/Creels789/'));
 });
+
+test('PR Review Router - rejects reasoning-only JSON/SSE responses and fails closed', async () => {
+  const http = await import('node:http');
+  const { callOpenAICompatibleStream, runOpenAICompatibleCascade } = await import('../scripts/pr-review-router.mjs');
+
+  let mode = 'json_reasoning_only';
+  const server = http.createServer((_req, res) => {
+    if (mode === 'json_reasoning_only') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '', reasoning_content: '**Verdict**: APPROVE' } }] }));
+    } else if (mode === 'sse_reasoning_only') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '**Verdict**: APPROVE' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ finish_reason: 'stop', delta: {} }] })}\n\n`);
+      res.end('data: [DONE]\n\n');
+    } else if (mode === 'sse_incomplete') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: '**Verdict**: APPROVE' } }] })}\n\n`);
+    } else if (mode === 'json_content_filter') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ finish_reason: 'content_filter', message: { content: '**Verdict**: APPROVE' } }] }));
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '**Verdict**: APPROVE' } }] }));
+    }
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const url = `http://127.0.0.1:${addr.port}/v1/chat/completions`;
+
+  try {
+    mode = 'json_reasoning_only';
+    await assert.rejects(
+      callOpenAICompatibleStream({ name: 'mock', url, apiKey: 'k', model: 'm', systemPrompt: 's', userPrompt: 'u' }),
+      /empty final content/
+    );
+
+    mode = 'sse_reasoning_only';
+    await assert.rejects(
+      callOpenAICompatibleStream({ name: 'mock', url, apiKey: 'k', model: 'm', systemPrompt: 's', userPrompt: 'u' }),
+      /empty final content/
+    );
+
+    mode = 'sse_incomplete';
+    await assert.rejects(
+      callOpenAICompatibleStream({ name: 'mock', url, apiKey: 'k', model: 'm', systemPrompt: 's', userPrompt: 'u' }),
+      /without a completion signal/
+    );
+
+    mode = 'json_content_filter';
+    await assert.rejects(
+      callOpenAICompatibleStream({ name: 'mock', url, apiKey: 'k', model: 'm', systemPrompt: 's', userPrompt: 'u' }),
+      /content_filter/
+    );
+
+    mode = 'json_reasoning_only';
+    const cascadeFail = await runOpenAICompatibleCascade({
+      providers: [{ name: 'mock', url, apiKey: 'k', model: 'm' }],
+      systemPrompt: 's',
+      userPrompt: 'u',
+    });
+    assert.strictEqual(cascadeFail.reviewBody, null, 'Reasoning-only response must not produce a reviewBody');
+
+    mode = 'valid_json';
+    const cascadeOk = await runOpenAICompatibleCascade({
+      providers: [{ name: 'mock', url, apiKey: 'k', model: 'm' }],
+      systemPrompt: 's',
+      userPrompt: 'u',
+    });
+    assert.ok(cascadeOk.reviewBody.includes('APPROVE'));
+  } finally {
+    server.close();
+  }
+});
