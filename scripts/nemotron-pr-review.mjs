@@ -37,7 +37,7 @@ if (!GITHUB_TOKEN || !PR_NUMBER || !REPO) {
   process.exit(1);
 }
 
-const MAX_DIFF_CHARS = 14000;
+const MAX_DIFF_CHARS = 40000;
 let chunks = [];
 try {
   chunks = await fetchPrDiffChunks({
@@ -130,8 +130,16 @@ const providers = [
       url: 'https://integrate.api.nvidia.com/v1/chat/completions',
       apiKey: NVIDIA_API_KEY,
       model: 'nvidia/nemotron-3-ultra-550b-a55b',
-      idleTimeoutMs: 45000,
-      overallTimeoutMs: 300000,
+      idleTimeoutMs: 30000,
+      overallTimeoutMs: 120000,
+    },
+    {
+      name: 'NVIDIA NIM',
+      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
+      apiKey: NVIDIA_API_KEY,
+      model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+      idleTimeoutMs: 30000,
+      overallTimeoutMs: 90000,
     },
   ] : []),
   ...(OPENROUTER_API_KEY ? [
@@ -140,8 +148,8 @@ const providers = [
       url: 'https://openrouter.ai/api/v1/chat/completions',
       apiKey: OPENROUTER_API_KEY,
       model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
-      idleTimeoutMs: 45000,
-      overallTimeoutMs: 300000,
+      idleTimeoutMs: 30000,
+      overallTimeoutMs: 120000,
       extraHeaders: openRouterHeaders,
     },
   ] : []),
@@ -153,7 +161,7 @@ const providers = [
       model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
       maxTokens: 16384,
       idleTimeoutMs: 30000,
-      overallTimeoutMs: 180000,
+      overallTimeoutMs: 120000,
     },
   ] : []),
   ...(OPENROUTER_API_KEY ? [
@@ -200,7 +208,7 @@ const providers = [
 ];
 
 const resultsByIndex = new Array(chunks.length);
-const CONCURRENCY = 1;
+const CONCURRENCY = 2;
 let nextIndex = 0;
 const consecutiveProviderFailures = new Map();
 const skipProviderUntilChunk = new Map();
