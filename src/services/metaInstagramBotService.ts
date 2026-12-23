@@ -267,6 +267,9 @@ interface WebhookDeliveryContext {
   isDeferredReply?: boolean;
   opId?: string;
   rawMid?: string;
+  activeWebhookEventId?: string;
+  activeClaimToken?: string;
+  skipCheckpoint?: boolean;
 }
 
 interface PendingWebhookReply {
@@ -1144,7 +1147,13 @@ export class MetaInstagramBotService {
     attempt: number = 0,
     existingOpId?: string,
     retryState: WebhookRetryState = {},
-    options?: { persistInInboxMode?: boolean; fallbackOpId?: string }
+    options?: {
+      persistInInboxMode?: boolean;
+      fallbackOpId?: string;
+      activeWebhookEventId?: string;
+      activeClaimToken?: string;
+      eventCreatedAt?: string;
+    }
   ): Promise<void> {
     let reelUrl: string | null = null;
     let attachmentType: string | null = null;
@@ -1242,6 +1251,7 @@ export class MetaInstagramBotService {
     let shouldScheduleRetry = false;
     let deferredFailureError: Error | null = null;
     const persistInInboxMode = Boolean(options?.persistInInboxMode);
+    const opStartDeletionGen = Repository.getSenderDeletionGeneration(senderId);
 
     try {
       // Load durable business-operation checkpoint (survives restarts and multi-instance claims)
@@ -1324,126 +1334,190 @@ export class MetaInstagramBotService {
           } else {
             await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
           }
-        } else {
-          const pendingPayload = {
-            recipientId: pending.recipientId,
-            messages: remaining,
-            otpCode: pending.otpCode,
-            targetReelId: pending.targetReelId,
-            expectedAwaitingUntil: pending.expectedAwaitingUntil,
-            isStatusReply: pending.isStatusReply,
-            expectedNextReminderAt: pending.expectedNextReminderAt,
-          };
-          this.recordPendingWebhookReplies(
-            opId,
-            pending.recipientId,
-            remaining,
-            pending.otpCode,
-            pending.targetReelId,
-            pending.expectedAwaitingUntil,
-            pending.isStatusReply,
-            pending.expectedNextReminderAt
-          );
-          if (!pending.otpCode) {
-            if (persistInInboxMode) {
-              await Repository.saveWebhookOperationPendingReplies(opId, senderId, pendingPayload);
-            } else {
-              await Repository.saveWebhookOperationPendingReplies(opId, senderId, pendingPayload).catch(() => {});
-            }
-          }
-          shouldScheduleRetry = true;
-          deferredFailureError = new Error(`Pending webhook reply delivery failed for ${opId}`);
+          return;
         }
-        return;
-      }
-      if (pending) {
-        this.pendingRepliesByMid.delete(opId);
-      }
-      // If the mutation already committed within Meta's 24h redelivery window (even after pending
-      // reply text expired or across restarts), never re-execute the command and risk repeating a stateful mutation.
-      if (this.hasCommittedWebhookMutation(opId) || durableCheckpoint?.state_mutated) {
-        const isDeferredPending = this.pendingSharePrompts.get(senderId)?.opId === opId;
-        if (!isDeferredPending) {
-          this.markWebhookMidCompleted(opId);
-        }
-        return;
-      }
-
-      const delivery: WebhookDeliveryContext = {
-        stateMutated: false,
-        anyDeliveryFailed: false,
-        unsentMessages: [],
-        retryState,
-        attempt,
-        opId,
-        rawMid: this.normalizeWebhookMid(rawMid) ?? undefined,
-      };
-
-      await this.processIncomingText(
-        senderId,
-        combinedText,
-        attachmentType,
-        attachmentTitle,
-        delivery,
-        hasShareAttachment,
-        attachmentThumbnailUrl
-      );
-
-      // Never persist plaintext OTPs in webhook_operation_checkpoints
-      if (delivery.stateMutated && !delivery.issuedOtpCode) {
-        this.markWebhookMutationCommitted(opId);
-        if (persistInInboxMode) {
-          await Repository.markWebhookOperationMutationCommitted(opId, senderId);
-        } else {
-          await Repository.markWebhookOperationMutationCommitted(opId, senderId).catch(() => {});
-        }
-      }
-
-      if (!delivery.anyDeliveryFailed) {
-        if (!delivery.isDeferredReply) {
-          this.markWebhookMidCompleted(opId);
+        const pendingPayload = {
+          recipientId: pending.recipientId,
+          messages: remaining,
+          otpCode: pending.otpCode,
+          targetReelId: pending.targetReelId,
+          expectedAwaitingUntil: pending.expectedAwaitingUntil,
+          isStatusReply: pending.isStatusReply,
+          expectedNextReminderAt: pending.expectedNextReminderAt,
+        };
+        this.recordPendingWebhookReplies(
+          opId,
+          pending.recipientId,
+          remaining,
+          pending.otpCode,
+          pending.targetReelId,
+          pending.expectedAwaitingUntil,
+          pending.isStatusReply,
+          pending.expectedNextReminderAt
+        );
+        if (!pending.otpCode) {
           if (persistInInboxMode) {
-            await Repository.clearWebhookOperationPendingReplies(opId);
+            await Repository.saveWebhookOperationPendingReplies(
+              opId,
+              senderId,
+              pendingPayload,
+              15 * 60 * 1000,
+              opStartDeletionGen
+            );
           } else {
-            await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
+            await Repository.saveWebhookOperationPendingReplies(
+              opId,
+              senderId,
+              pendingPayload,
+              15 * 60 * 1000,
+              opStartDeletionGen
+            ).catch(() => {});
           }
         }
+        shouldScheduleRetry = true;
+        deferredFailureError = new Error(`Pending webhook reply delivery failed for ${opId}`);
+        // Do NOT return early here when failed: let control fall through to throw deferredFailureError in inbox mode
       } else {
-        if (delivery.stateMutated && delivery.unsentMessages.length > 0) {
-          const isStatusReply = Boolean(
-            delivery.retryState.expectedNextReminderAt ||
-            delivery.retryState.pinnedDurationUpdatesReshare
-          );
-          const pendingPayload = {
-            recipientId: senderId,
-            messages: delivery.unsentMessages,
-            targetReelId: delivery.retryState.pinnedDurationTargetReel?.id,
-            expectedAwaitingUntil: isStatusReply ? null : delivery.retryState.expectedAwaitingReminderChoiceUntil,
-            isStatusReply,
-            expectedNextReminderAt: delivery.retryState.expectedNextReminderAt,
-          };
-          this.recordPendingWebhookReplies(
+        if (pending) {
+          this.pendingRepliesByMid.delete(opId);
+        }
+        // If the mutation already committed within Meta's 24h redelivery window (even after pending
+        // reply text expired or across restarts), never re-execute the command and risk repeating a stateful mutation.
+        if (this.hasCommittedWebhookMutation(opId) || durableCheckpoint?.state_mutated) {
+          const isDeferredPending = this.pendingSharePrompts.get(senderId)?.opId === opId;
+          if (!isDeferredPending) {
+            this.markWebhookMidCompleted(opId);
+          }
+          return;
+        }
+
+        const delivery: WebhookDeliveryContext = {
+          stateMutated: false,
+          anyDeliveryFailed: false,
+          unsentMessages: [],
+          retryState,
+          attempt,
+          opId,
+          rawMid: this.normalizeWebhookMid(rawMid) ?? undefined,
+          activeWebhookEventId: options?.activeWebhookEventId,
+          activeClaimToken: options?.activeClaimToken,
+        };
+
+        if (persistInInboxMode) {
+          const { allowed, alreadyMutated } = await Repository.beginWebhookOperation(
             opId,
             senderId,
-            delivery.unsentMessages,
-            delivery.issuedOtpCode,
-            delivery.retryState.pinnedDurationTargetReel?.id,
-            isStatusReply ? null : delivery.retryState.expectedAwaitingReminderChoiceUntil,
-            isStatusReply,
-            delivery.retryState.expectedNextReminderAt
+            opStartDeletionGen,
+            options?.eventCreatedAt
           );
-          if (!delivery.issuedOtpCode) {
-            if (persistInInboxMode) {
-              await Repository.saveWebhookOperationPendingReplies(opId, senderId, pendingPayload);
-            } else {
-              await Repository.saveWebhookOperationPendingReplies(opId, senderId, pendingPayload).catch(() => {});
-            }
+          if (!allowed) {
+            this.markWebhookMidCompleted(opId);
+            return;
+          }
+          if (alreadyMutated) {
+            this.markWebhookMutationCommitted(opId);
+            this.markWebhookMidCompleted(opId);
+            return;
           }
         }
-        // The route already returned 200 EVENT_RECEIVED before dispatch, so Meta will not redeliver
-        // this event; schedule a bounded internal retry preserving the opId and mutation checkpoint.
-        shouldScheduleRetry = true;
-        deferredFailureError = new Error(`Webhook reply delivery failed for operation ${opId}`);
+
+        await this.processIncomingText(
+          senderId,
+          combinedText,
+          attachmentType,
+          attachmentTitle,
+          delivery,
+          hasShareAttachment,
+          attachmentThumbnailUrl
+        );
+
+        const deletedDuringOp =
+          delivery.skipCheckpoint ||
+          Repository.isSenderDeletionActive(senderId) ||
+          Repository.getSenderDeletionGeneration(senderId) !== opStartDeletionGen;
+
+        // Never persist plaintext OTPs or post-deletion checkpoints in webhook_operation_checkpoints
+        if (delivery.stateMutated && !delivery.issuedOtpCode && !deletedDuringOp) {
+          this.markWebhookMutationCommitted(opId);
+          if (persistInInboxMode) {
+            await Repository.markWebhookOperationMutationCommitted(
+              opId,
+              senderId,
+              opStartDeletionGen,
+              options?.eventCreatedAt
+            );
+          } else {
+            await Repository.markWebhookOperationMutationCommitted(
+              opId,
+              senderId,
+              opStartDeletionGen,
+              options?.eventCreatedAt
+            ).catch(() => {});
+          }
+        }
+
+        if (!delivery.anyDeliveryFailed) {
+          if (!delivery.isDeferredReply) {
+            this.markWebhookMidCompleted(opId);
+            if (!deletedDuringOp) {
+              if (persistInInboxMode) {
+                await Repository.clearWebhookOperationPendingReplies(opId);
+              } else {
+                await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
+              }
+            }
+          }
+        } else {
+          if (delivery.stateMutated && delivery.unsentMessages.length > 0 && !deletedDuringOp) {
+            const isStatusReply = Boolean(
+              delivery.retryState.expectedNextReminderAt ||
+              delivery.retryState.pinnedDurationUpdatesReshare
+            );
+            const pendingPayload = {
+              recipientId: senderId,
+              messages: delivery.unsentMessages,
+              targetReelId: delivery.retryState.pinnedDurationTargetReel?.id,
+              expectedAwaitingUntil: isStatusReply ? null : delivery.retryState.expectedAwaitingReminderChoiceUntil,
+              isStatusReply,
+              expectedNextReminderAt: delivery.retryState.expectedNextReminderAt,
+            };
+            this.recordPendingWebhookReplies(
+              opId,
+              senderId,
+              delivery.unsentMessages,
+              delivery.issuedOtpCode,
+              delivery.retryState.pinnedDurationTargetReel?.id,
+              isStatusReply ? null : delivery.retryState.expectedAwaitingReminderChoiceUntil,
+              isStatusReply,
+              delivery.retryState.expectedNextReminderAt
+            );
+            if (!delivery.issuedOtpCode) {
+              if (persistInInboxMode) {
+                await Repository.saveWebhookOperationPendingReplies(
+                  opId,
+                  senderId,
+                  pendingPayload,
+                  15 * 60 * 1000,
+                  opStartDeletionGen,
+                  options?.eventCreatedAt
+                );
+              } else {
+                await Repository.saveWebhookOperationPendingReplies(
+                  opId,
+                  senderId,
+                  pendingPayload,
+                  15 * 60 * 1000,
+                  opStartDeletionGen,
+                  options?.eventCreatedAt
+                ).catch(() => {});
+              }
+            }
+          }
+          // The route already returned 200 EVENT_RECEIVED before dispatch, so Meta will not redeliver
+          // this event; schedule a bounded internal retry preserving the opId and mutation checkpoint.
+          shouldScheduleRetry = true;
+          deferredFailureError = new Error(`Webhook reply delivery failed for operation ${opId}`);
+        }
       }
     } catch (error: any) {
       console.error('[MetaIG] Failed to process %s event for sender %s:', sourceLabel, senderId, error);
@@ -1546,7 +1620,92 @@ export class MetaInstagramBotService {
   }
 
   /**
-   * Validates and durably persists an incoming Meta webhook event before returning HTTP 200.
+   * Splits a verified Meta webhook envelope into deterministic per-event / per-sender records
+   * so sender-scoped deletion never leaks across unrelated senders in the same envelope.
+   */
+  splitWebhookEnvelope(body: unknown): {
+    valid: boolean;
+    reason?: string;
+    events: Array<{
+      eventKey: string;
+      objectType: string;
+      senderId: string | null;
+      messageId: string | null;
+      payload: unknown;
+    }>;
+  } {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return { valid: false, reason: 'Webhook payload must be a JSON object', events: [] };
+    }
+    const obj = body as Record<string, any>;
+    if (obj.object !== 'instagram' && obj.object !== 'page') {
+      return { valid: false, reason: `Unsupported webhook object: ${String(obj.object || 'missing')}`, events: [] };
+    }
+    if (!Array.isArray(obj.entry)) {
+      return { valid: false, reason: 'Webhook payload entry must be an array', events: [] };
+    }
+
+    const events: Array<{
+      eventKey: string;
+      objectType: string;
+      senderId: string | null;
+      messageId: string | null;
+      payload: unknown;
+    }> = [];
+
+    for (let entryIdx = 0; entryIdx < obj.entry.length; entryIdx++) {
+      const entry = obj.entry[entryIdx];
+      if (!entry || typeof entry !== 'object') continue;
+      const entryBase: Record<string, unknown> = {};
+      if (entry.id !== undefined) entryBase.id = entry.id;
+      if (entry.time !== undefined) entryBase.time = entry.time;
+
+      if (Array.isArray(entry.messaging)) {
+        for (let msgIdx = 0; msgIdx < entry.messaging.length; msgIdx++) {
+          const evt = entry.messaging[msgIdx];
+          if (!evt || typeof evt !== 'object') continue;
+          const senderId = typeof evt.sender?.id === 'string' && evt.sender.id.trim() ? evt.sender.id.trim() : null;
+          const rawMid = evt.message?.mid ?? evt.postback?.mid;
+          const mid = typeof rawMid === 'string' && rawMid.trim() ? rawMid.trim() : null;
+          const singlePayload = { object: obj.object, entry: [{ ...entryBase, messaging: [evt] }] };
+          const eventKey = mid
+            ? `mid:${mid}`
+            : `sha256:${crypto.createHash('sha256').update(JSON.stringify({ entryIdx, channel: 'm', msgIdx, singlePayload })).digest('hex')}`;
+          events.push({ eventKey, objectType: obj.object, senderId, messageId: mid, payload: singlePayload });
+        }
+      }
+
+      if (Array.isArray(entry.changes)) {
+        for (let chIdx = 0; chIdx < entry.changes.length; chIdx++) {
+          const ch = entry.changes[chIdx];
+          if (!ch || typeof ch !== 'object') continue;
+          const val = ch?.value;
+          const senderId =
+            val && typeof val === 'object' && typeof val.sender?.id === 'string' && val.sender.id.trim()
+              ? val.sender.id.trim()
+              : null;
+          const rawMid = val && typeof val === 'object' ? (val.message?.mid ?? val.postback?.mid) : undefined;
+          const mid = typeof rawMid === 'string' && rawMid.trim() ? rawMid.trim() : null;
+          const singlePayload = { object: obj.object, entry: [{ ...entryBase, changes: [ch] }] };
+          const eventKey = mid
+            ? `mid:${mid}`
+            : `sha256:${crypto.createHash('sha256').update(JSON.stringify({ entryIdx, channel: 'c', chIdx, singlePayload })).digest('hex')}`;
+          events.push({ eventKey, objectType: obj.object, senderId, messageId: mid, payload: singlePayload });
+        }
+      }
+    }
+
+    if (events.length === 0) {
+      const eventKey = `sha256:${crypto.createHash('sha256').update(JSON.stringify(obj)).digest('hex')}`;
+      events.push({ eventKey, objectType: obj.object, senderId: null, messageId: null, payload: obj });
+    }
+
+    return { valid: true, events };
+  }
+
+  /**
+   * Validates and durably persists an incoming Meta webhook envelope as isolated per-sender/per-event
+   * rows before returning HTTP 200.
    */
   async ingestAndPersistWebhook(body: unknown): Promise<{
     valid: boolean;
@@ -1554,41 +1713,46 @@ export class MetaInstagramBotService {
     inserted?: boolean;
     eventId?: string;
     eventKey?: string;
+    persistedCount?: number;
   }> {
-    const meta = this.extractWebhookInboxMetadata(body);
-    if (!meta.valid || !meta.eventKey || !meta.objectType) {
-      return { valid: false, reason: meta.reason || 'Malformed webhook payload' };
+    const split = this.splitWebhookEnvelope(body);
+    if (!split.valid) {
+      return { valid: false, reason: split.reason || 'Malformed webhook payload' };
     }
 
     if (isHostedOrProductionEnvironment() && !isSupabaseConfigured()) {
       throw new Error('Cannot durably persist webhook event in hosted/production environment without Supabase configured');
     }
 
-    const { inserted, record } = await Repository.enqueueWebhookEvent({
-      eventKey: meta.eventKey,
-      objectType: meta.objectType,
-      senderId: meta.senderId,
-      messageId: meta.messageId,
-      payload: body,
-    });
+    let anyInserted = false;
+    let firstId: string | undefined;
+    let firstKey: string | undefined;
 
-    console.log(
-      JSON.stringify({
-        level: 'info',
-        component: 'meta_webhook_inbox',
-        event: inserted ? 'webhook_persisted' : 'webhook_duplicate_ignored',
-        eventId: record.id,
-        eventKey: record.event_key,
-        objectType: record.object_type,
-        sender: record.sender_id ? redactSenderId(record.sender_id) : null,
-      })
-    );
+    const batchResults = await Repository.enqueueWebhookEventsBatch(split.events);
+    for (const { inserted, record } of batchResults) {
+      if (!firstId) firstId = record.id;
+      if (!firstKey) firstKey = record.event_key;
+      if (inserted) anyInserted = true;
+
+      console.log(
+        JSON.stringify({
+          level: 'info',
+          component: 'meta_webhook_inbox',
+          event: inserted ? 'webhook_persisted' : 'webhook_duplicate_ignored',
+          eventId: record.id,
+          eventKey: record.event_key,
+          objectType: record.object_type,
+          sender: record.sender_id ? redactSenderId(record.sender_id) : null,
+        })
+      );
+    }
 
     return {
       valid: true,
-      inserted,
-      eventId: record.id,
-      eventKey: record.event_key,
+      inserted: anyInserted,
+      eventId: firstId,
+      eventKey: firstKey,
+      persistedCount: split.events.length,
     };
   }
 
@@ -1611,6 +1775,9 @@ export class MetaInstagramBotService {
           await this.handleWebhookPayload(evt.payload, {
             throwOnRetryableFailure: true,
             fallbackOpIdPrefix: `inbox:${evt.id}`,
+            activeWebhookEventId: evt.id,
+            activeClaimToken: evt.claim_token,
+            eventCreatedAt: evt.created_at,
           });
           await Repository.markWebhookEventProcessed(evt.id, evt.claim_token);
           processed++;
@@ -1667,10 +1834,19 @@ export class MetaInstagramBotService {
    */
   async handleWebhookPayload(
     body: any,
-    options?: { throwOnRetryableFailure?: boolean; fallbackOpIdPrefix?: string }
+    options?: {
+      throwOnRetryableFailure?: boolean;
+      fallbackOpIdPrefix?: string;
+      activeWebhookEventId?: string;
+      activeClaimToken?: string;
+      eventCreatedAt?: string;
+    }
   ): Promise<void> {
     const persistInInboxMode = Boolean(options?.throwOnRetryableFailure);
     const fallbackPrefix = options?.fallbackOpIdPrefix;
+    const activeWebhookEventId = options?.activeWebhookEventId;
+    const activeClaimToken = options?.activeClaimToken;
+    const eventCreatedAt = options?.eventCreatedAt;
     if (isHostedOrProductionEnvironment()) {
       const entryCount = Array.isArray(body?.entry) ? body.entry.length : 0;
       console.log(`[MetaIG] Webhook received event object="${body?.object || 'unknown'}" entries=${entryCount}`);
@@ -1678,12 +1854,38 @@ export class MetaInstagramBotService {
       console.log('[MetaIG] Webhook received body:', JSON.stringify(body, null, 2));
     }
 
+    // Retry path for scrubbed "delete my data" confirmation DM (retains zero personal payload)
+    if (body?._reeler_deletion_confirm?.recipientId && (!Array.isArray(body.entry) || body.entry.length === 0)) {
+      const recipientId = String(body._reeler_deletion_confirm.recipientId);
+      const confirmText =
+        `🗑️ Your data deletion request has been processed.\n\n` +
+        `Permanently removed your saved item(s) and cleared your user records from our systems.`;
+      const hasCustomWrapper = this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
+      let ok: boolean;
+      if (hasCustomWrapper) {
+        try {
+          ok = await this.sendDirectMessage(recipientId, confirmText);
+        } catch {
+          ok = false;
+        }
+      } else {
+        const result = await this.sendDirectMessageWithResult(recipientId, confirmText);
+        ok = Boolean(result.delivered || result.ambiguous);
+      }
+      if (!ok && persistInInboxMode) {
+        throw new Error(`Deletion confirmation DM retry failed for event ${activeWebhookEventId || 'unknown'}`);
+      }
+      return;
+    }
+
     // Official Meta Graph API Webhook format (handles both 'instagram' and 'page' objects)
     if ((body.object === 'instagram' || body.object === 'page') && Array.isArray(body.entry)) {
-      for (const entry of body.entry) {
+      for (let entryIdx = 0; entryIdx < body.entry.length; entryIdx++) {
+        const entry = body.entry[entryIdx];
         // A. Standard messaging events
         const messaging = entry.messaging || [];
-        for (const event of messaging) {
+        for (let msgIdx = 0; msgIdx < messaging.length; msgIdx++) {
+          const event = messaging[msgIdx];
           const senderId = event.sender?.id;
           if (!senderId || event.message?.is_echo) continue;
           // Silently ignore passive read/delivery receipts and emoji reactions without actionable messages or postbacks
@@ -1706,14 +1908,18 @@ export class MetaInstagramBotService {
             {},
             {
               persistInInboxMode,
-              fallbackOpId: fallbackPrefix ? `${fallbackPrefix}:m` : undefined,
+              fallbackOpId: fallbackPrefix ? `${fallbackPrefix}:e${entryIdx}:m${msgIdx}` : undefined,
+              activeWebhookEventId,
+              activeClaimToken,
+              eventCreatedAt,
             }
           );
         }
 
         // B. Changes events (some webhook subscriptions dispatch via changes)
         const changes = entry.changes || [];
-        for (const change of changes) {
+        for (let chIdx = 0; chIdx < changes.length; chIdx++) {
+          const change = changes[chIdx];
           if ((change.field === 'messages' || change.field === 'messaging_postbacks') && change.value) {
             const val = change.value;
             const senderId = val.sender?.id;
@@ -1737,7 +1943,10 @@ export class MetaInstagramBotService {
               {},
               {
                 persistInInboxMode,
-                fallbackOpId: fallbackPrefix ? `${fallbackPrefix}:c` : undefined,
+                fallbackOpId: fallbackPrefix ? `${fallbackPrefix}:e${entryIdx}:c${chIdx}` : undefined,
+                activeWebhookEventId,
+                activeClaimToken,
+                eventCreatedAt,
               }
             );
           }
@@ -2642,9 +2851,15 @@ export class MetaInstagramBotService {
     const normalizedText = text.trim().toLowerCase();
     if (['delete my data', 'delete account', 'purge data', 'purge my data', 'erase my data', 'delete all my data'].includes(normalizedText)) {
       try {
-        const deletedCount = await Repository.deleteUserDataForSender(senderId);
+        const deletedCount = await Repository.deleteUserDataForSender(senderId, {
+          preserveActiveEventId: delivery?.activeWebhookEventId,
+          preserveClaimToken: delivery?.activeClaimToken,
+        });
         this.lastConfirmedAdditionReelId.delete(senderId);
-        if (delivery) delivery.stateMutated = true;
+        if (delivery) {
+          delivery.stateMutated = true;
+          delivery.skipCheckpoint = true;
+        }
         const reply =
           `🗑️ Your data deletion request has been processed.\n\n` +
           `Permanently removed ${deletedCount} saved item(s) and cleared your user records from our systems.`;

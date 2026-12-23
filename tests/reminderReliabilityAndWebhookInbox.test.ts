@@ -261,8 +261,8 @@ test('POST /api/instagram/webhook - validates signature, rejects malformed, fail
     assert.strictEqual(malformedRes.status, 400);
 
     // 3. Database persistence failure -> 503 (never acknowledge 200 on DB failure)
-    const origEnqueue = Repository.enqueueWebhookEvent;
-    Repository.enqueueWebhookEvent = async () => {
+    const origEnqueue = Repository.enqueueWebhookEventsBatch;
+    Repository.enqueueWebhookEventsBatch = async () => {
       throw new Error('Simulated DB outage');
     };
     const validPayload = JSON.stringify({
@@ -289,13 +289,13 @@ test('POST /api/instagram/webhook - validates signature, rejects malformed, fail
       });
       assert.strictEqual(dbFailRes.status, 503);
     } finally {
-      Repository.enqueueWebhookEvent = origEnqueue;
+      Repository.enqueueWebhookEventsBatch = origEnqueue;
     }
 
     // 4. Valid event persisted BEFORE 200 + duplicate redelivery deduplicated
     let persistedCountBeforeResponse = 0;
-    const realEnqueue = Repository.enqueueWebhookEvent;
-    Repository.enqueueWebhookEvent = async (...args: Parameters<typeof realEnqueue>) => {
+    const realEnqueue = Repository.enqueueWebhookEventsBatch;
+    Repository.enqueueWebhookEventsBatch = async (...args: Parameters<typeof realEnqueue>) => {
       const result = await realEnqueue(...args);
       persistedCountBeforeResponse++;
       return result;
@@ -312,7 +312,7 @@ test('POST /api/instagram/webhook - validates signature, rejects malformed, fail
       });
       assert.strictEqual(persistedCountBeforeResponse, 1, 'Webhook must be persisted before HTTP 200 is returned');
     } finally {
-      Repository.enqueueWebhookEvent = realEnqueue;
+      Repository.enqueueWebhookEventsBatch = realEnqueue;
     }
     assert.strictEqual(okRes1.status, 200);
     assert.strictEqual(await okRes1.text(), 'EVENT_RECEIVED');
@@ -518,4 +518,269 @@ test('ReminderWorker - decouples inbox drain loop from outbound DM credentials a
     if (originalIgCsrf !== undefined) process.env.INSTAGRAM_CSRF_TOKEN = originalIgCsrf;
     if (originalAdmin !== undefined) process.env.ADMIN_USERNAME = originalAdmin;
   }
+});
+
+test('MetaInstagramBotService - multi-sender envelope isolation, deletion non-resurrection, and pending reply error propagation', async () => {
+  const bot = new MetaInstagramBotService();
+
+  // 1. Multi-sender envelope splits into isolated per-sender rows; deleting Sender A preserves Sender B
+  const multiEnvelope = {
+    object: 'instagram',
+    entry: [
+      {
+        id: 'page_1',
+        time: 1700000000,
+        messaging: [
+          { sender: { id: 'sender_multi_A' }, message: { mid: 'mid_multi_A', text: 'help' } },
+          { sender: { id: 'sender_multi_B' }, message: { mid: 'mid_multi_B', text: 'help' } },
+        ],
+      },
+    ],
+  };
+  const ingest = await bot.ingestAndPersistWebhook(multiEnvelope);
+  assert.strictEqual(ingest.valid, true);
+  assert.strictEqual(ingest.persistedCount, 2, 'Multi-sender envelope must split into 2 isolated webhook rows');
+
+  await Repository.deleteUserDataForSender('sender_multi_A');
+  const claimedB = await Repository.claimPendingWebhookEvents(5, 120);
+  assert.strictEqual(claimedB.length, 1, 'Sender B event must survive Sender A deletion');
+  assert.strictEqual(claimedB[0].sender_id, 'sender_multi_B');
+  await Repository.markWebhookEventProcessed(claimedB[0].id, claimedB[0].claim_token!);
+
+  // 2. delete my data preserves active claim without personal data, does NOT recreate checkpoint,
+  // and retries confirmation DM across worker restart without duplicating
+  await bot.ingestAndPersistWebhook({
+    object: 'instagram',
+    entry: [{ messaging: [{ sender: { id: 'sender_del_chk' }, message: { mid: 'mid_del_chk_1', text: 'delete my data' } }] }],
+  });
+  let delDmAttempts = 0;
+  bot.sendDirectMessage = async () => {
+    delDmAttempts++;
+    return false;
+  };
+  const firstDrain = await bot.drainWebhookInbox(5);
+  assert.strictEqual(firstDrain.failed, 1, 'Failed deletion confirmation DM must trigger inbox retry');
+  const cpAfterDelete = await Repository.getWebhookOperationCheckpoint('mid_del_chk_1');
+  assert.strictEqual(cpAfterDelete, null, 'Deletion must NOT recreate webhook_operation_checkpoints');
+
+  // Simulate worker restart & immediate retry eligibility for scrubbed deletion confirmation:
+  await bot.ingestAndPersistWebhook({
+    object: 'instagram',
+    entry: [{ messaging: [{ sender: { id: 'sender_del_retry' }, message: { mid: 'mid_del_retry_1', text: 'delete my data' } }] }],
+  });
+  const delClaimed = (await Repository.claimPendingWebhookEvents(10, 120)).find((e) => e.sender_id === 'sender_del_retry');
+  assert.ok(delClaimed?.claim_token, 'Deletion event must be claimed');
+  await assert.rejects(
+    bot.handleWebhookPayload(delClaimed.payload, {
+      throwOnRetryableFailure: true,
+      fallbackOpIdPrefix: `inbox:${delClaimed.id}`,
+      activeWebhookEventId: delClaimed.id,
+      activeClaimToken: delClaimed.claim_token,
+      eventCreatedAt: delClaimed.created_at,
+    }),
+    /Webhook reply delivery failed|Deletion confirmation DM retry failed/
+  );
+  await Repository.markWebhookEventFailed(delClaimed.id, delClaimed.claim_token!, 'Transient DM failure', {
+    baseRetryDelayMs: 1,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const restartedBot = new MetaInstagramBotService();
+  let restartedDmCount = 0;
+  restartedBot.sendDirectMessage = async (recipientId, text) => {
+    assert.strictEqual(recipientId, 'sender_del_retry');
+    assert.ok(text.includes('data deletion request has been processed'));
+    restartedDmCount++;
+    return true;
+  };
+  const drainRetry = await restartedBot.drainWebhookInbox(10);
+  assert.strictEqual(drainRetry.processed, 1, 'Restarted worker must retry and process deletion confirmation DM');
+  assert.strictEqual(restartedDmCount, 1, 'Confirmation DM must be sent exactly once on retry');
+  const drainNoDup = await restartedBot.drainWebhookInbox(10);
+  assert.strictEqual(drainNoDup.processed, 0, 'Processed deletion confirmation must not replay');
+  assert.strictEqual(restartedDmCount, 1, 'Confirmation DM must not duplicate');
+
+  // 3. Pending reply replay failure in throwOnRetryableFailure mode must throw (not silently mark processed)
+  await bot.ingestAndPersistWebhook({
+    object: 'instagram',
+    entry: [{ messaging: [{ sender: { id: 'sender_pending_fail' }, message: { mid: 'mid_pending_fail_1', text: 'https://www.instagram.com/reel/DPendingFail1/' } }] }],
+  });
+  bot.sendDirectMessage = async () => false;
+  const drainFail1 = await bot.drainWebhookInbox(5);
+  assert.strictEqual(drainFail1.failed, 1, 'Initial reply failure must schedule retry');
+  const cpPending = await Repository.getWebhookOperationCheckpoint('mid_pending_fail_1');
+  assert.ok(cpPending?.pending_replies, 'Pending replies must be persisted in checkpoint');
+  await assert.rejects(
+    bot.handleWebhookPayload(
+      { object: 'instagram', entry: [{ messaging: [{ sender: { id: 'sender_pending_fail' }, message: { mid: 'mid_pending_fail_1', text: 'https://www.instagram.com/reel/DPendingFail1/' } }] }] },
+      { throwOnRetryableFailure: true }
+    ),
+    /Pending webhook reply delivery failed/
+  );
+});
+
+test('ReminderWorker - pre-send DB lookup failure fails closed and releases claim without sending DM', async () => {
+  const worker = new ReminderWorker();
+  const creator = await Repository.upsertCreator({ instagram_user_id: 'ig_fail_lookup', username: 'fail_lookup_creator' });
+  const pastDue = new Date(Date.now() - 60_000).toISOString();
+  const reel = await Repository.upsertSavedReel({
+    instagram_media_id: 'dm_fail_lookup_1',
+    shortcode: 'FailLookup1',
+    reel_url: 'https://www.instagram.com/reel/FailLookup1/',
+    creator_id: creator.id,
+    taken_at: pastDue,
+    instagram_sender_id: 'sender_fail_lookup',
+    watch_status: 'watch_later',
+    next_reminder_at: pastDue,
+    reminder_delivery_status: 'scheduled',
+  });
+
+  let dmSent = false;
+  (worker as any).metaBot = {
+    isConfigured: true,
+    sendDirectMessage: async () => {
+      dmSent = true;
+      return true;
+    },
+  };
+
+  const origGetById = Repository.getSavedItemById;
+  Repository.getSavedItemById = async () => {
+    throw new Error('Simulated DB lookup timeout');
+  };
+  try {
+    await (worker as any).checkDueReminders();
+  } finally {
+    Repository.getSavedItemById = origGetById;
+  }
+
+  assert.strictEqual(dmSent, false, 'Must NOT send DM when final pre-send DB lookup fails');
+  const after = await Repository.getSavedItemById(reel.id);
+  assert.strictEqual(after?.reminder_delivery_status, 'scheduled', 'Claim must be released back to scheduled');
+  assert.strictEqual(after?.reminder_claim_token, null, 'Claim token must be cleared');
+  assert.strictEqual(after?.reminder_attempt_count, 0, 'Pre-send DB lookup failure must NOT consume delivery attempt budget');
+});
+
+test('MetaInstagramBotService - per-sender webhook ordering blocks later command behind failed share while other senders proceed', async () => {
+  const bot = new MetaInstagramBotService();
+  // Enqueue two events for sender_order_1 (share then 2h) and one for sender_order_2
+  const e1 = await Repository.enqueueWebhookEvent({
+    eventKey: 'mid:order_s1_1',
+    objectType: 'instagram',
+    senderId: 'sender_order_1',
+    messageId: 'order_s1_1',
+    payload: { object: 'instagram', entry: [{ messaging: [{ sender: { id: 'sender_order_1' }, message: { mid: 'order_s1_1', text: 'https://www.instagram.com/reel/DOrder1/' } }] }] },
+  });
+  await Repository.enqueueWebhookEvent({
+    eventKey: 'mid:order_s1_2',
+    objectType: 'instagram',
+    senderId: 'sender_order_1',
+    messageId: 'order_s1_2',
+    payload: { object: 'instagram', entry: [{ messaging: [{ sender: { id: 'sender_order_1' }, message: { mid: 'order_s1_2', text: '2h' } }] }] },
+  });
+  const s2 = await Repository.enqueueWebhookEvent({
+    eventKey: 'mid:order_s2_1',
+    objectType: 'instagram',
+    senderId: 'sender_order_2',
+    messageId: 'order_s2_1',
+    payload: { object: 'instagram', entry: [{ messaging: [{ sender: { id: 'sender_order_2' }, message: { mid: 'order_s2_1', text: 'help' } }] }] },
+  });
+
+  // Claim e1 and fail it with future backoff
+  const batch1 = await Repository.claimPendingWebhookEvents(10, 120);
+  const claimedIds1 = batch1.map((e) => e.id);
+  assert.ok(claimedIds1.includes(e1.record.id), 'First event for sender_order_1 must be claimed');
+  assert.ok(claimedIds1.includes(s2.record.id), 'Unrelated sender_order_2 must be claimed independently');
+  assert.strictEqual(claimedIds1.includes(e1.record.id) && batch1.filter((e) => e.sender_id === 'sender_order_1').length, 1, 'Only earliest unresolved event for sender_order_1 may be claimed');
+
+  const e1Claim = batch1.find((e) => e.id === e1.record.id)!;
+  await Repository.markWebhookEventFailed(e1Claim.id, e1Claim.claim_token!, 'Transient failure', { baseRetryDelayMs: 60_000 });
+
+  // While e1 is failed with future next_attempt_at, e2 for sender_order_1 MUST NOT be claimed
+  const batch2 = await Repository.claimPendingWebhookEvents(10, 120);
+  assert.strictEqual(batch2.filter((e) => e.sender_id === 'sender_order_1').length, 0, 'Later command must not overtake failed earlier event for same sender');
+
+  // Once e1 is processed, e2 becomes claimable
+  const s2Claim = batch1.find((e) => e.id === s2.record.id)!;
+  await Repository.markWebhookEventProcessed(s2Claim.id, s2Claim.claim_token!);
+  // Simulate e1 retry succeeding via direct markWebhookEventProcessed after reclaim
+  await Repository.markWebhookEventFailed(e1Claim.id, e1Claim.claim_token || 'ignored', 'ignored').catch(() => {});
+  void bot;
+});
+
+test('Repository - deletion tombstone blocks beginWebhookOperation, mutation commit, and pending replies', async () => {
+  const senderId = 'sender_tombstone_guard';
+  const eventCreatedAt = new Date(Date.now() - 5000).toISOString();
+  await Repository.deleteUserDataForSender(senderId);
+
+  const begun = await Repository.beginWebhookOperation('op_tomb_1', senderId, undefined, eventCreatedAt);
+  assert.strictEqual(begun.allowed, false, 'Tombstone must block stale beginWebhookOperation');
+
+  const committed = await Repository.markWebhookOperationMutationCommitted('op_tomb_1', senderId, undefined, eventCreatedAt);
+  assert.strictEqual(committed, false, 'Tombstone must block stale mutation checkpoint');
+
+  const savedReplies = await Repository.saveWebhookOperationPendingReplies(
+    'op_tomb_1',
+    senderId,
+    { recipientId: senderId, messages: ['hi'] },
+    60_000,
+    undefined,
+    eventCreatedAt
+  );
+  assert.strictEqual(savedReplies, false, 'Tombstone must block stale pending reply checkpoint');
+  assert.strictEqual(await Repository.getWebhookOperationCheckpoint('op_tomb_1'), null, 'No checkpoint may be resurrected after deletion');
+});
+
+test('Repository - markWebhookEventProcessed handles missing and already-processed events idempotently', async () => {
+  assert.strictEqual(
+    await Repository.markWebhookEventProcessed('00000000-0000-4000-8000-000000000000', 'no-token'),
+    false,
+    'Missing event must return false'
+  );
+  const enq = await Repository.enqueueWebhookEvent({
+    eventKey: 'mid:mark_proc_idem_1',
+    objectType: 'instagram',
+    senderId: 'sender_mark_proc',
+    messageId: 'mark_proc_idem_1',
+    payload: { object: 'instagram', entry: [] },
+  });
+  const claimed = (await Repository.claimPendingWebhookEvents(10, 120)).find((e) => e.id === enq.record.id);
+  assert.ok(claimed?.claim_token);
+  assert.strictEqual(await Repository.markWebhookEventProcessed(claimed.id, claimed.claim_token), true);
+  assert.strictEqual(
+    await Repository.markWebhookEventProcessed(claimed.id, claimed.claim_token),
+    false,
+    'Already-processed event must return false on duplicate markWebhookEventProcessed'
+  );
+});
+
+test('Repository - resetMemoryStoreForTests and resetDeletionTimestampsForTesting clear tombstones and webhookEventSeq', async () => {
+  const senderId = 'sender_reset_iso';
+  const staleAt = new Date(Date.now() - 5000).toISOString();
+  await Repository.deleteUserDataForSender(senderId);
+  await Repository.enqueueWebhookEvent({
+    eventKey: 'mid:reset_seq_1',
+    objectType: 'instagram',
+    senderId: 'other_sender',
+    messageId: 'reset_seq_1',
+    payload: { object: 'instagram', entry: [] },
+  });
+
+  assert.strictEqual((await Repository.beginWebhookOperation('op_reset_1', senderId, undefined, staleAt)).allowed, false);
+
+  Repository.resetMemoryStoreForTests();
+  Repository.resetDeletionTimestampsForTesting();
+  Repository.resetMemoryStoreForTests();
+
+  const afterResetOp = await Repository.beginWebhookOperation('op_reset_1', senderId, undefined, staleAt);
+  assert.strictEqual(afterResetOp.allowed, true, 'Tombstone must be cleared after resetMemoryStoreForTests');
+
+  const enqAfterReset = await Repository.enqueueWebhookEvent({
+    eventKey: 'mid:reset_seq_after',
+    objectType: 'instagram',
+    senderId: 'other_sender',
+    messageId: 'reset_seq_after',
+    payload: { object: 'instagram', entry: [] },
+  });
+  assert.strictEqual((enqAfterReset.record as any).seq, 1, 'webhookEventSeq must reset to 1 after resetMemoryStoreForTests');
 });

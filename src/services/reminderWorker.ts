@@ -713,7 +713,7 @@ export class ReminderWorker {
           new Date(freshReel.next_reminder_at).getTime() > Date.now() ||
           String(freshReel.instagram_sender_id || '') !== String(reel.instagram_sender_id || '')
         ) {
-          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled').catch(() => {});
+          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', { decrementAttempt: true }).catch(() => {});
           continue;
         }
 
@@ -730,21 +730,39 @@ export class ReminderWorker {
               attempt: attemptNumber,
             })
           );
-          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled').catch(() => {});
+          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', { decrementAttempt: true }).catch(() => {});
           this.failedReelSuppression.set(`${freshReel.id}:${freshReel.next_reminder_at || ''}`, Date.now() + 5 * 60 * 1000);
           continue;
         }
 
         // Revalidate claim ownership and active schedule immediately before sending DM
         // so a concurrently cancelled or rescheduled reminder is never delivered.
-        const latestBeforeSend = await Repository.getSavedItemById(freshReel.id).catch(() => freshReel);
+        // Fail closed on DB lookup errors rather than falling back to stale data.
+        let latestBeforeSend: Awaited<ReturnType<typeof Repository.getSavedItemById>>;
+        try {
+          latestBeforeSend = await Repository.getSavedItemById(freshReel.id);
+        } catch (lookupErr: any) {
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              component: 'reminder_worker',
+              event: 'reminder_pre_send_lookup_failed',
+              reminderId: freshReel.id,
+              shortcode: freshReel.shortcode,
+              errorMessage: lookupErr?.message || String(lookupErr),
+            })
+          );
+          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', { decrementAttempt: true }).catch(() => {});
+          this.failedReelSuppression.set(`${freshReel.id}:${freshReel.next_reminder_at || ''}`, Date.now() + 60 * 1000);
+          continue;
+        }
         if (
           !latestBeforeSend ||
           latestBeforeSend.watch_status !== 'watch_later' ||
           latestBeforeSend.reminder_claim_token !== claimToken ||
           !isSameInstant(latestBeforeSend.next_reminder_at, freshReel.next_reminder_at)
         ) {
-          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled').catch(() => {});
+          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', { decrementAttempt: true }).catch(() => {});
           continue;
         }
 

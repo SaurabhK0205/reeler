@@ -28,7 +28,7 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
     return;
   }
 
-  // Provision full schema cleanly in an isolated test database and verify migration 019 applies idempotently
+  // Provision full schema cleanly in an isolated test database and verify migrations 019 & 020 apply idempotently
   await execFileAsync('psql', [TEST_DB_URL, '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-f', 'schema.sql']);
   await execFileAsync('psql', [
     TEST_DB_URL,
@@ -38,6 +38,15 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
     'ON_ERROR_STOP=1',
     '-f',
     'supabase/migrations/019_atomic_otp_revocation_rate_limit.sql',
+  ]);
+  await execFileAsync('psql', [
+    TEST_DB_URL,
+    '-X',
+    '-q',
+    '-v',
+    'ON_ERROR_STOP=1',
+    '-f',
+    'supabase/migrations/020_otp_history_and_deletion_tombstones.sql',
   ]);
 
   const tag = `pgtest_${Date.now()}`;
@@ -349,12 +358,242 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
       runPsql(`SELECT public.release_rate_limit_attempt('bad-uuid'::uuid);`),
       /invalid input syntax for type uuid/
     );
+
+    // ==========================================================================
+    // 8. Multi-Issuance OTP History & Sender Deletion Tombstone Tests (Migration 020)
+    // ==========================================================================
+    // 8.1 Issue A -> Issue B -> Issue C -> rollback C restores B -> rollback B restores A -> consume A
+    const histPrincipal = `user:hist_${tag}`;
+    const issHistA = await runPsql(
+      `SELECT public.issue_vault_otp('h_hist_a_${tag}', '${histPrincipal}', 'user', 'hist_${tag}', 600, 500);`
+    );
+    const issHistB = await runPsql(
+      `SELECT public.issue_vault_otp('h_hist_b_${tag}', '${histPrincipal}', 'user', 'hist_${tag}', 600, 500);`
+    );
+    const issHistC = await runPsql(
+      `SELECT public.issue_vault_otp('h_hist_c_${tag}', '${histPrincipal}', 'user', 'hist_${tag}', 600, 500);`
+    );
+    assert.strictEqual(await runPsql(`SELECT public.rollback_vault_otp('${histPrincipal}', '${issHistC}'::uuid);`), 'rolled_back');
+    assert.strictEqual(
+      await runPsql(`SELECT issuance_id FROM public.vault_otps WHERE principal_key = '${histPrincipal}';`),
+      issHistB
+    );
+    assert.strictEqual(await runPsql(`SELECT public.rollback_vault_otp('${histPrincipal}', '${issHistB}'::uuid);`), 'rolled_back');
+    assert.strictEqual(
+      await runPsql(`SELECT issuance_id FROM public.vault_otps WHERE principal_key = '${histPrincipal}';`),
+      issHistA
+    );
+    assert.strictEqual(
+      await runPsql(`SELECT sender_id FROM public.consume_vault_otp('h_hist_a_${tag}');`),
+      `hist_${tag}`
+    );
+
+    // 8.2 Sender deletion tombstone increments generation atomically & blocks stale checkpoints
+    const g1 = Number(await runPsql(`SELECT public.record_sender_deletion_tombstone('tomb_${tag}');`));
+    const g2 = Number(await runPsql(`SELECT public.record_sender_deletion_tombstone('tomb_${tag}');`));
+    assert.strictEqual(g1, 1);
+    assert.strictEqual(g2, 2);
+
+    const staleOpAllowed = await runPsql(
+      `SELECT allowed FROM public.begin_webhook_operation('op_stale_${tag}', 'tomb_${tag}', now() - interval '10 seconds');`
+    );
+    assert.strictEqual(staleOpAllowed, 'f', 'Tombstone must block stale begin_webhook_operation');
+    const staleCommitAllowed = await runPsql(
+      `SELECT public.commit_webhook_operation_checkpoint('op_stale_${tag}', 'tomb_${tag}', true, NULL, NULL, now() - interval '10 seconds');`
+    );
+    assert.strictEqual(staleCommitAllowed, 'f', 'Tombstone must block stale commit_webhook_operation_checkpoint');
+
+    // 9. release_reminder_claim with p_decrement_attempt=true preserves attempt budget
+    const relReelId = await runPsql(`
+      INSERT INTO public.saved_reels (
+        instagram_media_id, shortcode, reel_url, media_type, creator_id,
+        taken_at, first_detected_at, save_order_rank, watch_status,
+        instagram_sender_id, next_reminder_at, reminder_delivery_status, reminder_claim_token, reminder_attempt_count
+      ) VALUES (
+        'dm_rel_${tag}', 'rel_${tag}', 'https://www.instagram.com/reel/rel_${tag}/', 'reel', '${creatorId}',
+        now(), now(), 2, 'watch_later', 's_rel_${tag}', now(), 'dispatching', 'tok_${tag}', 3
+      )
+      RETURNING id;
+    `);
+    const claimReleased = await runPsql(`SELECT public.release_reminder_claim('${relReelId}'::uuid, 'tok_${tag}', 'scheduled', true);`);
+    assert.strictEqual(claimReleased, 't');
+    const attemptsAfterRelease = Number(await runPsql(`SELECT reminder_attempt_count FROM public.saved_reels WHERE id = '${relReelId}'::uuid;`));
+    assert.strictEqual(attemptsAfterRelease, 2, 'release_reminder_claim(p_decrement_attempt=true) must restore attempt budget');
+
+    // 10. rollback_vault_otp deterministic tie-breaker when created_at timestamps are equal
+    const tiePrincipal = `user:tie_${tag}`;
+    const tieA = await runPsql(`SELECT public.issue_vault_otp('h_tie_a_${tag}', '${tiePrincipal}', 'user', 'tie_${tag}', 600, 500);`);
+    const tieB = await runPsql(`SELECT public.issue_vault_otp('h_tie_b_${tag}', '${tiePrincipal}', 'user', 'tie_${tag}', 600, 500);`);
+    const tieC = await runPsql(`SELECT public.issue_vault_otp('h_tie_c_${tag}', '${tiePrincipal}', 'user', 'tie_${tag}', 600, 500);`);
+    await runPsql(`UPDATE public.vault_otp_history SET created_at = '2026-12-23T00:00:00Z' WHERE principal_key = '${tiePrincipal}';`);
+    assert.strictEqual(await runPsql(`SELECT public.rollback_vault_otp('${tiePrincipal}', '${tieC}'::uuid);`), 'rolled_back');
+    assert.strictEqual(
+      await runPsql(`SELECT issuance_id FROM public.vault_otps WHERE principal_key = '${tiePrincipal}';`),
+      tieB,
+      'Equal created_at must deterministically restore B before A via seq DESC'
+    );
+    void tieA;
+
+    // 11. claim_pending_webhook_events enforces per-sender ordering while allowing independent senders
+    await runPsql(`
+      INSERT INTO public.webhook_events (id, event_key, object_type, sender_id, payload, status, next_attempt_at)
+      VALUES
+        ('11111111-1111-4111-8111-111111111111', 'ord_s1_1_${tag}', 'instagram', 'ord_s1_${tag}', '{}'::jsonb, 'failed', now() + interval '5 minutes'),
+        ('22222222-2222-4222-8222-222222222222', 'ord_s1_2_${tag}', 'instagram', 'ord_s1_${tag}', '{}'::jsonb, 'pending', now()),
+        ('33333333-3333-4333-8333-333333333333', 'ord_s2_1_${tag}', 'instagram', 'ord_s2_${tag}', '{}'::jsonb, 'pending', now());
+    `);
+    const claimedKeys = await runPsql(`SELECT event_key FROM public.claim_pending_webhook_events(10, 60);`);
+    assert.ok(claimedKeys.includes(`ord_s2_1_${tag}`), 'Independent sender must be claimed');
+    assert.ok(!claimedKeys.includes(`ord_s1_2_${tag}`), 'Later event for ord_s1 must NOT overtake failed earlier event');
+
+    // 12. delete_sender_data_atomic: rollback leaves no partial state, commit deletes all personal data & preserves scrubbed confirm
+    const delSender = `del_atomic_${tag}`;
+    await runPsql(`
+      INSERT INTO public.sender_preferences (sender_id, timezone) VALUES ('${delSender}', 'UTC');
+      INSERT INTO public.saved_reels (
+        instagram_media_id, shortcode, reel_url, media_type, creator_id,
+        taken_at, first_detected_at, save_order_rank, watch_status, instagram_sender_id
+      ) VALUES (
+        'dm_del_${tag}', 'del_${tag}', 'https://instagram.com/reel/del_${tag}/', 'reel', '${creatorId}',
+        now(), now(), 3, 'watch_later', '${delSender}'
+      );
+      INSERT INTO public.webhook_operation_checkpoints (op_id, sender_id, state_mutated)
+      VALUES ('op_del_${tag}', '${delSender}', true);
+      INSERT INTO public.webhook_events (id, event_key, object_type, sender_id, payload, status, claim_token)
+      VALUES
+        ('44444444-4444-4444-8444-444444444444', 'del_keep_${tag}', 'instagram', '${delSender}', '{"secret":"pii"}'::jsonb, 'processing', 'tok_del_${tag}'),
+        ('55555555-5555-4555-8555-555555555555', 'del_drop_${tag}', 'instagram', '${delSender}', '{"secret":"pii2"}'::jsonb, 'pending', NULL);
+    `);
+
+    // Simulate failed transaction (ROLLBACK): nothing must be partially deleted or scrubbed
+    await runPsql(`
+      BEGIN;
+      SELECT public.delete_sender_data_atomic('${delSender}', '44444444-4444-4444-8444-444444444444'::uuid, 'tok_del_${tag}');
+      ROLLBACK;
+    `);
+    assert.strictEqual(
+      Number(await runPsql(`SELECT count(*) FROM public.saved_reels WHERE instagram_sender_id = '${delSender}';`)),
+      1,
+      'Rolled-back deletion must not delete saved_reels'
+    );
+    assert.strictEqual(
+      Number(await runPsql(`SELECT count(*) FROM public.webhook_operation_checkpoints WHERE sender_id = '${delSender}';`)),
+      1,
+      'Rolled-back deletion must not delete checkpoints'
+    );
+
+    // Concurrent delete_sender_data_atomic calls
+    const [delRes1, delRes2] = await Promise.all([
+      runPsql(`SELECT public.delete_sender_data_atomic('${delSender}', '44444444-4444-4444-8444-444444444444'::uuid, 'tok_del_${tag}');`),
+      runPsql(`SELECT public.delete_sender_data_atomic('${delSender}', '44444444-4444-4444-8444-444444444444'::uuid, 'tok_del_${tag}');`),
+    ]);
+    assert.strictEqual(Number(delRes1) + Number(delRes2), 1, 'Exactly one concurrent deletion should delete the 1 reel');
+    assert.strictEqual(Number(await runPsql(`SELECT count(*) FROM public.sender_preferences WHERE sender_id = '${delSender}';`)), 0);
+    assert.strictEqual(Number(await runPsql(`SELECT count(*) FROM public.webhook_operation_checkpoints WHERE sender_id = '${delSender}';`)), 0);
+    assert.strictEqual(Number(await runPsql(`SELECT count(*) FROM public.webhook_events WHERE sender_id = '${delSender}';`)), 0);
+    const scrubbedConfirm = await runPsql(
+      `SELECT payload->'_reeler_deletion_confirm'->>'recipientId' FROM public.webhook_events WHERE id = '44444444-4444-4444-8444-444444444444'::uuid;`
+    );
+    assert.strictEqual(scrubbedConfirm, delSender, 'Preserved event must contain confirmation marker without personal payload');
+
+    // 13. Verify sequence permissions for service_role, anon, authenticated (provision test roles if absent)
+    await runPsql(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN; END IF;
+      END $$;
+    `);
+    await execFileAsync('psql', [
+      TEST_DB_URL,
+      '-X',
+      '-q',
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-f',
+      'supabase/migrations/020_otp_history_and_deletion_tombstones.sql',
+    ]);
+    assert.strictEqual(
+      await runPsql(`SELECT has_sequence_privilege('service_role', pg_get_serial_sequence('public.webhook_events', 'seq'), 'USAGE, SELECT');`),
+      't'
+    );
+    assert.strictEqual(
+      await runPsql(`SELECT has_sequence_privilege('service_role', pg_get_serial_sequence('public.vault_otp_history', 'seq'), 'USAGE, SELECT');`),
+      't'
+    );
+    assert.strictEqual(
+      await runPsql(`SELECT has_sequence_privilege('anon', pg_get_serial_sequence('public.webhook_events', 'seq'), 'USAGE');`),
+      'f'
+    );
+    assert.strictEqual(
+      await runPsql(`SELECT has_sequence_privilege('authenticated', pg_get_serial_sequence('public.vault_otp_history', 'seq'), 'USAGE');`),
+      'f'
+    );
+
+    // 14. CR3-03: Concurrent enqueue_webhook_events_batch never interleaves same-sender envelopes and deduplicates
+    const batchSender = `batch_s_${tag}`;
+    const env1Json = JSON.stringify([
+      { event_key: `b1_a_${tag}`, object_type: 'instagram', sender_id: batchSender, message_id: `b1_a_${tag}`, payload: { step: 1 } },
+      { event_key: `b1_b_${tag}`, object_type: 'instagram', sender_id: batchSender, message_id: `b1_b_${tag}`, payload: { step: 2 } },
+    ]);
+    const env2Json = JSON.stringify([
+      { event_key: `b2_a_${tag}`, object_type: 'instagram', sender_id: batchSender, message_id: `b2_a_${tag}`, payload: { step: 3 } },
+    ]);
+    await Promise.all([
+      runPsql(`SELECT public.enqueue_webhook_events_batch('${env1Json}'::jsonb);`),
+      runPsql(`SELECT public.enqueue_webhook_events_batch('${env2Json}'::jsonb);`),
+    ]);
+    const orderedBatchKeys = (
+      await runPsql(`SELECT event_key FROM public.webhook_events WHERE sender_id = '${batchSender}' ORDER BY created_at ASC, seq ASC;`)
+    ).split('\n').filter(Boolean);
+    const idx1a = orderedBatchKeys.indexOf(`b1_a_${tag}`);
+    const idx1b = orderedBatchKeys.indexOf(`b1_b_${tag}`);
+    assert.strictEqual(idx1b - idx1a, 1, `Envelope 1 events must remain contiguous without interleaving: ${orderedBatchKeys.join(',')}`);
+    const dupBatch = await runPsql(`SELECT (public.enqueue_webhook_events_batch('${env2Json}'::jsonb)->0->>'inserted')::boolean;`);
+    assert.strictEqual(dupBatch, 'f', 'Duplicate batch enqueue must report inserted=false');
+
+    // 15. CR3-01: Monotonic post-lock tombstone timestamps across concurrent transactions
+    const monoSender = `tomb_mono_${tag}`;
+    await Promise.all([
+      runPsql(`BEGIN; SELECT pg_sleep(0.05); SELECT public.record_sender_deletion_tombstone('${monoSender}'); COMMIT;`),
+      runPsql(`SELECT public.record_sender_deletion_tombstone('${monoSender}');`),
+    ]);
+    const monoGen = Number(await runPsql(`SELECT generation FROM public.sender_deletion_tombstones WHERE sender_id = '${monoSender}';`));
+    assert.strictEqual(monoGen, 2, 'Both serialized tombstone updates must increment generation monotonically');
+
+    // 16. CR3-04: Concurrent consume_vault_otp and rollback_vault_otp never deadlock
+    for (let i = 0; i < 5; i++) {
+      const dlPrincipal = `user:dl_${i}_${tag}`;
+      const dlPrev = await runPsql(`SELECT public.issue_vault_otp('h_dl_prev_${i}_${tag}', '${dlPrincipal}', 'user', 'dl_${i}_${tag}', 600, 500);`);
+      const dlCurr = await runPsql(`SELECT public.issue_vault_otp('h_dl_curr_${i}_${tag}', '${dlPrincipal}', 'user', 'dl_${i}_${tag}', 600, 500);`);
+      const [consOut, rbOut] = await Promise.all([
+        runPsql(`SELECT COALESCE((SELECT sender_id FROM public.consume_vault_otp('h_dl_curr_${i}_${tag}')), '');`),
+        runPsql(`SELECT public.rollback_vault_otp('${dlPrincipal}', '${dlCurr}'::uuid);`),
+      ]);
+      if (consOut === `dl_${i}_${tag}`) {
+        assert.strictEqual(rbOut, 'superseded', 'Rollback after consumption must report superseded and never restore prior OTP');
+        assert.strictEqual(
+          Number(await runPsql(`SELECT count(*) FROM public.vault_otps WHERE principal_key = '${dlPrincipal}';`)),
+          0
+        );
+      } else {
+        assert.strictEqual(rbOut, 'rolled_back');
+        assert.strictEqual(
+          await runPsql(`SELECT issuance_id FROM public.vault_otps WHERE principal_key = '${dlPrincipal}';`),
+          dlPrev
+        );
+      }
+    }
   } finally {
     await runPsql(`
       DELETE FROM public.saved_reels WHERE creator_id = '${creatorId}';
       DELETE FROM public.creators WHERE id = '${creatorId}';
-      DELETE FROM public.webhook_events WHERE event_key = 'mid:${tag}';
+      DELETE FROM public.webhook_events WHERE event_key IN ('mid:${tag}', 'ord_s1_1_${tag}', 'ord_s1_2_${tag}', 'ord_s2_1_${tag}', 'del_keep_${tag}', 'del_drop_${tag}', 'b1_a_${tag}', 'b1_b_${tag}', 'b2_a_${tag}');
+      DELETE FROM public.webhook_operation_checkpoints WHERE op_id IN ('op_stale_${tag}', 'op_del_${tag}');
       DELETE FROM public.vault_otps WHERE principal_key LIKE 'user:%${tag}';
+      DELETE FROM public.vault_otp_history WHERE principal_key LIKE 'user:%${tag}';
+      DELETE FROM public.sender_deletion_tombstones WHERE sender_id IN ('tomb_${tag}', 'del_atomic_${tag}', 'tomb_mono_${tag}');
       DELETE FROM public.vault_token_revocations WHERE sender_id = 'rev_${tag}';
       DELETE FROM public.vault_rate_limit_attempts WHERE bucket_key LIKE 'otp_verify:%${tag}';
     `).catch(() => {});
