@@ -865,11 +865,13 @@ test('Milestone 3 - fetchReelMetadata oEmbed fallback supports App Token, author
   const { fetchReelMetadata, resetOEmbedCooldownForTests } = await import('../src/services/reelMetadataResolver.ts');
   resetOEmbedCooldownForTests();
   const origFetch = globalThis.fetch;
+  const origOEmbedToken = process.env.META_OEMBED_ACCESS_TOKEN;
   const origAppId = process.env.META_APP_ID;
   const origAppSecret = process.env.META_APP_SECRET;
   const origPageToken = process.env.META_PAGE_ACCESS_TOKEN;
 
   try {
+    delete process.env.META_OEMBED_ACCESS_TOKEN;
     process.env.META_APP_ID = 'app_123';
     process.env.META_APP_SECRET = 'sec_456';
     delete process.env.META_PAGE_ACCESS_TOKEN;
@@ -908,6 +910,8 @@ test('Milestone 3 - fetchReelMetadata oEmbed fallback supports App Token, author
     assert.equal(meta.thumbnailUrl, 'https://cdn.example.com/thumb.jpg');
   } finally {
     globalThis.fetch = origFetch;
+    if (origOEmbedToken !== undefined) process.env.META_OEMBED_ACCESS_TOKEN = origOEmbedToken;
+    else delete process.env.META_OEMBED_ACCESS_TOKEN;
     if (origAppId !== undefined) process.env.META_APP_ID = origAppId;
     else delete process.env.META_APP_ID;
     if (origAppSecret !== undefined) process.env.META_APP_SECRET = origAppSecret;

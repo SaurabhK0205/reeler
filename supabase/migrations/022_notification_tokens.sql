@@ -95,19 +95,88 @@ END;
 $$;
 
 -- ==============================================================================
+-- 2b. Atomic Notification Token Save Fenced Against Sender Deletion Tombstones
+-- ==============================================================================
+CREATE OR REPLACE FUNCTION public.save_sender_notification_token(
+  p_sender_id TEXT,
+  p_token TEXT,
+  p_token_type TEXT DEFAULT 'notification_messages',
+  p_payload TEXT DEFAULT NULL,
+  p_frequency TEXT DEFAULT NULL,
+  p_status TEXT DEFAULT 'ACTIVE',
+  p_expires_at TIMESTAMPTZ DEFAULT NULL,
+  p_event_created_at TIMESTAMPTZ DEFAULT NULL
+)
+RETURNS SETOF public.sender_notification_tokens
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_tombstone_at TIMESTAMPTZ;
+  v_effective_event_at TIMESTAMPTZ := COALESCE(p_event_created_at, clock_timestamp());
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('webhook_op:' || p_sender_id));
+
+  SELECT deleted_at
+  INTO v_tombstone_at
+  FROM public.sender_deletion_tombstones
+  WHERE sender_id = p_sender_id;
+
+  IF v_tombstone_at IS NOT NULL AND v_tombstone_at >= v_effective_event_at THEN
+    RETURN;
+  END IF;
+
+  RETURN QUERY
+  INSERT INTO public.sender_notification_tokens (
+    instagram_sender_id,
+    token,
+    token_type,
+    payload,
+    frequency,
+    status,
+    expires_at,
+    updated_at
+  )
+  VALUES (
+    p_sender_id,
+    p_token,
+    COALESCE(NULLIF(p_token_type, ''), 'notification_messages'),
+    p_payload,
+    p_frequency,
+    COALESCE(NULLIF(p_status, ''), 'ACTIVE'),
+    p_expires_at,
+    now()
+  )
+  ON CONFLICT (instagram_sender_id, token) DO UPDATE
+  SET
+    token_type = EXCLUDED.token_type,
+    payload = EXCLUDED.payload,
+    frequency = EXCLUDED.frequency,
+    status = EXCLUDED.status,
+    expires_at = EXCLUDED.expires_at,
+    updated_at = now()
+  RETURNING *;
+END;
+$$;
+
+-- ==============================================================================
 -- 3. Role Grants & Revocations
 -- ==============================================================================
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
     REVOKE ALL ON public.sender_notification_tokens FROM anon;
+    REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM anon;
   END IF;
 
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
     REVOKE ALL ON public.sender_notification_tokens FROM authenticated;
+    REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM authenticated;
   END IF;
 
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.sender_notification_tokens TO service_role;
+    GRANT EXECUTE ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
   END IF;
 END $$;

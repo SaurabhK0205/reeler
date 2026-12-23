@@ -446,6 +446,7 @@ export async function callOpenAICompatibleStream({
 
 export async function runOpenAICompatibleCascade({ providers, systemPrompt, userPrompt }) {
   let lastError = null;
+  const failedProviders = [];
   for (const p of providers) {
     if (!p?.apiKey) continue;
     const label = `${p.name} (${p.model})`;
@@ -465,21 +466,24 @@ export async function runOpenAICompatibleCascade({ providers, systemPrompt, user
       });
       if (!text) {
         lastError = `Empty response from ${label}`;
+        failedProviders.push(p);
         continue;
       }
       const { verdict, reason } = extractVerdict(text);
       if (!verdict) {
         console.warn(`${label} returned no valid verdict (${reason}); trying next provider.`);
         lastError = reason;
+        failedProviders.push(p);
         continue;
       }
-      return { reviewBody: text, provider: p.name, verdict };
+      return { reviewBody: text, provider: p.name, winnerProvider: p, failedProviders, verdict };
     } catch (err) {
       lastError = err?.message || String(err);
       console.warn(`Provider ${label} failed: ${lastError}`);
+      failedProviders.push(p);
     }
   }
-  return { reviewBody: null, provider: null, verdict: null, lastError };
+  return { reviewBody: null, provider: null, winnerProvider: null, failedProviders, verdict: null, lastError };
 }
 
 function parseRetryDelayMs(res, errorText, attempt) {

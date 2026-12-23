@@ -5782,7 +5782,7 @@ test('Milestone 3 - interactive quick-reply creator disambiguation and REEL_PICK
       const reel1AfterHijack = await Repository.getSavedItemById(reel1.id);
       assert.equal(reel1AfterHijack?.next_reminder_at ?? null, null);
 
-      // Actual sender taps quick reply pill
+      // Actual sender taps quick reply pill (Meta sends both button title in text and payload in quick_reply)
       await bot.handleWebhookPayload({
         object: 'instagram',
         entry: [
@@ -5790,7 +5790,11 @@ test('Milestone 3 - interactive quick-reply creator disambiguation and REEL_PICK
             messaging: [
               {
                 sender: { id: senderId },
-                message: { mid: 'mid_pick', quick_reply: { payload: pickForReel1.payload } },
+                message: {
+                  mid: 'mid_pick',
+                  text: 'Post 1: Dune trailer',
+                  quick_reply: { payload: pickForReel1.payload },
+                },
               },
             ],
           },

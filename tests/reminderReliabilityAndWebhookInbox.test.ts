@@ -841,10 +841,10 @@ test('Milestone 4 - ReminderWorker uses active notification_token when 24h stand
     const worker = new ReminderWorker();
     await worker.checkDueReminders();
 
-    assert.ok(requests.some((r) => r?.recipient?.id === senderId), 'Standard send attempted first');
-    assert.ok(
-      requests.some((r) => r?.recipient?.one_time_notif_token === 'otn_tok_999'),
-      'Fallback to one_time_notif_token attempted after 24h window_expired'
+    assert.deepStrictEqual(
+      requests.map((r) => r?.recipient),
+      [{ id: senderId }, { one_time_notif_token: 'otn_tok_999' }],
+      'Must attempt standard send first and fall back once to one_time_notif_token'
     );
 
     const updatedReel = await Repository.getSavedItemById(reel.id);

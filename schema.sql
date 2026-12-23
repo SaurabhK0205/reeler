@@ -911,6 +911,69 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.save_sender_notification_token(
+  p_sender_id TEXT,
+  p_token TEXT,
+  p_token_type TEXT DEFAULT 'notification_messages',
+  p_payload TEXT DEFAULT NULL,
+  p_frequency TEXT DEFAULT NULL,
+  p_status TEXT DEFAULT 'ACTIVE',
+  p_expires_at TIMESTAMPTZ DEFAULT NULL,
+  p_event_created_at TIMESTAMPTZ DEFAULT NULL
+)
+RETURNS SETOF public.sender_notification_tokens
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_tombstone_at TIMESTAMPTZ;
+  v_effective_event_at TIMESTAMPTZ := COALESCE(p_event_created_at, clock_timestamp());
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('webhook_op:' || p_sender_id));
+
+  SELECT deleted_at
+  INTO v_tombstone_at
+  FROM public.sender_deletion_tombstones
+  WHERE sender_id = p_sender_id;
+
+  IF v_tombstone_at IS NOT NULL AND v_tombstone_at >= v_effective_event_at THEN
+    RETURN;
+  END IF;
+
+  RETURN QUERY
+  INSERT INTO public.sender_notification_tokens (
+    instagram_sender_id,
+    token,
+    token_type,
+    payload,
+    frequency,
+    status,
+    expires_at,
+    updated_at
+  )
+  VALUES (
+    p_sender_id,
+    p_token,
+    COALESCE(NULLIF(p_token_type, ''), 'notification_messages'),
+    p_payload,
+    p_frequency,
+    COALESCE(NULLIF(p_status, ''), 'ACTIVE'),
+    p_expires_at,
+    now()
+  )
+  ON CONFLICT (instagram_sender_id, token) DO UPDATE
+  SET
+    token_type = EXCLUDED.token_type,
+    payload = EXCLUDED.payload,
+    frequency = EXCLUDED.frequency,
+    status = EXCLUDED.status,
+    expires_at = EXCLUDED.expires_at,
+    updated_at = now()
+  RETURNING *;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION public.issue_vault_magic_token(
   p_token_hash TEXT,
   p_role TEXT,
@@ -1210,6 +1273,7 @@ BEGIN
     REVOKE ALL ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BOOLEAN, JSONB, TIMESTAMPTZ, TIMESTAMPTZ) FROM anon;
     REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM anon;
     REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT) FROM anon;
+    REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM anon;
     REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM anon;
     IF v_webhook_seq IS NOT NULL THEN
       EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM anon', v_webhook_seq);
@@ -1251,6 +1315,7 @@ BEGIN
     REVOKE ALL ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BOOLEAN, JSONB, TIMESTAMPTZ, TIMESTAMPTZ) FROM authenticated;
     REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM authenticated;
     REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT) FROM authenticated;
+    REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM authenticated;
     REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM authenticated;
     IF v_webhook_seq IS NOT NULL THEN
       EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM authenticated', v_webhook_seq);
@@ -1289,6 +1354,7 @@ BEGIN
     GRANT EXECUTE ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BOOLEAN, JSONB, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
     GRANT EXECUTE ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) TO service_role;
     GRANT EXECUTE ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
     GRANT EXECUTE ON FUNCTION public.enqueue_webhook_events_batch(JSONB) TO service_role;
     IF v_webhook_seq IS NOT NULL THEN
       EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %s TO service_role', v_webhook_seq);

@@ -6297,23 +6297,37 @@ export class Repository {
     }
 
     const supabase = getSupabase();
-    const { data, error } = await supabase
-      .from('saved_reels')
-      .select('*, creator:creators(*)')
-      .eq('instagram_sender_id', trimmed)
-      .eq('watch_status', 'watch_later')
-      .order('updated_at', { ascending: false })
-      .limit(Math.max(20, safeLimit * 3));
+    const pageSize = 50;
+    const collected: SavedReel[] = [];
+    for (let offset = 0; collected.length < safeLimit; offset += pageSize) {
+      const { data, error } = await supabase
+        .from('saved_reels')
+        .select('*, creator:creators(*)')
+        .eq('instagram_sender_id', trimmed)
+        .eq('watch_status', 'watch_later')
+        .order('updated_at', { ascending: false })
+        .range(offset, offset + pageSize - 1);
 
-    if (error) {
-      throw new Error(`Failed to fetch unattributed awaiting reels: ${error.message}`);
+      if (error) {
+        throw new Error(`Failed to fetch unattributed awaiting reels: ${error.message}`);
+      }
+
+      const rows = (data as SavedReel[]) || [];
+      if (rows.length === 0) break;
+      const eligible = filterEligible(rows);
+      for (const item of eligible) {
+        collected.push(item);
+        if (collected.length >= safeLimit) break;
+      }
+      if (rows.length < pageSize) break;
     }
 
-    return filterEligible((data as SavedReel[]) || []);
+    return collected.slice(0, safeLimit);
   }
 
   /**
    * Persists a Meta Notification Messages or One-Time Notification token received via opt-in webhook.
+   * Fenced against durable sender deletion tombstones.
    */
   static async saveSenderNotificationToken(input: {
     senderId: string;
@@ -6323,12 +6337,16 @@ export class Repository {
     frequency?: string | null;
     status?: NotificationTokenStatus;
     expiresAt?: string | null;
+    eventCreatedAt?: string;
   }): Promise<SenderNotificationToken | null> {
     const senderId = String(input.senderId || '').trim();
     const token = String(input.token || '').trim();
     if (!senderId || !token) return null;
 
-    if (Repository.isSenderDeletionActive(senderId) || Repository.isBlockedByMemoryTombstone(senderId)) {
+    if (
+      Repository.isSenderDeletionActive(senderId) ||
+      Repository.isBlockedByMemoryTombstone(senderId, input.eventCreatedAt)
+    ) {
       return null;
     }
 
@@ -6344,10 +6362,10 @@ export class Repository {
         instagram_sender_id: senderId,
         token,
         token_type: tokenType,
-        payload: input.payload ?? existing?.payload ?? null,
-        frequency: input.frequency ?? existing?.frequency ?? null,
+        payload: input.payload ?? null,
+        frequency: input.frequency ?? null,
         status,
-        expires_at: input.expiresAt ?? existing?.expires_at ?? null,
+        expires_at: input.expiresAt ?? null,
         last_used_at: existing?.last_used_at ?? null,
         created_at: existing?.created_at || now,
         updated_at: now,
@@ -6357,29 +6375,23 @@ export class Repository {
     }
 
     const supabase = getSupabase();
-    const { data, error } = await supabase
-      .from('sender_notification_tokens')
-      .upsert(
-        {
-          instagram_sender_id: senderId,
-          token,
-          token_type: tokenType,
-          payload: input.payload ?? null,
-          frequency: input.frequency ?? null,
-          status,
-          expires_at: input.expiresAt ?? null,
-          updated_at: now,
-        },
-        { onConflict: 'instagram_sender_id,token' }
-      )
-      .select('*')
-      .single();
+    const { data, error } = await supabase.rpc('save_sender_notification_token', {
+      p_sender_id: senderId,
+      p_token: token,
+      p_token_type: tokenType,
+      p_payload: input.payload ?? null,
+      p_frequency: input.frequency ?? null,
+      p_status: status,
+      p_expires_at: input.expiresAt ?? null,
+      p_event_created_at: input.eventCreatedAt ?? null,
+    });
 
     if (error) {
       throw new Error(`Failed to save sender notification token: ${error.message}`);
     }
 
-    return data as SenderNotificationToken;
+    const rows = Array.isArray(data) ? (data as SenderNotificationToken[]) : [];
+    return rows[0] || null;
   }
 
   /**
@@ -6419,11 +6431,13 @@ export class Repository {
     }
 
     const supabase = getSupabase();
+    const nowIso = new Date(nowMs).toISOString();
     const { data, error } = await supabase
       .from('sender_notification_tokens')
       .select('*')
       .eq('instagram_sender_id', trimmed)
       .eq('status', 'ACTIVE')
+      .or(`expires_at.is.null,expires_at.gt.${nowIso}`)
       .order('updated_at', { ascending: false })
       .limit(25);
 
@@ -6435,12 +6449,12 @@ export class Repository {
   }
 
   /**
-   * Updates the status (e.g. USED, EXPIRED, REVOKED) and optional last_used_at of a notification token.
+   * Updates the status (e.g. USED, EXPIRED, REVOKED) and/or last_used_at of a notification token.
    */
   static async markNotificationTokenStatus(
     tokenId: string,
-    status: NotificationTokenStatus,
-    options?: { markUsedNow?: boolean }
+    status?: NotificationTokenStatus,
+    options?: { markUsedNow?: boolean; expectedStatus?: NotificationTokenStatus }
   ): Promise<void> {
     const id = String(tokenId || '').trim();
     if (!id) return;
@@ -6449,7 +6463,12 @@ export class Repository {
     if (!isSupabaseConfigured()) {
       for (const tok of memoryStore.notificationTokens.values()) {
         if (tok.id === id) {
-          tok.status = status;
+          if (options?.expectedStatus && tok.status !== options.expectedStatus) {
+            return;
+          }
+          if (status) {
+            tok.status = status;
+          }
           tok.updated_at = now;
           if (options?.markUsedNow) {
             tok.last_used_at = now;
@@ -6462,16 +6481,22 @@ export class Repository {
 
     const supabase = getSupabase();
     const updatePayload: Record<string, any> = {
-      status,
       updated_at: now,
     };
+    if (status) {
+      updatePayload.status = status;
+    }
     if (options?.markUsedNow) {
       updatePayload.last_used_at = now;
     }
-    const { error } = await supabase
+    let query = supabase
       .from('sender_notification_tokens')
       .update(updatePayload)
       .eq('id', id);
+    if (options?.expectedStatus) {
+      query = query.eq('status', options.expectedStatus);
+    }
+    const { error } = await query;
 
     if (error) {
       throw new Error(`Failed to update notification token status: ${error.message}`);

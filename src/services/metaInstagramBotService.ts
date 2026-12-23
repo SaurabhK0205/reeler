@@ -801,7 +801,7 @@ export class MetaInstagramBotService {
     const rawCaption = (reel.caption || '').replace(/\s+/g, ' ').trim();
     const firstPart = rawCaption
       ? rawCaption.split(/[.!?\n]/)[0].trim()
-      : reel.shortcode.slice(0, 8);
+      : 'saved post';
     const maxSnippetLen = Math.max(3, 20 - prefix.length);
     const snippet =
       firstPart.length > maxSnippetLen
@@ -836,7 +836,8 @@ export class MetaInstagramBotService {
   async maybeSendNotificationOptInPrompt(
     recipientId: string,
     reelId: string,
-    timezone = 'UTC'
+    timezone = 'UTC',
+    delivery?: WebhookDeliveryContext
   ): Promise<boolean> {
     if (!this.isConfigured || !recipientId || Date.now() < this.notificationOptInBlockedUntil) {
       return false;
@@ -862,6 +863,8 @@ export class MetaInstagramBotService {
     if (!result.delivered) {
       if (result.graphCode === 10 || result.graphCode === 100 || result.graphCode === 200) {
         this.notificationOptInBlockedUntil = Date.now() + 60 * 60 * 1000;
+      } else if (result.retryable && delivery && !result.ambiguous) {
+        delivery.anyDeliveryFailed = true;
       }
       return false;
     }
@@ -874,7 +877,8 @@ export class MetaInstagramBotService {
    */
   async handleNotificationOptIn(
     senderId: string,
-    optin: Record<string, any>
+    optin: Record<string, any>,
+    eventCreatedAt?: string
   ): Promise<boolean> {
     const cleanSender = String(senderId || '').trim();
     if (!cleanSender || !optin || typeof optin !== 'object') return false;
@@ -916,6 +920,7 @@ export class MetaInstagramBotService {
           : null,
       status,
       expiresAt,
+      eventCreatedAt,
     });
     return Boolean(saved);
   }
@@ -2064,13 +2069,13 @@ export class MetaInstagramBotService {
           if (!senderId || event.message?.is_echo) continue;
           // Silently ignore passive read/delivery receipts and emoji reactions without actionable messages, postbacks, or optins
           if (event.optin && typeof event.optin === 'object') {
-            await this.handleNotificationOptIn(senderId, event.optin);
+            await this.handleNotificationOptIn(senderId, event.optin, eventCreatedAt);
             continue;
           }
           if (!event.message && !event.postback) continue;
           const text =
-            event.message?.text ||
             event.message?.quick_reply?.payload ||
+            event.message?.text ||
             event.postback?.payload ||
             event.postback?.title ||
             '';
@@ -2099,7 +2104,7 @@ export class MetaInstagramBotService {
         for (let chIdx = 0; chIdx < changes.length; chIdx++) {
           const change = changes[chIdx];
           if (change.field === 'messaging_optins' && change.value?.sender?.id && change.value?.optin) {
-            await this.handleNotificationOptIn(change.value.sender.id, change.value.optin);
+            await this.handleNotificationOptIn(change.value.sender.id, change.value.optin, eventCreatedAt);
             continue;
           }
           if ((change.field === 'messages' || change.field === 'messaging_postbacks') && change.value) {
@@ -2108,8 +2113,8 @@ export class MetaInstagramBotService {
             if (!senderId || val.message?.is_echo) continue;
             if (!val.message && !val.postback) continue;
             const text =
-              val.message?.text ||
               val.message?.quick_reply?.payload ||
+              val.message?.text ||
               val.postback?.payload ||
               val.postback?.title ||
               '';
@@ -2471,15 +2476,19 @@ export class MetaInstagramBotService {
 
       if (customDuration) {
         // User provided a specific time along with the item or right before it!
+        const isBeyond24 = isScheduleBeyond24Hours(customDuration.targetDate);
         const reminderActionLabel = isAlreadyInWatchLater ? 'Reminder updated for:' : 'Reminder set for:';
         let reply = `${addedHeading}${creatorLine}\n\n⏰ ${reminderActionLabel} ${customDuration.label} (${customDuration.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
-        if (isScheduleBeyond24Hours(customDuration.targetDate)) {
+        if (isBeyond24) {
           reply += `\n\n${format24HourWindowNotice()}`;
         }
         if (senderTz === 'UTC') {
           reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
         }
         await this.deliverReply(senderId, reply, delivery);
+        if (isBeyond24 && savedReel) {
+          await this.maybeSendNotificationOptInPrompt(senderId, savedReel.id, senderTz, delivery);
+        }
       } else if (isAlreadyInWatchLater) {
         if (savedReel) {
           this.recordLastConfirmedAddition(senderId, savedReel.id);
@@ -2643,15 +2652,19 @@ export class MetaInstagramBotService {
         delivery.retryState.pinnedDurationUpdatesReshare = true;
         if (promptInfo.opId) this.markWebhookMidCompleted(promptInfo.opId);
 
+        const isBeyond24 = isScheduleBeyond24Hours(effectiveDur.targetDate);
         const reminderActionLabel = promptInfo.isAlreadyInWatchLater ? 'Reminder updated for:' : 'Reminder set for:';
         let reply = `${promptInfo.addedHeading}${promptInfo.creatorLine}\n\n⏰ ${reminderActionLabel} ${effectiveDur.label} (${effectiveDur.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
-        if (isScheduleBeyond24Hours(effectiveDur.targetDate)) {
+        if (isBeyond24) {
           reply += `\n\n${format24HourWindowNotice()}`;
         }
         if (senderTz === 'UTC') {
           reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
         }
         await this.deliverReply(senderId, reply, delivery);
+        if (isBeyond24) {
+          await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
+        }
         return;
       }
     }
@@ -2703,6 +2716,9 @@ export class MetaInstagramBotService {
           reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
         }
         await this.deliverReply(senderId, reply, delivery);
+        if (isBeyond24) {
+          await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
+        }
         return;
       }
     }
@@ -2710,6 +2726,15 @@ export class MetaInstagramBotService {
     // 0.0 Interactive quick-reply disambiguation pick (REEL_PICK:<reelId>:<seconds>:<targetIso>)
     const disambiguationPick = this.parseDisambiguationPickPayload(text);
     if (disambiguationPick) {
+      const targetDate = new Date(disambiguationPick.targetIso);
+      if (targetDate.getTime() <= Date.now()) {
+        await this.deliverReply(
+          senderId,
+          '⏰ That reminder time has already passed. Please reply with a new time (e.g. "2h" or "tomorrow 9am").',
+          delivery
+        );
+        return;
+      }
       const pickedReel = await Repository.getSavedItemById(disambiguationPick.reelId);
       if (!pickedReel || pickedReel.instagram_sender_id !== senderId || pickedReel.watch_status !== 'watch_later') {
         await this.deliverReply(
@@ -2719,7 +2744,6 @@ export class MetaInstagramBotService {
         );
         return;
       }
-      const targetDate = new Date(disambiguationPick.targetIso);
       const applied = await Repository.updateReminderSchedule(
         pickedReel.id,
         targetDate.toISOString(),
@@ -2750,7 +2774,7 @@ export class MetaInstagramBotService {
       }
       await this.deliverReply(senderId, reply, delivery);
       if (isBeyond24) {
-        await this.maybeSendNotificationOptInPrompt(senderId, pickedReel.id, senderTz);
+        await this.maybeSendNotificationOptInPrompt(senderId, pickedReel.id, senderTz, delivery);
       }
       return;
     }
@@ -2864,15 +2888,19 @@ export class MetaInstagramBotService {
             }
             if (pending.opId) this.markWebhookMidCompleted(pending.opId);
 
+            const isBeyond24 = isScheduleBeyond24Hours(effectiveDur.targetDate);
             const reminderActionLabel = pending.isAlreadyInWatchLater ? 'Reminder updated for:' : 'Reminder set for:';
             let reply = `${pending.addedHeading}${pending.creatorLine}\n\n⏰ ${reminderActionLabel} ${effectiveDur.label} (${effectiveDur.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
-            if (isScheduleBeyond24Hours(effectiveDur.targetDate)) {
+            if (isBeyond24) {
               reply += `\n\n${format24HourWindowNotice()}`;
             }
             if (senderTz === 'UTC') {
               reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
             }
             await this.deliverReply(senderId, reply, delivery);
+            if (isBeyond24) {
+              await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
+            }
             return;
           } else {
             // Unrecognized text or greeting or search query: flush prompt and proceed
@@ -3288,7 +3316,7 @@ export class MetaInstagramBotService {
             }
             await this.deliverReply(senderId, reply, delivery);
             if (isBeyond24) {
-              await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz);
+              await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
             }
             return;
           } else {
@@ -3424,6 +3452,9 @@ export class MetaInstagramBotService {
               reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <your city>" to use your local time.`;
             }
             await this.deliverReply(senderId, reply, delivery);
+            if (isBeyond24) {
+              await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
+            }
             return;
           }
           const effectivePinnedTargetId = pinnedTargetId || delivery?.retryState?.pinnedTargetReelId;
@@ -3531,7 +3562,7 @@ export class MetaInstagramBotService {
         }
         await this.deliverReply(senderId, reply, delivery);
         if (isBeyond24) {
-          await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz);
+          await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
         }
       } else {
         this.recordRecentDurationHint(senderId, customDuration);
