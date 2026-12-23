@@ -799,6 +799,7 @@ function confirmSignOutVault() {
   vaultSessionGeneration++;
   isSwitchingVault = false;
   setVaultAccessKey(null);
+  fetch('/api/auth/logout', { method: 'POST', keepalive: true }).catch(() => {});
   closeShortcutsPopover(false);
   resetVaultSessionState();
   if (vaultOtpInput) vaultOtpInput.value = '';
@@ -1512,6 +1513,35 @@ function renderInitialSkeletons() {
  */
 async function init() {
   checkVaultInactivity(true);
+  if (!getVaultAccessKey()) {
+    try {
+      const sRes = await fetch('/api/session');
+      if (sRes.ok) {
+        const sData = await sRes.json();
+        if (sData?.authenticated) {
+          if (sData.pinEnabled && !sData.pinUnlocked) {
+            const enteredPin = window.prompt('Enter your Vault PIN to unlock your saved items:');
+            if (enteredPin) {
+              const pRes = await vaultFetch('/api/auth/pin/verify', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ pin: enteredPin.trim() }),
+              });
+              if (pRes.ok) {
+                vaultGateScreen?.classList.add('is-hidden');
+              } else {
+                showToast('Incorrect Vault PIN.', 'error');
+              }
+            }
+          } else {
+            vaultGateScreen?.classList.add('is-hidden');
+          }
+        }
+      }
+    } catch (_) {
+      /* non-fatal */
+    }
+  }
   const { hasUrlView } = restoreFiltersFromUrl();
   applyViewMode(state.viewMode, false, !hasUrlView);
   renderActiveFilterChips();

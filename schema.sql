@@ -304,6 +304,23 @@ CREATE INDEX IF NOT EXISTS idx_vault_rate_limit_attempts_bucket_expires
 CREATE INDEX IF NOT EXISTS idx_vault_rate_limit_attempts_expires_at
   ON public.vault_rate_limit_attempts (expires_at);
 
+CREATE TABLE IF NOT EXISTS public.vault_magic_tokens (
+  token_hash TEXT PRIMARY KEY,
+  role TEXT NOT NULL CHECK (role IN ('admin', 'user')),
+  sender_id TEXT,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_vault_magic_tokens_expires_at
+  ON public.vault_magic_tokens (expires_at);
+
+CREATE TABLE IF NOT EXISTS public.vault_pins (
+  principal_key TEXT PRIMARY KEY,
+  pin_hash TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- ==============================================================================
 -- 4. Helper Functions (Search, Atomic Claims, Single-Use OTP)
 -- ==============================================================================
@@ -836,6 +853,12 @@ BEGIN
   DELETE FROM public.sender_preferences
   WHERE sender_id = p_sender_id;
 
+  DELETE FROM public.vault_pins
+  WHERE principal_key = 'user:' || p_sender_id;
+
+  DELETE FROM public.vault_magic_tokens
+  WHERE sender_id = p_sender_id;
+
   DELETE FROM public.saved_reels
   WHERE instagram_sender_id = p_sender_id;
   GET DIAGNOSTICS v_deleted_reels = ROW_COUNT;
@@ -862,6 +885,53 @@ BEGIN
   WHERE sender_id = p_sender_id;
 
   RETURN v_deleted_reels;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.issue_vault_magic_token(
+  p_token_hash TEXT,
+  p_role TEXT,
+  p_sender_id TEXT,
+  p_ttl_seconds INTEGER DEFAULT 120
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  DELETE FROM public.vault_magic_tokens WHERE expires_at <= now();
+
+  INSERT INTO public.vault_magic_tokens (token_hash, role, sender_id, expires_at, created_at)
+  VALUES (
+    p_token_hash,
+    p_role,
+    p_sender_id,
+    now() + make_interval(secs => GREATEST(1, COALESCE(p_ttl_seconds, 120))),
+    now()
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.consume_vault_magic_token(p_token_hash TEXT)
+RETURNS TABLE(role TEXT, sender_id TEXT)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_deleted public.vault_magic_tokens%ROWTYPE;
+BEGIN
+  DELETE FROM public.vault_magic_tokens
+  WHERE token_hash = p_token_hash
+    AND expires_at > now()
+  RETURNING * INTO v_deleted;
+
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  RETURN QUERY SELECT v_deleted.role, v_deleted.sender_id;
 END;
 $$;
 
@@ -1055,6 +1125,8 @@ ALTER TABLE public.sender_deletion_tombstones ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_token_revocations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_rate_limits ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_rate_limit_attempts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.vault_magic_tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.vault_pins ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION) FROM PUBLIC;
@@ -1072,6 +1144,8 @@ REVOKE ALL ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BO
 REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.consume_vault_magic_token(TEXT) FROM PUBLIC;
 
 -- Conditionally revoke direct table and function access from Supabase client roles if present,
 -- allowing schema.sql to execute cleanly on both vanilla PostgreSQL and Supabase environments.
@@ -1092,6 +1166,10 @@ BEGIN
     REVOKE ALL ON public.vault_token_revocations FROM anon;
     REVOKE ALL ON public.vault_rate_limits FROM anon;
     REVOKE ALL ON public.vault_rate_limit_attempts FROM anon;
+    REVOKE ALL ON public.vault_magic_tokens FROM anon;
+    REVOKE ALL ON public.vault_pins FROM anon;
+    REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM anon;
+    REVOKE ALL ON FUNCTION public.consume_vault_magic_token(TEXT) FROM anon;
     REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM anon;
     REVOKE ALL ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION) FROM anon;
     REVOKE ALL ON FUNCTION public.claim_pending_webhook_events(INTEGER, DOUBLE PRECISION) FROM anon;
@@ -1128,6 +1206,10 @@ BEGIN
     REVOKE ALL ON public.vault_token_revocations FROM authenticated;
     REVOKE ALL ON public.vault_rate_limits FROM authenticated;
     REVOKE ALL ON public.vault_rate_limit_attempts FROM authenticated;
+    REVOKE ALL ON public.vault_magic_tokens FROM authenticated;
+    REVOKE ALL ON public.vault_pins FROM authenticated;
+    REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM authenticated;
+    REVOKE ALL ON FUNCTION public.consume_vault_magic_token(TEXT) FROM authenticated;
     REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM authenticated;
     REVOKE ALL ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION) FROM authenticated;
     REVOKE ALL ON FUNCTION public.claim_pending_webhook_events(INTEGER, DOUBLE PRECISION) FROM authenticated;
@@ -1161,6 +1243,10 @@ BEGIN
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_token_revocations TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_rate_limits TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_rate_limit_attempts TO service_role;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_magic_tokens TO service_role;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_pins TO service_role;
+    GRANT EXECUTE ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.consume_vault_magic_token(TEXT) TO service_role;
     GRANT EXECUTE ON FUNCTION public.search_reels(TEXT) TO service_role;
     GRANT EXECUTE ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION) TO service_role;
     GRANT EXECUTE ON FUNCTION public.claim_pending_webhook_events(INTEGER, DOUBLE PRECISION) TO service_role;

@@ -1,6 +1,14 @@
 import crypto from 'node:crypto';
 import { buildMetaGraphUrl, getMetaGraphApiVersion } from '../config.ts';
-import { generateUserVaultKey, getAdminVaultKey, createOtpDurable, isOtpActiveDurable, OtpCapacityError, isHostedOrProductionEnvironment } from './vaultAuthService.ts';
+import {
+  generateUserVaultKey,
+  getAdminVaultKey,
+  createOtpDurable,
+  isOtpActiveDurable,
+  OtpCapacityError,
+  isHostedOrProductionEnvironment,
+  createMagicTokenDurable,
+} from './vaultAuthService.ts';
 import { safeStringEqual } from '../middleware/security.ts';
 import { Repository, SenderReminderConflictError, SenderDeletionBarrierError } from '../db/repository.ts';
 import { isSupabaseConfigured } from '../db/client.ts';
@@ -2878,13 +2886,14 @@ export class MetaInstagramBotService {
     // 2. Personal Vault / Web library link request (e.g. "vault", "library", "web", "dashboard", "link")
     if (['vault', 'library', 'web', 'dashboard', 'link', 'my vault'].includes(normalizedText)) {
       const isSenderAdmin = Boolean(this.adminUserId && senderId === this.adminUserId);
-      const userKey = isSenderAdmin ? getAdminVaultKey() : generateUserVaultKey(senderId, Date.now());
+      const session = isSenderAdmin ? { role: 'admin' as const } : { role: 'user' as const, senderId };
+      const { token } = await createMagicTokenDurable(session);
       const baseUrl = process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || 'https://reeler-staging.onrender.com';
-      const vaultUrl = `${baseUrl.replace(/\/+$/, '')}/?key=${userKey}`;
+      const vaultUrl = `${baseUrl.replace(/\/+$/, '')}/vault/unlock?token=${encodeURIComponent(token)}`;
 
       const reply =
         `🎬 Your Personal Vault Link:\n${vaultUrl}\n\n` +
-        `Tap to view your saved items in your browser. No login or password required!\n\n` +
+        `Tap to unlock your saved items in your browser (expires in 2 minutes and burns on first open for your privacy).\n\n` +
         `Tip: If opening on a PC or laptop, you can also message "code" to get a 6-digit login code.\n\n` +
         `Note: The web library is an optional companion. You can manage reminders and searches entirely here in DMs.`;
       await this.deliverReply(senderId, reply, delivery);

@@ -30,8 +30,14 @@ export class OtpCapacityError extends Error {
 const pendingOtps = new Map<string, PendingOtp>();
 const principalToOtp = new Map<string, string>();
 const principalOtpHistory = new Map<string, PendingOtp[]>();
+const pendingMagicTokens = new Map<string, { role: 'admin' | 'user'; senderId?: string; expiresAt: number }>();
+const memoryVaultPins = new Map<string, string>();
 const MAX_PENDING_OTPS = 500;
 const REEL_META_PATH_RE = /^\/reels\/[^/]+\/meta$/;
+export const VAULT_SESSION_COOKIE = 'reeler_vault_session';
+export const VAULT_PIN_COOKIE = 'reeler_pin_verified';
+export const MAGIC_TOKEN_DEFAULT_TTL_MS = 120 * 1000;
+const PIN_REGEX = /^\d{4,8}$/;
 
 function resolveOtpPrincipalKey(session: VaultUserSession): string {
   if (session.role === 'admin') {
@@ -1007,7 +1013,11 @@ export function vaultAuthMiddleware(req: Request, res: Response, next: NextFunct
     return next();
   }
 
-  const rawKey = req.headers['x-vault-key'] || req.headers['x-access-key'] || req.query.key;
+  const rawKey =
+    req.headers['x-vault-key'] ||
+    req.headers['x-access-key'] ||
+    req.query.key ||
+    parseCookieValue(req.headers.cookie, VAULT_SESSION_COOKIE);
   const keyString = typeof rawKey === 'string' ? rawKey.trim() : Array.isArray(rawKey) ? String(rawKey[0] || '').trim() : '';
 
   if (keyString) {
@@ -1078,4 +1088,300 @@ export function requireAdminVaultMiddleware(req: Request, res: Response, next: N
     }
     next();
   });
+}
+
+// ==============================================================================
+// Milestone 6: Burn-on-Read Magic Links, HttpOnly Session Cookies & Vault PIN
+// ==============================================================================
+
+export function parseCookieValue(cookieHeader: string | undefined, name: string): string {
+  if (!cookieHeader || typeof cookieHeader !== 'string') return '';
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === name) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return part.slice(idx + 1).trim();
+      }
+    }
+  }
+  return '';
+}
+
+function shouldUseSecureCookie(req?: Request): boolean {
+  if (req?.secure) return true;
+  const xfProto = req?.headers['x-forwarded-proto'];
+  if (typeof xfProto === 'string' && xfProto.split(',')[0].trim().toLowerCase() === 'https') return true;
+  return isHostedOrProductionEnvironment();
+}
+
+function appendSetCookieHeader(res: Response, cookieStr: string): void {
+  if (typeof res.setHeader !== 'function') return;
+  const existing = typeof res.getHeader === 'function' ? res.getHeader('Set-Cookie') : undefined;
+  if (!existing) {
+    res.setHeader('Set-Cookie', cookieStr);
+  } else if (Array.isArray(existing)) {
+    res.setHeader('Set-Cookie', [...existing.map(String), cookieStr]);
+  } else {
+    res.setHeader('Set-Cookie', [String(existing), cookieStr]);
+  }
+}
+
+export function setVaultSessionCookie(res: Response, vaultKey: string, req?: Request): void {
+  const secureAttr = shouldUseSecureCookie(req) ? '; Secure' : '';
+  const maxAgeSeconds = 30 * 24 * 60 * 60;
+  appendSetCookieHeader(
+    res,
+    `${VAULT_SESSION_COOKIE}=${encodeURIComponent(vaultKey)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secureAttr}`
+  );
+}
+
+export function setVaultPinVerifiedCookie(res: Response, token: string, req?: Request): void {
+  const secureAttr = shouldUseSecureCookie(req) ? '; Secure' : '';
+  const maxAgeSeconds = 12 * 60 * 60;
+  appendSetCookieHeader(
+    res,
+    `${VAULT_PIN_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secureAttr}`
+  );
+}
+
+export function clearVaultAuthCookies(res: Response, req?: Request): void {
+  const secureAttr = shouldUseSecureCookie(req) ? '; Secure' : '';
+  appendSetCookieHeader(res, `${VAULT_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureAttr}`);
+  appendSetCookieHeader(res, `${VAULT_PIN_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureAttr}`);
+}
+
+function hashMagicToken(token: string): string {
+  return crypto.createHmac('sha256', getVaultSecret()).update(`magic:${token}`).digest('hex');
+}
+
+export function getPrincipalKeyForSession(session: VaultUserSession): string {
+  return session.role === 'admin' ? 'admin' : `user:${session.senderId || ''}`;
+}
+
+export async function createMagicTokenDurable(
+  session: VaultUserSession,
+  ttlMs: number = MAGIC_TOKEN_DEFAULT_TTL_MS
+): Promise<{ token: string; expiresAt: number }> {
+  const token = crypto.randomBytes(24).toString('base64url');
+  const now = Date.now();
+  const expiresAt = now + Math.max(1, ttlMs);
+
+  if (!isSupabaseConfigured()) {
+    for (const [k, v] of pendingMagicTokens.entries()) {
+      if (v.expiresAt <= now) pendingMagicTokens.delete(k);
+    }
+    pendingMagicTokens.set(token, {
+      role: session.role,
+      senderId: session.senderId,
+      expiresAt,
+    });
+    return { token, expiresAt };
+  }
+
+  const supabase = getSupabase();
+  const tokenHash = hashMagicToken(token);
+  const ttlSeconds = Math.max(1, Math.ceil(ttlMs / 1000));
+  const { error } = await supabase.rpc('issue_vault_magic_token', {
+    p_token_hash: tokenHash,
+    p_role: session.role,
+    p_sender_id: session.role === 'user' ? (session.senderId ?? null) : null,
+    p_ttl_seconds: ttlSeconds,
+  });
+  if (error) {
+    throw new Error(`Failed to issue magic link token: ${error.message}`);
+  }
+  return { token, expiresAt };
+}
+
+export async function consumeMagicTokenDurable(
+  token: string
+): Promise<{ valid: boolean; session?: VaultUserSession; vaultKey?: string }> {
+  const cleanToken = String(token || '').trim();
+  if (!cleanToken) return { valid: false };
+
+  const startedAt = Date.now();
+
+  if (!isSupabaseConfigured()) {
+    const rec = pendingMagicTokens.get(cleanToken);
+    if (!rec) return { valid: false };
+    pendingMagicTokens.delete(cleanToken);
+    if (rec.expiresAt <= startedAt) return { valid: false };
+    const session: VaultUserSession =
+      rec.role === 'admin' ? { role: 'admin' } : { role: 'user', senderId: rec.senderId };
+    if (session.role === 'user' && session.senderId) {
+      if (await isTokenRevokedForSenderDurable(session.senderId, startedAt)) {
+        return { valid: false };
+      }
+    }
+    const vaultKey =
+      session.role === 'admin' ? getAdminVaultKey() : generateUserVaultKey(session.senderId!, startedAt);
+    return { valid: true, session, vaultKey };
+  }
+
+  const supabase = getSupabase();
+  const tokenHash = hashMagicToken(cleanToken);
+  const { data, error } = await supabase.rpc('consume_vault_magic_token', {
+    p_token_hash: tokenHash,
+  });
+  if (error) {
+    throw new Error(`Failed to consume magic link token: ${error.message}`);
+  }
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row) return { valid: false };
+
+  const session: VaultUserSession =
+    row.role === 'admin' ? { role: 'admin' } : { role: 'user', senderId: row.sender_id ?? undefined };
+  if (session.role === 'user' && session.senderId) {
+    if (await isTokenRevokedForSenderDurable(session.senderId, startedAt)) {
+      return { valid: false };
+    }
+  }
+  const vaultKey =
+    session.role === 'admin' ? getAdminVaultKey() : generateUserVaultKey(session.senderId!, startedAt);
+  return { valid: true, session, vaultKey };
+}
+
+function hashVaultPin(pin: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(pin, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyVaultPinHash(pin: string, stored: string): boolean {
+  const parts = stored.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, expectedHex] = parts;
+  const derived = crypto.scryptSync(pin, salt, 64);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+async function getStoredVaultPinHash(principalKey: string): Promise<string | null> {
+  if (!isSupabaseConfigured()) {
+    return memoryVaultPins.get(principalKey) || null;
+  }
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from('vault_pins')
+    .select('pin_hash')
+    .eq('principal_key', principalKey)
+    .maybeSingle();
+  if (error) {
+    throw new Error(`Failed to load vault PIN state: ${error.message}`);
+  }
+  return data?.pin_hash ? String(data.pin_hash) : null;
+}
+
+export async function hasVaultPinDurable(session: VaultUserSession): Promise<boolean> {
+  const hash = await getStoredVaultPinHash(getPrincipalKeyForSession(session));
+  return Boolean(hash);
+}
+
+export async function setVaultPinDurable(
+  session: VaultUserSession,
+  pin: string,
+  currentPin?: string
+): Promise<{ ok: boolean; reason?: string }> {
+  const cleanPin = String(pin || '').trim();
+  if (!PIN_REGEX.test(cleanPin)) {
+    return { ok: false, reason: 'PIN must be 4 to 8 digits.' };
+  }
+  const principalKey = getPrincipalKeyForSession(session);
+  const existingHash = await getStoredVaultPinHash(principalKey);
+  if (existingHash) {
+    if (!currentPin || !verifyVaultPinHash(String(currentPin).trim(), existingHash)) {
+      return { ok: false, reason: 'Current PIN is incorrect.' };
+    }
+  }
+  const nextHash = hashVaultPin(cleanPin);
+  if (!isSupabaseConfigured()) {
+    memoryVaultPins.set(principalKey, nextHash);
+    return { ok: true };
+  }
+  const supabase = getSupabase();
+  const { error } = await supabase
+    .from('vault_pins')
+    .upsert({ principal_key: principalKey, pin_hash: nextHash, updated_at: new Date().toISOString() }, { onConflict: 'principal_key' });
+  if (error) {
+    throw new Error(`Failed to save vault PIN: ${error.message}`);
+  }
+  return { ok: true };
+}
+
+export async function verifyVaultPinDurable(session: VaultUserSession, pin: string): Promise<boolean> {
+  const cleanPin = String(pin || '').trim();
+  if (!PIN_REGEX.test(cleanPin)) return false;
+  const existingHash = await getStoredVaultPinHash(getPrincipalKeyForSession(session));
+  if (!existingHash) return false;
+  return verifyVaultPinHash(cleanPin, existingHash);
+}
+
+export async function removeVaultPinDurable(session: VaultUserSession, currentPin: string): Promise<boolean> {
+  const principalKey = getPrincipalKeyForSession(session);
+  const existingHash = await getStoredVaultPinHash(principalKey);
+  if (!existingHash) return true;
+  if (!verifyVaultPinHash(String(currentPin || '').trim(), existingHash)) return false;
+  if (!isSupabaseConfigured()) {
+    memoryVaultPins.delete(principalKey);
+    return true;
+  }
+  const supabase = getSupabase();
+  const { error } = await supabase.from('vault_pins').delete().eq('principal_key', principalKey);
+  if (error) {
+    throw new Error(`Failed to remove vault PIN: ${error.message}`);
+  }
+  return true;
+}
+
+export function generatePinVerifiedToken(session: VaultUserSession): string {
+  const principalKey = getPrincipalKeyForSession(session);
+  const iat = Math.floor(Date.now() / 1000);
+  const payload = `${principalKey}:${iat}`;
+  const sig = crypto.createHmac('sha256', getVaultSecret()).update(`pin_session:${payload}`).digest('hex').slice(0, 32);
+  return `${Buffer.from(payload).toString('base64url')}.${sig}`;
+}
+
+export function verifyPinVerifiedToken(token: string, session: VaultUserSession): boolean {
+  if (!token || typeof token !== 'string') return false;
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  let payload: string;
+  try {
+    payload = Buffer.from(parts[0], 'base64url').toString('utf8');
+  } catch {
+    return false;
+  }
+  const lastColon = payload.lastIndexOf(':');
+  if (lastColon <= 0) return false;
+  const principalKey = payload.slice(0, lastColon);
+  const iat = Number(payload.slice(lastColon + 1));
+  if (!Number.isFinite(iat) || iat <= 0) return false;
+  if (principalKey !== getPrincipalKeyForSession(session)) return false;
+  // Max 12 hours
+  if (Math.floor(Date.now() / 1000) - iat > 12 * 60 * 60) return false;
+  const expectedSig = crypto
+    .createHmac('sha256', getVaultSecret())
+    .update(`pin_session:${payload}`)
+    .digest('hex')
+    .slice(0, 32);
+  return safeStringEqual(parts[1], expectedSig);
+}
+
+export async function isVaultPinSatisfiedForRequest(req: Request): Promise<boolean> {
+  if (!req.vaultUser) return false;
+  const pinEnabled = await hasVaultPinDurable(req.vaultUser);
+  if (!pinEnabled) return true;
+  const cookieToken = parseCookieValue(req.headers.cookie, VAULT_PIN_COOKIE);
+  return verifyPinVerifiedToken(cookieToken, req.vaultUser);
+}
+
+export function clearMagicAndPinsForTesting(): void {
+  pendingMagicTokens.clear();
+  memoryVaultPins.clear();
 }

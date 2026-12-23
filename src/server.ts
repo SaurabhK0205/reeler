@@ -5,7 +5,14 @@ import { loadConfig } from './config.ts';
 import { apiRouter } from './api/router.ts';
 import { ArchiveImportTimeoutError, Repository } from './db/repository.ts';
 import { ReminderWorker } from './services/reminderWorker.ts';
-import { vaultAuthMiddleware, resolveConfiguredVaultSecret, isHostedOrProductionEnvironment } from './services/vaultAuthService.ts';
+import {
+  vaultAuthMiddleware,
+  resolveConfiguredVaultSecret,
+  isHostedOrProductionEnvironment,
+  consumeMagicTokenDurable,
+  setVaultSessionCookie,
+  isVaultPinSatisfiedForRequest,
+} from './services/vaultAuthService.ts';
 import { createRateLimiter, getClientIp, securityHeadersMiddleware } from './middleware/security.ts';
 
 // Server runtime defaults to UTC standard; user-specific timezones are dynamically resolved per session
@@ -299,6 +306,22 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   // Exact method+path binding prevents prefix-stripped subpath bypasses (e.g. /api/archive/import/health).
   const archivePreParseHandlers: express.RequestHandler[] = [
     vaultAuthMiddleware,
+    async (req, res, next) => {
+      try {
+        if (req.vaultUser && !(await isVaultPinSatisfiedForRequest(req))) {
+          res.status(403).json({
+            success: false,
+            error: 'VAULT_PIN_REQUIRED',
+            code: 'VAULT_PIN_REQUIRED',
+            message: 'Enter your Vault PIN to unlock your saved items.',
+          });
+          return;
+        }
+        next();
+      } catch (err) {
+        next(err);
+      }
+    },
     requireArchiveJsonContentType,
     archiveUploadAdmissionGuard,
   ];
@@ -322,6 +345,32 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
 
   // Default bounded JSON parser for general endpoints (1MB)
   app.use(express.json({ limit: '1mb' }));
+
+  // Burn-on-read ephemeral magic link exchange -> HttpOnly session cookie + clean redirect
+  app.get('/vault/unlock', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const rawToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    if (!rawToken) {
+      res.status(400).send('Missing magic link token. Message "vault" to @er_reel_er on Instagram for a fresh link.');
+      return;
+    }
+    try {
+      const result = await consumeMagicTokenDurable(rawToken);
+      if (!result.valid || !result.vaultKey) {
+        res
+          .status(401)
+          .send(
+            'This magic link has expired or has already been used. Message "vault" to @er_reel_er on Instagram for a fresh link.'
+          );
+        return;
+      }
+      setVaultSessionCookie(res, result.vaultKey, req);
+      res.redirect(302, '/');
+    } catch (err: any) {
+      console.error('[VaultAuth] Magic link exchange failed:', err?.message || err);
+      res.status(503).send('Authentication service temporarily unavailable. Please try again.');
+    }
+  });
 
   // API Routes
   app.use('/api', apiRouter);
