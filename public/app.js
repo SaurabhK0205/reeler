@@ -34,6 +34,11 @@ const VAULT_LAST_ACTIVE_STORAGE = 'reeler_vault_last_active';
 const VAULT_INACTIVITY_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour inactivity threshold
 
 let lastActivityRecordTime = 0;
+let hasCookieVaultSession = false;
+
+function isVaultAuthenticated() {
+  return Boolean(getVaultAccessKey() || hasCookieVaultSession);
+}
 
 /**
  * Records user interaction timestamp to enforce 1-hour inactivity auto-logout.
@@ -49,7 +54,7 @@ function recordVaultActivity(force = false) {
   }
   lastActivityRecordTime = now;
   try {
-    if (localStorage.getItem(VAULT_KEY_STORAGE)) {
+    if (isVaultAuthenticated()) {
       localStorage.setItem(VAULT_LAST_ACTIVE_STORAGE, String(now));
     }
   } catch (_) {
@@ -65,8 +70,7 @@ function recordVaultActivity(force = false) {
  */
 function checkVaultInactivity(quiet = false) {
   try {
-    const key = localStorage.getItem(VAULT_KEY_STORAGE);
-    if (!key) {
+    if (!isVaultAuthenticated()) {
       if (vaultGateScreen && vaultGateScreen.classList.contains('is-hidden')) {
         if (typeof closeReelsFeed === 'function') closeReelsFeed();
         if (typeof resetVaultSessionState === 'function') resetVaultSessionState();
@@ -582,14 +586,14 @@ vaultOtpInput?.addEventListener('input', () => {
 function syncSwitchVaultButtonVisibility() {
   if (!switchVaultBtn) return;
   const gateOpen = Boolean(vaultGateScreen && !vaultGateScreen.classList.contains('is-hidden'));
-  switchVaultBtn.hidden = gateOpen || !getVaultAccessKey();
+  switchVaultBtn.hidden = gateOpen || !isVaultAuthenticated();
 }
 
 /**
  * Updates Vault Gate heading, helper copy, and cancel/sign-out controls for locked vs switch mode.
  */
 function syncVaultGateModeUI() {
-  const switchActive = isSwitchingVault && Boolean(getVaultAccessKey());
+  const switchActive = isSwitchingVault && isVaultAuthenticated();
   if (!switchActive) {
     isSwitchingVault = false;
   }
@@ -789,7 +793,7 @@ function cancelSwitchVault() {
 /**
  * Explicitly signs out of the current device, clears the stored vault key, and resets vault state.
  */
-function confirmSignOutVault() {
+async function confirmSignOutVault() {
   const options = arguments[0] || {};
   if (typeof closeReelsFeed === 'function') {
     closeReelsFeed();
@@ -798,6 +802,7 @@ function confirmSignOutVault() {
   clearPendingOtpAttempt();
   vaultSessionGeneration++;
   isSwitchingVault = false;
+  hasCookieVaultSession = false;
   setVaultAccessKey(null);
   closeShortcutsPopover(false);
   resetVaultSessionState();
@@ -805,6 +810,22 @@ function confirmSignOutVault() {
   if (vaultKeyInput) vaultKeyInput.value = '';
   showVaultGateScreen(undefined, { preserveWorkspace: false });
   switchVaultGateTab('otp');
+
+  let serverLogoutOk = true;
+  try {
+    const logoutRes = await fetch('/api/auth/logout', { method: 'POST', keepalive: true });
+    if (!logoutRes.ok) serverLogoutOk = false;
+  } catch (_) {
+    serverLogoutOk = false;
+  }
+
+  if (!serverLogoutOk) {
+    const retryMsg = 'Local session cleared, but server sign-out failed. Please retry Sign Out when back online.';
+    if (typeof announceStatus === 'function') announceStatus(retryMsg);
+    if (!options.quiet) showToast(retryMsg, 'error');
+    return;
+  }
+
   const message = options.message || 'Signed out of this device. Enter a fresh 6-digit code or vault key to sign back in.';
   if (typeof announceStatus === 'function') {
     announceStatus(message);
@@ -1510,8 +1531,67 @@ function renderInitialSkeletons() {
 /**
  * Initializes the vault application, restores URL state, binds events, and loads data in parallel.
  */
+async function promptAndVerifyVaultPin() {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const enteredPin = window.prompt('Enter your Vault PIN to unlock your saved items:');
+    if (enteredPin === null) {
+      showToast('Vault PIN is required to unlock your saved items.', 'info');
+      return false;
+    }
+    const trimmed = enteredPin.trim();
+    if (!trimmed) {
+      showToast('Please enter your Vault PIN.', 'error');
+      continue;
+    }
+    try {
+      const pRes = await vaultFetch('/api/auth/pin/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: trimmed }),
+      });
+      if (pRes.ok) {
+        return true;
+      }
+      showToast('Incorrect Vault PIN. Please try again.', 'error');
+    } catch (_) {
+      showToast('Could not verify Vault PIN. Please retry.', 'error');
+      return false;
+    }
+  }
+  return false;
+}
+
 async function init() {
   checkVaultInactivity(true);
+  try {
+    const sRes = await vaultFetch('/api/session');
+    if (sRes.ok) {
+      const sData = await sRes.json();
+      if (sData?.authenticated) {
+        if (!getVaultAccessKey()) {
+          hasCookieVaultSession = true;
+          try {
+            localStorage.setItem(VAULT_LAST_ACTIVE_STORAGE, String(Date.now()));
+          } catch (_) {
+            /* non-fatal */
+          }
+        }
+        if (sData.pinEnabled && !sData.pinUnlocked) {
+          const unlocked = await promptAndVerifyVaultPin();
+          if (unlocked) {
+            vaultGateScreen?.classList.add('is-hidden');
+          } else {
+            showVaultGateScreen(undefined, { preserveWorkspace: false });
+          }
+        } else {
+          vaultGateScreen?.classList.add('is-hidden');
+        }
+        syncSwitchVaultButtonVisibility();
+      }
+    }
+  } catch (_) {
+    /* non-fatal */
+  }
   const { hasUrlView } = restoreFiltersFromUrl();
   applyViewMode(state.viewMode, false, !hasUrlView);
   renderActiveFilterChips();

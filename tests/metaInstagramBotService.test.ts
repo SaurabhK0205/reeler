@@ -2573,7 +2573,7 @@ test('MetaInstagramBotService - responds to "vault" DM command with personalized
   assert.strictEqual(sentMessages.length, 1);
   assert.strictEqual(sentMessages[0].recipientId, 'sender_vault_requester_123');
   assert.ok(sentMessages[0].text.includes('Your Personal Vault Link:'), `Got: ${sentMessages[0].text}`);
-  assert.ok(sentMessages[0].text.includes('?key='), `Must contain magic key: ${sentMessages[0].text}`);
+  assert.ok(sentMessages[0].text.includes('/vault/unlock?token='), `Must contain burn-on-read magic link: ${sentMessages[0].text}`);
   assert.ok(sentMessages[0].text.includes('optional companion'), `Should remind that web is optional: ${sentMessages[0].text}`);
 });
 
