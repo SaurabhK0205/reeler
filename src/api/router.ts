@@ -281,12 +281,6 @@ apiRouter.get('/session', async (req: Request, res: Response) => {
   });
 });
 
-apiRouter.post('/auth/logout', (req: Request, res: Response) => {
-  setResponseHeader(res, 'Cache-Control', 'no-store');
-  clearVaultAuthCookies(res, req);
-  res.json({ success: true });
-});
-
 const otpVerifyExpressLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 20,
@@ -300,6 +294,12 @@ const otpVerifyExpressLimiter = rateLimit({
       message: 'Too many failed code attempts. Please wait 15 minutes before trying again.',
     });
   },
+});
+
+apiRouter.post('/auth/logout', otpVerifyExpressLimiter, (req: Request, res: Response) => {
+  setResponseHeader(res, 'Cache-Control', 'no-store');
+  clearVaultAuthCookies(res, req);
+  res.json({ success: true });
 });
 
 /**
