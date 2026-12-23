@@ -2512,3 +2512,31 @@ test('PR Review Router - rejects reasoning-only JSON/SSE responses and fails clo
     server.close();
   }
 });
+
+test('PR Review Router - splitDiffIntoChunks splits multi-file and oversized hunk diffs cleanly', async () => {
+  const { splitDiffIntoChunks, formatChunkPrompt, formatUntrustedDiffWithTag } = await import(
+    '../scripts/pr-review-router.mjs'
+  );
+  const diff = [
+    'diff --git a/a.ts b/a.ts',
+    '--- a/a.ts',
+    '+++ b/a.ts',
+    '@@ -1,2 +1,2 @@',
+    '-const a = 1;',
+    '+const a = 2;',
+    'diff --git a/b.ts b/b.ts',
+    '--- a/b.ts',
+    '+++ b/b.ts',
+    '@@ -1,2 +1,2 @@',
+    '-const b = 1;',
+    '+const b = 2;',
+  ].join('\n');
+
+  const chunks = splitDiffIntoChunks(diff, 140);
+  assert.ok(chunks.length >= 2, 'Must split multi-file diff when exceeding maxChars');
+  assert.ok(chunks.every((c) => c.length <= 140));
+  const framed = formatUntrustedDiffWithTag(chunks[0]);
+  const prompt = formatChunkPrompt({ prNumber: 175, index: 1, total: chunks.length, framedDiff: framed.text });
+  assert.ok(prompt.includes(`(part 1/${chunks.length})`));
+  assert.ok(prompt.includes(`<${framed.tag}>`));
+});

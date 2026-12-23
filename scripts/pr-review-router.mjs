@@ -180,6 +180,90 @@ export function formatUntrustedDiff(diff) {
   return formatUntrustedDiffWithTag(diff).text;
 }
 
+export function splitDiffIntoChunks(diff, maxChars = 150000) {
+  const text = String(diff || '');
+  if (!text.trim()) return [];
+
+  const sections = [];
+  let current = [];
+  for (const line of text.split('\n')) {
+    if (line.startsWith('diff --git ') && current.length > 0) {
+      sections.push(current.join('\n'));
+      current = [line];
+    } else {
+      current.push(line);
+    }
+  }
+  if (current.length > 0) sections.push(current.join('\n'));
+
+  const chunks = [];
+  let buffer = '';
+  for (const section of sections) {
+    if (section.length > maxChars) {
+      if (buffer.trim()) chunks.push(buffer);
+      buffer = '';
+
+      const lines = section.split('\n');
+      const firstHunk = lines.findIndex((line) => line.startsWith('@@ '));
+      const header = firstHunk >= 0 ? lines.slice(0, firstHunk).join('\n') : lines[0];
+      const rest = firstHunk >= 0 ? lines.slice(firstHunk) : lines.slice(1);
+      const headerPrefix = header ? `${header}\n` : '';
+      let currentHunkHeader = '';
+      const buildContinuationPrefix = (nextLine) =>
+        currentHunkHeader && !nextLine.startsWith('@@ ') ? `${headerPrefix}${currentHunkHeader}\n` : headerPrefix;
+      let part = headerPrefix;
+
+      for (const hunkLine of rest) {
+        if (hunkLine.startsWith('@@ ')) {
+          currentHunkHeader = hunkLine;
+        }
+        const candidate = `${part}${hunkLine}\n`;
+        if (candidate.length > maxChars && part.trim() !== header.trim()) {
+          chunks.push(part);
+          part = buildContinuationPrefix(hunkLine);
+        }
+        if (`${part}${hunkLine}\n`.length > maxChars) {
+          const contPrefix = buildContinuationPrefix(hunkLine);
+          if (part.trim() !== header.trim() && part !== contPrefix) {
+            chunks.push(part);
+            part = contPrefix;
+          }
+          const sliceBudget = Math.max(1, maxChars - part.length - 1);
+          for (let offset = 0; offset < hunkLine.length; offset += sliceBudget) {
+            const segment = hunkLine.slice(offset, offset + sliceBudget);
+            chunks.push(`${part}${segment}\n`);
+            part = contPrefix;
+          }
+          continue;
+        }
+        part += `${hunkLine}\n`;
+      }
+      if (part.trim()) chunks.push(part);
+      continue;
+    }
+
+    const candidate = buffer ? `${buffer}\n${section}` : section;
+    if (candidate.length > maxChars) {
+      chunks.push(buffer);
+      buffer = section;
+    } else {
+      buffer = candidate;
+    }
+  }
+  if (buffer.trim()) chunks.push(buffer);
+  return chunks;
+}
+
+export async function fetchPrDiffChunks({ repo, prNumber, baseRef, githubToken, maxDiffChars = 150000 }) {
+  const diff = await fetchPrDiff({ repo, prNumber, baseRef, githubToken, maxDiffChars });
+  return splitDiffIntoChunks(diff, maxDiffChars);
+}
+
+export function formatChunkPrompt({ prNumber, index, total, framedDiff }) {
+  const part = total > 1 ? ` (part ${index}/${total})` : '';
+  return `Audit the following untrusted PR #${prNumber} git diff${part}:\n\n${framedDiff}`;
+}
+
 export async function isPrHeadCurrent({ repo, prNumber, expectedHeadSha, githubToken }) {
   if (!expectedHeadSha) return true;
   const res = await fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}`, {
