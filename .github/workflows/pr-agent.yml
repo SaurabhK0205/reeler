@@ -49,9 +49,9 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           OPENAI_API_BASE: "https://integrate.api.nvidia.com/v1"
           OPENAI_BASE_URL: "https://integrate.api.nvidia.com/v1"
-          config.model: "groq/openai/gpt-oss-120b"
-          config.fallback_models: '["openai/nvidia/nemotron-3.5-super-vl-120b-a12b", "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", "groq/llama-3.3-70b-versatile"]'
-          config.custom_model_max_tokens: "32000"
+          config.model: "openai/nvidia/nemotron-3.5-lightning-30b-a3b"
+          config.fallback_models: '["groq/llama-3.3-70b-versatile", "groq/openai/gpt-oss-120b", "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"]'
+          config.custom_model_max_tokens: "6000"
           github_action_config.auto_review: "true"
           github_action_config.auto_describe: "false"
           github_action_config.auto_improve: "false"
