@@ -5642,9 +5642,58 @@ export class Repository {
   ): Promise<Array<{ inserted: boolean; record: WebhookEventRecord }>> {
     if (!Array.isArray(inputs) || inputs.length === 0) return [];
     if (!isSupabaseConfigured()) {
+      const staged = inputs.map((item) => {
+        const cleanKey = String(item.eventKey || '').trim();
+        if (!cleanKey) {
+          throw new Error('Webhook event_key must be non-empty');
+        }
+        const cleanObjectType = String(item.objectType || '').trim() || 'instagram';
+        const cleanSender = typeof item.senderId === 'string' && item.senderId.trim() ? item.senderId.trim() : null;
+        const cleanMsgId = typeof item.messageId === 'string' && item.messageId.trim() ? item.messageId.trim() : null;
+        return {
+          cleanKey,
+          objectType: cleanObjectType,
+          senderId: cleanSender,
+          messageId: cleanMsgId,
+          payload: item.payload,
+        };
+      });
+
+      const now = new Date().toISOString();
       const results: Array<{ inserted: boolean; record: WebhookEventRecord }> = [];
-      for (const item of inputs) {
-        results.push(await Repository.enqueueWebhookEvent(item));
+      for (const item of staged) {
+        let existing: (WebhookEventRecord & { seq?: number }) | undefined;
+        for (const evt of memoryStore.webhookEvents.values()) {
+          if (evt.event_key === item.cleanKey) {
+            existing = evt;
+            break;
+          }
+        }
+        if (existing) {
+          results.push({ inserted: false, record: { ...existing } });
+          continue;
+        }
+        const record: WebhookEventRecord & { seq?: number } = {
+          id: randomUUID(),
+          event_key: item.cleanKey,
+          object_type: item.objectType,
+          sender_id: item.senderId,
+          message_id: item.messageId,
+          payload: item.payload,
+          status: 'pending',
+          attempts: 0,
+          next_attempt_at: now,
+          claimed_at: null,
+          claim_expires_at: null,
+          claim_token: null,
+          last_error: null,
+          processed_at: null,
+          seq: ++memoryStore.webhookEventSeq,
+          created_at: now,
+          updated_at: now,
+        };
+        memoryStore.webhookEvents.set(record.id, record);
+        results.push({ inserted: true, record: { ...record } });
       }
       return results;
     }

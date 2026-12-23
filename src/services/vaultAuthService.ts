@@ -323,7 +323,16 @@ export async function verifyOtpDurable(
       : { role: 'user', senderId: row.sender_id ?? undefined };
 
   if (session.role === 'user' && session.senderId) {
-    const revoked = await isTokenRevokedForSenderDurable(session.senderId, verificationStartedAt);
+    let revoked: boolean;
+    try {
+      revoked = await isTokenRevokedForSenderDurable(session.senderId, verificationStartedAt);
+    } catch (revErr: unknown) {
+      const msg = revErr instanceof Error ? revErr.message : 'database unavailable';
+      throw new Error(
+        `Login code was consumed, but session revocation state could not be verified (${msg}). Please request a new login code and try again.`,
+        { cause: revErr }
+      );
+    }
     if (revoked) {
       return { valid: false };
     }

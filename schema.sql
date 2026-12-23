@@ -495,18 +495,20 @@ DECLARE
   v_active_count INTEGER := 0;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('vault_otp:' || p_principal_key));
-  PERFORM 1 FROM public.vault_otps WHERE principal_key = p_principal_key FOR UPDATE;
 
-  DELETE FROM public.vault_otps WHERE expires_at <= now();
-  DELETE FROM public.vault_otp_history WHERE expires_at <= now();
+  DELETE FROM public.vault_otps WHERE principal_key = p_principal_key AND expires_at <= now();
+  DELETE FROM public.vault_otp_history WHERE principal_key = p_principal_key AND expires_at <= now();
 
   SELECT EXISTS (
-    SELECT 1 FROM public.vault_otps WHERE principal_key = p_principal_key
+    SELECT 1 FROM public.vault_otps WHERE principal_key = p_principal_key FOR UPDATE
   ) INTO v_has_existing;
 
   IF NOT v_has_existing THEN
     PERFORM pg_advisory_xact_lock(hashtext('vault_otp_global_capacity'));
-    DELETE FROM public.vault_otps WHERE expires_at <= now();
+    DELETE FROM public.vault_otps
+    WHERE code_hash IN (
+      SELECT code_hash FROM public.vault_otps WHERE expires_at <= now() FOR UPDATE SKIP LOCKED
+    );
     SELECT count(*)::INTEGER INTO v_active_count FROM public.vault_otps;
     IF v_active_count >= GREATEST(1, COALESCE(p_max_pending, 500)) THEN
       RAISE EXCEPTION 'OTP_CAPACITY_REACHED' USING ERRCODE = 'P0001';

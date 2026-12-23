@@ -261,8 +261,8 @@ test('POST /api/instagram/webhook - validates signature, rejects malformed, fail
     assert.strictEqual(malformedRes.status, 400);
 
     // 3. Database persistence failure -> 503 (never acknowledge 200 on DB failure)
-    const origEnqueue = Repository.enqueueWebhookEvent;
-    Repository.enqueueWebhookEvent = async () => {
+    const origEnqueue = Repository.enqueueWebhookEventsBatch;
+    Repository.enqueueWebhookEventsBatch = async () => {
       throw new Error('Simulated DB outage');
     };
     const validPayload = JSON.stringify({
@@ -289,13 +289,13 @@ test('POST /api/instagram/webhook - validates signature, rejects malformed, fail
       });
       assert.strictEqual(dbFailRes.status, 503);
     } finally {
-      Repository.enqueueWebhookEvent = origEnqueue;
+      Repository.enqueueWebhookEventsBatch = origEnqueue;
     }
 
     // 4. Valid event persisted BEFORE 200 + duplicate redelivery deduplicated
     let persistedCountBeforeResponse = 0;
-    const realEnqueue = Repository.enqueueWebhookEvent;
-    Repository.enqueueWebhookEvent = async (...args: Parameters<typeof realEnqueue>) => {
+    const realEnqueue = Repository.enqueueWebhookEventsBatch;
+    Repository.enqueueWebhookEventsBatch = async (...args: Parameters<typeof realEnqueue>) => {
       const result = await realEnqueue(...args);
       persistedCountBeforeResponse++;
       return result;
@@ -312,7 +312,7 @@ test('POST /api/instagram/webhook - validates signature, rejects malformed, fail
       });
       assert.strictEqual(persistedCountBeforeResponse, 1, 'Webhook must be persisted before HTTP 200 is returned');
     } finally {
-      Repository.enqueueWebhookEvent = realEnqueue;
+      Repository.enqueueWebhookEventsBatch = realEnqueue;
     }
     assert.strictEqual(okRes1.status, 200);
     assert.strictEqual(await okRes1.text(), 'EVENT_RECEIVED');

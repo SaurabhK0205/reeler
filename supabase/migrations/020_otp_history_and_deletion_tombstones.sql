@@ -272,11 +272,29 @@ CREATE INDEX IF NOT EXISTS idx_vault_otp_history_expires_at
 
 ALTER TABLE public.vault_otp_history ENABLE ROW LEVEL SECURITY;
 
--- Seed any existing active vault_otps into vault_otp_history on upgrade
+-- Seed any existing active vault_otps and eligible prev_* snapshots into vault_otp_history on upgrade
 INSERT INTO public.vault_otp_history (issuance_id, principal_key, code_hash, role, sender_id, expires_at, status, created_at)
 SELECT issuance_id, principal_key, code_hash, role, sender_id, expires_at, 'active', created_at
 FROM public.vault_otps
 ON CONFLICT (issuance_id) DO NOTHING;
+
+INSERT INTO public.vault_otp_history (issuance_id, principal_key, code_hash, role, sender_id, expires_at, status, created_at)
+SELECT
+  prev_issuance_id,
+  principal_key,
+  prev_code_hash,
+  prev_role,
+  prev_sender_id,
+  prev_expires_at,
+  'superseded',
+  created_at - interval '1 microsecond'
+FROM public.vault_otps
+WHERE prev_issuance_id IS NOT NULL
+  AND prev_code_hash IS NOT NULL
+  AND prev_role IS NOT NULL
+  AND prev_expires_at IS NOT NULL
+  AND prev_expires_at > now()
+ON CONFLICT DO NOTHING;
 
 CREATE OR REPLACE FUNCTION public.issue_vault_otp(
   p_code_hash TEXT,
@@ -298,18 +316,20 @@ DECLARE
   v_active_count INTEGER := 0;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('vault_otp:' || p_principal_key));
-  PERFORM 1 FROM public.vault_otps WHERE principal_key = p_principal_key FOR UPDATE;
 
-  DELETE FROM public.vault_otps WHERE expires_at <= now();
-  DELETE FROM public.vault_otp_history WHERE expires_at <= now();
+  DELETE FROM public.vault_otps WHERE principal_key = p_principal_key AND expires_at <= now();
+  DELETE FROM public.vault_otp_history WHERE principal_key = p_principal_key AND expires_at <= now();
 
   SELECT EXISTS (
-    SELECT 1 FROM public.vault_otps WHERE principal_key = p_principal_key
+    SELECT 1 FROM public.vault_otps WHERE principal_key = p_principal_key FOR UPDATE
   ) INTO v_has_existing;
 
   IF NOT v_has_existing THEN
     PERFORM pg_advisory_xact_lock(hashtext('vault_otp_global_capacity'));
-    DELETE FROM public.vault_otps WHERE expires_at <= now();
+    DELETE FROM public.vault_otps
+    WHERE code_hash IN (
+      SELECT code_hash FROM public.vault_otps WHERE expires_at <= now() FOR UPDATE SKIP LOCKED
+    );
     SELECT count(*)::INTEGER INTO v_active_count FROM public.vault_otps;
     IF v_active_count >= GREATEST(1, COALESCE(p_max_pending, 500)) THEN
       RAISE EXCEPTION 'OTP_CAPACITY_REACHED' USING ERRCODE = 'P0001';
