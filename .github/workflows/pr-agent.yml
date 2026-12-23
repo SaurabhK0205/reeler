@@ -14,9 +14,10 @@ jobs:
   pr_agent:
     if: >-
       ((github.event_name == 'pull_request') ||
-       (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '/'))) &&
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (startsWith(github.event.comment.body, '/review') || startsWith(github.event.comment.body, '/ask') || startsWith(github.event.comment.body, '/describe')))) &&
       github.event.sender.type != 'Bot'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       issues: write
       pull-requests: write
@@ -26,11 +27,11 @@ jobs:
       - name: Check API key availability
         id: check_keys
         run: |
-          if [ -n "${{ secrets.GEMINI_API_KEY }}" ] || [ -n "${{ secrets.OPENAI_KEY }}" ]; then
+          if [ -n "${{ secrets.GROQ_API_KEY }}" ] || [ -n "${{ secrets.NVIDIA_API_KEY }}" ] || [ -n "${{ secrets.OPENROUTER_API_KEY }}" ]; then
             echo "has_key=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_key=false" >> "$GITHUB_OUTPUT"
-            echo "::notice ::PR-Agent skipped: neither GEMINI_API_KEY nor OPENAI_KEY is configured in GitHub repository secrets."
+            echo "::notice ::PR-Agent skipped: neither GROQ_API_KEY, NVIDIA_API_KEY, nor OPENROUTER_API_KEY is configured in GitHub repository secrets."
           fi
 
       - name: Checkout Code
@@ -39,15 +40,18 @@ jobs:
 
       - name: Run PR-Agent Action
         if: steps.check_keys.outputs.has_key == 'true'
-        uses: qodo-ai/pr-agent@main
+        uses: qodo-ai/pr-agent@e34269a5faca6de7c5ef29b0a8eee417ee3019d0 # v0.51.0
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GOOGLE_AI_STUDIO.GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          OPENAI_KEY: ${{ secrets.OPENAI_KEY }}
-          config.model: "gemini/gemini-flash-lite-latest"
-          config.fallback_models: '["gemini/gemini-flash-latest", "gemini/gemini-2.0-flash", "gemini/gemini-1.5-flash"]'
-          config.custom_model_max_tokens: "32000"
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          OPENAI_API_BASE: "https://integrate.api.nvidia.com/v1"
+          OPENAI_BASE_URL: "https://integrate.api.nvidia.com/v1"
+          config.model: "openai/nvidia/nemotron-3.5-lightning-30b-a3b"
+          config.fallback_models: '["groq/llama-3.3-70b-versatile", "groq/openai/gpt-oss-120b", "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"]'
+          config.custom_model_max_tokens: "6000"
           github_action_config.auto_review: "true"
           github_action_config.auto_describe: "false"
           github_action_config.auto_improve: "false"

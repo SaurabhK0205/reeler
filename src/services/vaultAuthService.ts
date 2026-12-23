@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { loadConfig } from '../config.ts';
+import { getSupabase, isSupabaseConfigured } from '../db/client.ts';
 import { createRateLimiter, getClientIp, safeStringEqual, setResponseHeader } from '../middleware/security.ts';
 
 export interface VaultUserSession {
@@ -10,6 +11,7 @@ export interface VaultUserSession {
 
 interface PendingOtp {
   code: string;
+  issuanceId: string;
   principalKey: string;
   role: 'admin' | 'user';
   senderId?: string;
@@ -27,6 +29,7 @@ export class OtpCapacityError extends Error {
 
 const pendingOtps = new Map<string, PendingOtp>();
 const principalToOtp = new Map<string, string>();
+const principalOtpHistory = new Map<string, PendingOtp[]>();
 const MAX_PENDING_OTPS = 500;
 const REEL_META_PATH_RE = /^\/reels\/[^/]+\/meta$/;
 
@@ -59,6 +62,14 @@ function cleanupExpiredOtps(): void {
       }
     }
   }
+  for (const [pk, stack] of principalOtpHistory.entries()) {
+    const valid = stack.filter((entry) => entry.expiresAt > now);
+    if (valid.length === 0) {
+      principalOtpHistory.delete(pk);
+    } else if (valid.length !== stack.length) {
+      principalOtpHistory.set(pk, valid);
+    }
+  }
 }
 
 /**
@@ -71,7 +82,13 @@ export function createOtp(session: VaultUserSession, ttlMs: number = OTP_DEFAULT
 
   const principalKey = resolveOtpPrincipalKey(session);
   const existingCode = principalToOtp.get(principalKey);
+  const existingRecord = existingCode ? pendingOtps.get(existingCode) : undefined;
   if (existingCode) {
+    if (existingRecord && existingRecord.expiresAt > Date.now()) {
+      const stack = principalOtpHistory.get(principalKey) || [];
+      stack.push({ ...existingRecord });
+      principalOtpHistory.set(principalKey, stack);
+    }
     pendingOtps.delete(existingCode);
     principalToOtp.delete(principalKey);
   }
@@ -88,11 +105,16 @@ export function createOtp(session: VaultUserSession, ttlMs: number = OTP_DEFAULT
     if (attempts > 100) {
       throw new Error('Failed to generate unique OTP code due to high concurrency');
     }
-  } while (pendingOtps.has(code));
+  } while (
+    pendingOtps.has(code) ||
+    Array.from(principalOtpHistory.values()).some((stack) => stack.some((entry) => entry.code === code))
+  );
 
   const now = Date.now();
+  const issuanceId = crypto.randomUUID();
   pendingOtps.set(code, {
     code,
+    issuanceId,
     principalKey,
     role: session.role,
     senderId: session.senderId,
@@ -133,11 +155,12 @@ export function verifyOtp(code: string): { valid: boolean; session?: VaultUserSe
     return { valid: false };
   }
 
-  // Immediately delete upon consumption (one-time use)
+  // Immediately delete upon consumption (one-time use) and clear superseded history
   pendingOtps.delete(normalizedCode);
   if (principalToOtp.get(record.principalKey) === normalizedCode) {
     principalToOtp.delete(record.principalKey);
   }
+  principalOtpHistory.delete(record.principalKey);
 
   const session: VaultUserSession = {
     role: record.role,
@@ -164,12 +187,212 @@ export function isOtpActive(code: string): boolean {
   return Boolean(record && record.expiresAt > Date.now());
 }
 
+function hashOtpCode(code: string): string {
+  return crypto.createHmac('sha256', getVaultSecret()).update(`otp:${code}`).digest('hex');
+}
+
+export interface RollbackOtpResult {
+  status: 'rolled_back' | 'superseded';
+}
+
+/**
+ * Creates a durable 6-digit OTP stored as an HMAC-SHA256 hash in `vault_otps`
+ * via atomic PostgreSQL RPC `issue_vault_otp` when Supabase is configured.
+ */
+export async function createOtpDurable(
+  session: VaultUserSession,
+  ttlMs: number = OTP_DEFAULT_TTL_MS
+): Promise<{ code: string; principalKey: string; issuanceId: string }> {
+  const principalKey = resolveOtpPrincipalKey(session);
+  if (!isSupabaseConfigured()) {
+    const code = createOtp(session, ttlMs);
+    const rec = pendingOtps.get(code)!;
+    return { code, principalKey, issuanceId: rec.issuanceId };
+  }
+
+  const supabase = getSupabase();
+  const ttlSeconds = Math.max(1, Math.round(ttlMs / 1000));
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const code = String(crypto.randomInt(100000, 1000000));
+    const codeHash = hashOtpCode(code);
+
+    const { data, error } = await supabase.rpc('issue_vault_otp', {
+      p_code_hash: codeHash,
+      p_principal_key: principalKey,
+      p_role: session.role,
+      p_sender_id: session.senderId ?? null,
+      p_ttl_seconds: ttlSeconds,
+      p_max_pending: MAX_PENDING_OTPS,
+    });
+
+    if (!error) {
+      return { code, principalKey, issuanceId: String(data) };
+    }
+    if (error.message?.includes('OTP_CAPACITY_REACHED')) {
+      throw new OtpCapacityError();
+    }
+    if (error.code !== '23505') {
+      throw new Error(`Failed to persist durable OTP: ${error.message}`);
+    }
+  }
+  throw new Error('Failed to generate unique durable OTP after retries');
+}
+
+/**
+ * Atomically rolls back only the exact undelivered OTP issuance (`issuanceId`).
+ * Never restores stale snapshots and never overwrites a newer or consumed OTP.
+ * Propagates genuine database errors instead of masking them as superseded.
+ */
+export async function rollbackOtpDurable(
+  principalKey: string,
+  issuanceId: string
+): Promise<RollbackOtpResult> {
+  if (!isSupabaseConfigured()) {
+    const currentCode = principalToOtp.get(principalKey);
+    const currentRecord = currentCode ? pendingOtps.get(currentCode) : undefined;
+    const stack = principalOtpHistory.get(principalKey) || [];
+    if (!currentRecord || currentRecord.issuanceId !== issuanceId) {
+      const filtered = stack.filter((entry) => entry.issuanceId !== issuanceId);
+      if (filtered.length === 0) principalOtpHistory.delete(principalKey);
+      else principalOtpHistory.set(principalKey, filtered);
+      return { status: 'superseded' };
+    }
+    pendingOtps.delete(currentCode!);
+    principalToOtp.delete(principalKey);
+    const now = Date.now();
+    while (stack.length > 0) {
+      const prior = stack.pop()!;
+      if (prior.expiresAt > now) {
+        pendingOtps.set(prior.code, { ...prior });
+        principalToOtp.set(principalKey, prior.code);
+        break;
+      }
+    }
+    if (stack.length === 0) principalOtpHistory.delete(principalKey);
+    else principalOtpHistory.set(principalKey, stack);
+    return { status: 'rolled_back' };
+  }
+
+  const supabase = getSupabase();
+  const { data, error } = await supabase.rpc('rollback_vault_otp', {
+    p_principal_key: principalKey,
+    p_issuance_id: issuanceId,
+  });
+
+  if (error) {
+    throw new Error(`Failed to roll back durable OTP: ${error.message}`);
+  }
+
+  return {
+    status: data === 'rolled_back' ? 'rolled_back' : 'superseded',
+  };
+}
+
+/**
+ * Atomically verifies and consumes a 6-digit OTP across instances via `consume_vault_otp`.
+ */
+export async function verifyOtpDurable(
+  code: string
+): Promise<{ valid: boolean; session?: VaultUserSession; vaultKey?: string }> {
+  if (!isSupabaseConfigured()) {
+    return verifyOtp(code);
+  }
+  if (!code || typeof code !== 'string') {
+    return { valid: false };
+  }
+  const trimmed = code.trim();
+  if (!/^\d{6}$/.test(trimmed)) {
+    return { valid: false };
+  }
+
+  const verificationStartedAt = Date.now();
+  const supabase = getSupabase();
+  const codeHash = hashOtpCode(trimmed);
+  const { data, error } = await supabase.rpc('consume_vault_otp', { p_code_hash: codeHash });
+  if (error) {
+    throw new Error(`Failed to verify durable OTP: ${error.message}`);
+  }
+  if (!Array.isArray(data) || data.length === 0) {
+    return { valid: false };
+  }
+
+  const row = data[0] as { role: 'admin' | 'user'; sender_id?: string | null };
+  const session: VaultUserSession =
+    row.role === 'admin'
+      ? { role: 'admin' }
+      : { role: 'user', senderId: row.sender_id ?? undefined };
+
+  if (session.role === 'user' && session.senderId) {
+    let revoked: boolean;
+    try {
+      revoked = await isTokenRevokedForSenderDurable(session.senderId, verificationStartedAt);
+    } catch (revErr: unknown) {
+      const msg = revErr instanceof Error ? revErr.message : 'database unavailable';
+      throw new Error(
+        `Login code was consumed, but session revocation state could not be verified (${msg}). Please request a new login code and try again.`,
+        { cause: revErr }
+      );
+    }
+    if (revoked) {
+      return { valid: false };
+    }
+  }
+
+  const vaultKey =
+    session.role === 'admin'
+      ? getAdminVaultKey()
+      : generateUserVaultKey(session.senderId!, verificationStartedAt);
+
+  return { valid: true, session, vaultKey };
+}
+
+/**
+ * Checks whether an OTP is currently active in durable storage without consuming it.
+ */
+export async function isOtpActiveDurable(code: string): Promise<boolean> {
+  if (!isSupabaseConfigured()) {
+    return isOtpActive(code);
+  }
+  const trimmed = String(code || '').trim();
+  if (!/^\d{6}$/.test(trimmed)) return false;
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from('vault_otps')
+    .select('code_hash')
+    .eq('code_hash', hashOtpCode(trimmed))
+    .gt('expires_at', new Date().toISOString())
+    .maybeSingle();
+  if (error) {
+    throw new Error(`Failed to verify durable OTP status: ${error.message}`);
+  }
+  return Boolean(data);
+}
+
+/**
+ * Deletes any active OTPs bound to a sender (e.g., on user data deletion).
+ */
+export async function clearOtpsForSender(senderId: string): Promise<void> {
+  const trimmed = String(senderId || '').trim();
+  if (!trimmed) return;
+  const principalKey = `user:${trimmed}`;
+  const existing = principalToOtp.get(principalKey);
+  if (existing) {
+    pendingOtps.delete(existing);
+    principalToOtp.delete(principalKey);
+  }
+  principalOtpHistory.delete(principalKey);
+  if (!isSupabaseConfigured()) return;
+  const { Repository } = await import('../db/repository.ts');
+  await Repository.deleteOtpRecordsForPrincipal(principalKey);
+}
+
 /**
  * Clears in-memory OTPs (for testing only).
  */
 export function clearOtpsForTesting(): void {
   pendingOtps.clear();
   principalToOtp.clear();
+  principalOtpHistory.clear();
 }
 
 const MAX_OTP_VERIFY_ATTEMPTS = 5;
@@ -209,40 +432,88 @@ export const otpRequestRateLimiter = otpRequestLimiter.middleware;
  */
 export function otpVerifyRateLimiter(req: Request, res: Response, next: NextFunction): void {
   const ip = getClientIp(req);
-  const now = Date.now();
-
-  const record = otpIpAttempts.get(ip);
-  if (record && record.resetAt > now) {
-    if (record.count >= MAX_OTP_VERIFY_ATTEMPTS) {
-      const retryAfterSec = Math.ceil((record.resetAt - now) / 1000);
-      setResponseHeader(res, 'Retry-After', String(retryAfterSec));
-      res.status(429).json({
-        error: 'TOO_MANY_ATTEMPTS',
-        message: `Too many failed verification attempts. Please wait ${retryAfterSec} seconds before trying again.`,
-      });
-      return;
-    }
-  } else {
-    if (record) {
-      otpIpAttempts.delete(ip);
-    }
-    if (otpIpAttempts.size >= MAX_TRACKED_OTP_IPS) {
-      pruneExpiredOtpAttempts(now);
-    }
-    if (otpIpAttempts.size >= MAX_TRACKED_OTP_IPS) {
-      const oldestIp = otpIpAttempts.keys().next().value;
-      if (oldestIp !== undefined) {
-        otpIpAttempts.delete(oldestIp);
+  if (!isSupabaseConfigured()) {
+    const now = Date.now();
+    const record = otpIpAttempts.get(ip);
+    if (record && record.resetAt > now) {
+      if (record.count >= MAX_OTP_VERIFY_ATTEMPTS) {
+        const retryAfterSec = Math.ceil((record.resetAt - now) / 1000);
+        setResponseHeader(res, 'Retry-After', String(retryAfterSec));
+        res.status(429).json({
+          error: 'TOO_MANY_ATTEMPTS',
+          message: `Too many failed verification attempts. Please wait ${retryAfterSec} seconds before trying again.`,
+        });
+        return;
       }
+    } else {
+      if (record) {
+        otpIpAttempts.delete(ip);
+      }
+      if (otpIpAttempts.size >= MAX_TRACKED_OTP_IPS) {
+        pruneExpiredOtpAttempts(now);
+      }
+      if (otpIpAttempts.size >= MAX_TRACKED_OTP_IPS) {
+        const oldestIp = otpIpAttempts.keys().next().value;
+        if (oldestIp !== undefined) {
+          otpIpAttempts.delete(oldestIp);
+        }
+      }
+      otpIpAttempts.set(ip, { count: 0, resetAt: now + OTP_RATE_LIMIT_WINDOW_MS });
     }
-    otpIpAttempts.set(ip, { count: 0, resetAt: now + OTP_RATE_LIMIT_WINDOW_MS });
+    next();
+    return;
   }
 
-  next();
+  const bucketKey = `otp_verify:${ip}`;
+  const supabase = getSupabase();
+  // Atomically reserve an attempt slot in the durable ledger before calling next()
+  supabase
+    .rpc('reserve_rate_limit_attempt', {
+      p_bucket_key: bucketKey,
+      p_window_seconds: Math.round(OTP_RATE_LIMIT_WINDOW_MS / 1000),
+      p_max_attempts: MAX_OTP_VERIFY_ATTEMPTS,
+    })
+    .then(({ data, error }) => {
+      if (error) {
+        console.error('[VaultAuth] Failed to check durable OTP rate limit:', error.message);
+        res.status(503).json({
+          error: 'AUTH_UNAVAILABLE',
+          message: 'Authentication service temporarily unavailable.',
+        });
+        return;
+      }
+      const row = Array.isArray(data) ? data[0] : data;
+      const typedRow = row as
+        | { allowed?: boolean; attempt_id?: string | null; attempt_count?: number; reset_at?: string | null }
+        | undefined;
+      if (!typedRow || !typedRow.allowed) {
+        const resetMs = typedRow?.reset_at ? Date.parse(typedRow.reset_at) : NaN;
+        const retryAfterSec = Number.isFinite(resetMs)
+          ? Math.max(1, Math.ceil((resetMs - Date.now()) / 1000))
+          : Math.round(OTP_RATE_LIMIT_WINDOW_MS / 1000);
+        setResponseHeader(res, 'Retry-After', String(retryAfterSec));
+        res.status(429).json({
+          error: 'TOO_MANY_ATTEMPTS',
+          message: `Too many failed verification attempts. Please wait ${retryAfterSec} seconds before trying again.`,
+        });
+        return;
+      }
+      if (typedRow.attempt_id) {
+        req.otpRateLimitAttemptId = typedRow.attempt_id;
+      }
+      next();
+    })
+    .catch((err) => {
+      console.error('[VaultAuth] Durable OTP rate limit error:', err?.message || err);
+      res.status(503).json({
+        error: 'AUTH_UNAVAILABLE',
+        message: 'Authentication service temporarily unavailable.',
+      });
+    });
 }
 
 /**
- * Records a failed verification attempt against the client IP.
+ * Records a failed verification attempt against the client IP (durable when Supabase is configured).
  */
 export function recordOtpFailure(ip: string): void {
   const now = Date.now();
@@ -257,11 +528,53 @@ export function recordOtpFailure(ip: string): void {
   }
 }
 
+export async function recordOtpFailureDurable(ip: string): Promise<void> {
+  recordOtpFailure(ip);
+  if (!isSupabaseConfigured()) return;
+  const supabase = getSupabase();
+  const { error } = await supabase.rpc('record_rate_limit_attempt', {
+    p_bucket_key: `otp_verify:${ip}`,
+    p_window_seconds: Math.round(OTP_RATE_LIMIT_WINDOW_MS / 1000),
+  });
+  if (error) {
+    throw new Error(`Failed to persist OTP failure attempt: ${error.message}`);
+  }
+}
+
 /**
  * Resets failed attempt counter upon successful OTP verification.
  */
 export function resetOtpAttempts(ip: string): void {
   otpIpAttempts.delete(ip);
+}
+
+export async function resetOtpAttemptsDurable(ip: string): Promise<void> {
+  otpIpAttempts.delete(ip);
+  if (!isSupabaseConfigured()) return;
+  const supabase = getSupabase();
+  const { error } = await supabase
+    .from('vault_rate_limit_attempts')
+    .delete()
+    .eq('bucket_key', `otp_verify:${ip}`);
+  if (error) {
+    throw new Error(`Failed to reset durable OTP rate-limit attempts: ${error.message}`);
+  }
+}
+
+/**
+ * Releases only the caller's own reserved rate-limit attempt upon successful OTP verification,
+ * leaving unrelated in-flight reservations and prior failed attempts intact.
+ */
+export async function releaseOtpAttemptDurable(attemptId?: string): Promise<boolean> {
+  if (!attemptId || !isSupabaseConfigured()) return false;
+  const supabase = getSupabase();
+  const { data, error } = await supabase.rpc('release_rate_limit_attempt', {
+    p_attempt_id: attemptId,
+  });
+  if (error) {
+    throw new Error(`Failed to release durable OTP rate-limit attempt: ${error.message}`);
+  }
+  return Boolean(data);
 }
 
 /**
@@ -293,15 +606,14 @@ export async function requestOtpForUsername(
   const targetSenderId = adminSenderId || config.instagram.userId;
 
   if (username && username === adminUser && targetSenderId) {
-    cleanupExpiredOtps();
-    const previousCode = principalToOtp.get('admin');
-    const previousRecord = previousCode ? pendingOtps.get(previousCode) : undefined;
-    const preservedPrevious =
-      previousRecord && previousRecord.expiresAt > Date.now() ? { ...previousRecord } : null;
-
     let code: string;
+    let principalKey: string;
+    let issuanceId: string;
     try {
-      code = createOtp({ role: 'admin' });
+      const created = await createOtpDurable({ role: 'admin' });
+      code = created.code;
+      principalKey = created.principalKey;
+      issuanceId = created.issuanceId;
     } catch (error) {
       if (error instanceof OtpCapacityError) {
         return {
@@ -313,18 +625,6 @@ export async function requestOtpForUsername(
       throw error;
     }
 
-    const rollbackUndeliveredOtp = () => {
-      if (principalToOtp.get('admin') !== code) {
-        return;
-      }
-      pendingOtps.delete(code);
-      principalToOtp.delete('admin');
-      if (preservedPrevious && preservedPrevious.expiresAt > Date.now()) {
-        pendingOtps.set(preservedPrevious.code, preservedPrevious);
-        principalToOtp.set('admin', preservedPrevious.code);
-      }
-    };
-
     const message =
       `🔐 Your Reeler Login Code:\n${code}\n\n` +
       `Enter this 6-digit code on your PC or laptop browser to unlock your private vault (valid for 10 minutes).`;
@@ -332,11 +632,11 @@ export async function requestOtpForUsername(
     try {
       delivered = await sendDm(targetSenderId, message);
     } catch (error) {
-      rollbackUndeliveredOtp();
+      await rollbackOtpDurable(principalKey, issuanceId);
       throw error;
     }
     if (!delivered) {
-      rollbackUndeliveredOtp();
+      await rollbackOtpDurable(principalKey, issuanceId);
       return {
         success: false,
         code: 'DELIVERY_FAILED',
@@ -360,6 +660,7 @@ declare global {
   namespace Express {
     interface Request {
       vaultUser?: VaultUserSession;
+      otpRateLimitAttemptId?: string;
     }
   }
 }
@@ -451,8 +752,77 @@ const revokedSenderTimestamps = new Map<string, number>();
 export function revokeTokensForSender(senderId: string): void {
   const trimmed = String(senderId || '').trim();
   if (trimmed) {
-    revokedSenderTimestamps.set(trimmed, Date.now());
+    const prev = revokedSenderTimestamps.get(trimmed) ?? 0;
+    revokedSenderTimestamps.set(trimmed, Math.max(prev, Date.now()));
   }
+}
+
+/**
+ * Durably revokes all vault tokens for a sender in `vault_token_revocations` using a
+ * monotonic PostgreSQL `GREATEST(...)` upsert so concurrent revocations never move backward.
+ */
+export async function revokeTokensForSenderDurable(senderId: string, revokedAtMs?: number): Promise<number> {
+  const trimmed = String(senderId || '').trim();
+  if (!trimmed) return 0;
+  const targetMs =
+    typeof revokedAtMs === 'number' && Number.isFinite(revokedAtMs) ? revokedAtMs : Date.now();
+  revokedSenderTimestamps.set(trimmed, Math.max(revokedSenderTimestamps.get(trimmed) ?? 0, targetMs));
+
+  if (isSupabaseConfigured()) {
+    const targetIso = new Date(targetMs).toISOString();
+    const supabase = getSupabase();
+    const { data, error } = await supabase.rpc('revoke_vault_tokens_for_sender', {
+      p_sender_id: trimmed,
+      p_revoked_at: targetIso,
+    });
+    if (error) {
+      throw new Error(`Failed to persist durable token revocation: ${error.message}`);
+    }
+    const persistedMs = Date.parse(String(data));
+    const effectiveMs = Number.isFinite(persistedMs) ? persistedMs : targetMs;
+    const prev = revokedSenderTimestamps.get(trimmed) ?? 0;
+    const monotonicMs = Math.max(prev, effectiveMs);
+    revokedSenderTimestamps.set(trimmed, monotonicMs);
+    return monotonicMs;
+  }
+
+  const prev = revokedSenderTimestamps.get(trimmed) ?? 0;
+  const monotonicMs = Math.max(prev, targetMs);
+  revokedSenderTimestamps.set(trimmed, monotonicMs);
+  return monotonicMs;
+}
+
+/**
+ * Checks whether tokens for a given sender have been revoked in durable storage.
+ * Fails closed (throws) if Supabase is configured and the revocation check errors.
+ */
+export async function isTokenRevokedForSenderDurable(senderId: string, issuedAt?: number): Promise<boolean> {
+  if (isTokenRevokedForSender(senderId, issuedAt)) {
+    return true;
+  }
+  const trimmed = String(senderId || '').trim();
+  if (!trimmed || !isSupabaseConfigured()) {
+    return false;
+  }
+
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from('vault_token_revocations')
+    .select('revoked_at')
+    .eq('sender_id', trimmed)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Failed to verify token revocation state: ${error.message}`);
+  }
+  if (!data) return false;
+
+  const revokedMs = Date.parse((data as { revoked_at: string }).revoked_at);
+  if (!Number.isFinite(revokedMs)) return true;
+  const effectiveRevokedMs = Math.max(revokedSenderTimestamps.get(trimmed) ?? 0, revokedMs);
+  revokedSenderTimestamps.set(trimmed, effectiveRevokedMs);
+  if (!issuedAt || !Number.isFinite(issuedAt)) return true;
+  return issuedAt <= effectiveRevokedMs;
 }
 
 /**
@@ -592,6 +962,33 @@ export function verifyVaultKey(key: string): { valid: boolean; session?: VaultUs
 }
 
 /**
+ * Verifies an incoming vault key asynchronously with durable revocation enforcement.
+ */
+export async function verifyVaultKeyDurable(key: string): Promise<{ valid: boolean; session?: VaultUserSession }> {
+  const syncResult = verifyVaultKey(key);
+  if (!syncResult.valid || !syncResult.session) {
+    return { valid: false };
+  }
+  if (syncResult.session.role === 'user' && syncResult.session.senderId && isSupabaseConfigured()) {
+    let issuedAt: number | undefined;
+    try {
+      const raw = Buffer.from(key.trim(), 'base64url').toString('utf-8');
+      const parts = raw.split('.');
+      if (parts.length === 4 && parts[0] === 'user') {
+        issuedAt = Number(parts[2]);
+      }
+    } catch {
+      // Non-timestamped or malformed
+    }
+    const revoked = await isTokenRevokedForSenderDurable(syncResult.session.senderId, issuedAt);
+    if (revoked) {
+      return { valid: false };
+    }
+  }
+  return syncResult;
+}
+
+/**
  * Express middleware protecting /api endpoints with zero-login vault token verification.
  * Automatically permits local development fallback when running outside production.
  */
@@ -614,16 +1011,40 @@ export function vaultAuthMiddleware(req: Request, res: Response, next: NextFunct
   const keyString = typeof rawKey === 'string' ? rawKey.trim() : Array.isArray(rawKey) ? String(rawKey[0] || '').trim() : '';
 
   if (keyString) {
-    const verification = verifyVaultKey(keyString);
-    if (verification.valid && verification.session) {
-      req.vaultUser = verification.session;
-      return next();
+    if (!isSupabaseConfigured()) {
+      const verification = verifyVaultKey(keyString);
+      if (verification.valid && verification.session) {
+        req.vaultUser = verification.session;
+        return next();
+      }
+      res.status(401).json({
+        error: 'UNAUTHORIZED',
+        code: 'INVALID_VAULT_KEY',
+        message: 'The provided vault access key is invalid or has expired.',
+      });
+      return;
     }
-    res.status(401).json({
-      error: 'UNAUTHORIZED',
-      code: 'INVALID_VAULT_KEY',
-      message: 'The provided vault access key is invalid or has expired.',
-    });
+
+    verifyVaultKeyDurable(keyString)
+      .then((verification) => {
+        if (verification.valid && verification.session) {
+          req.vaultUser = verification.session;
+          next();
+          return;
+        }
+        res.status(401).json({
+          error: 'UNAUTHORIZED',
+          code: 'INVALID_VAULT_KEY',
+          message: 'The provided vault access key is invalid or has expired.',
+        });
+      })
+      .catch((err) => {
+        console.error('[VaultAuth] Failed to verify durable token revocation state:', err?.message || err);
+        res.status(503).json({
+          error: 'AUTH_UNAVAILABLE',
+          message: 'Authentication verification temporarily unavailable.',
+        });
+      });
     return;
   }
 

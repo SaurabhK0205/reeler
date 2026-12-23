@@ -1026,3 +1026,227 @@ test('Frontend CSS tokens, locked workspace isolation, and optical craft invaria
   assert.ok(js.includes('function setupCatalogInfiniteObserver('), 'app.js must wire setupCatalogInfiniteObserver on catalog-sentinel');
   assert.ok(js.includes('index >= state.reels.length - 3 && state.reels.length < state.total'), 'app.js must prefetch next feed page before reaching the end');
 });
+
+test('VaultAuth Durable Hardening - issuance-scoped rollback, monotonic revocation fail-closed, and ledger rate limiter', async () => {
+  const { resetSupabaseClientForTests } = await import('../src/db/client.ts');
+  const {
+    createOtpDurable,
+    rollbackOtpDurable,
+    requestOtpForUsername,
+    revokeTokensForSenderDurable,
+    isTokenRevokedForSenderDurable,
+    otpVerifyRateLimiter,
+    releaseOtpAttemptDurable,
+    clearTokenRevocationsForTesting,
+  } = await import('../src/services/vaultAuthService.ts');
+  const { Repository } = await import('../src/db/repository.ts');
+
+  const origUrl = process.env.SUPABASE_URL;
+  const origKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const origAdminUser = process.env.ADMIN_USERNAME;
+  const origIgUser = process.env.INSTAGRAM_USER_ID;
+  const origFetch = globalThis.fetch;
+
+  type RpcBody = Record<string, unknown>;
+  let rpcHandler: (rpcName: string, body: RpcBody) => Response = () =>
+    new Response(JSON.stringify(null), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+  try {
+    resetSupabaseClientForTests();
+    clearTokenRevocationsForTesting();
+    process.env.SUPABASE_URL = 'https://mock-reeler-test.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-service-role-key';
+    process.env.ADMIN_USERNAME = 'admin_test';
+    process.env.INSTAGRAM_USER_ID = 'admin_sender_1';
+
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      const target = String(url);
+      if (target.startsWith('https://mock-reeler-test.supabase.co/rest/v1/rpc/')) {
+        const rpcName = target.split('/rpc/')[1].split('?')[0];
+        const parsed: RpcBody = typeof init?.body === 'string' && init.body ? (JSON.parse(init.body) as RpcBody) : {};
+        return rpcHandler(rpcName, parsed);
+      }
+      if (target.startsWith('https://mock-reeler-test.supabase.co/rest/v1/vault_token_revocations')) {
+        return rpcHandler('select_vault_token_revocations', {});
+      }
+      return new Response(JSON.stringify(null), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    // 1. Rollback distinguishes rolled_back, superseded, and genuine DB error
+    let observedRollbackArgs: RpcBody | null = null;
+    rpcHandler = (name, body) => {
+      if (name === 'issue_vault_otp') {
+        return new Response(JSON.stringify('11111111-1111-4111-8111-111111111111'), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (name === 'rollback_vault_otp') {
+        observedRollbackArgs = body;
+        return new Response(JSON.stringify('superseded'), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify(null), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+    const issued = await createOtpDurable({ role: 'user', senderId: 'sender_rb_test' });
+    assert.equal(issued.issuanceId, '11111111-1111-4111-8111-111111111111');
+    const rbSuperseded = await rollbackOtpDurable(issued.principalKey, issued.issuanceId);
+    assert.equal(rbSuperseded.status, 'superseded');
+    assert.deepEqual(observedRollbackArgs, {
+      p_principal_key: issued.principalKey,
+      p_issuance_id: issued.issuanceId,
+    });
+
+    // Genuine rollback DB error must propagate through both rollbackOtpDurable and requestOtpForUsername
+    rpcHandler = (name) => {
+      if (name === 'issue_vault_otp') {
+        return new Response(JSON.stringify('22222222-2222-4222-8222-222222222222'), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (name === 'rollback_vault_otp') {
+        return new Response(JSON.stringify({ message: 'connection lost' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify(null), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+    await assert.rejects(
+      requestOtpForUsername('admin_test', async () => false, 'admin_sender_1'),
+      /Failed to roll back durable OTP/
+    );
+
+    // 2. Monotonic token revocation + fail-closed lookup + deleteUserDataForSender abort on revocation failure
+    const tNew = Date.parse('2026-12-01T12:00:00.000Z');
+    const tOld = Date.parse('2026-12-01T10:00:00.000Z');
+    rpcHandler = (name) => {
+      if (name === 'revoke_vault_tokens_for_sender') {
+        return new Response(JSON.stringify('2026-12-01T12:00:00.000Z'), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify(null), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+    const effective = await revokeTokensForSenderDurable('rev_unit_1', tOld);
+    assert.equal(effective, tNew, 'Local cache must adopt greatest persisted revocation timestamp');
+
+    rpcHandler = (name) => {
+      if (name === 'select_vault_token_revocations') {
+        return new Response(JSON.stringify({ message: 'db timeout' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify(null), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+    await assert.rejects(
+      isTokenRevokedForSenderDurable('rev_lookup_fail', tNew),
+      /Failed to verify token revocation state/
+    );
+
+    rpcHandler = (name) => {
+      if (name === 'revoke_vault_tokens_for_sender') {
+        return new Response(JSON.stringify({ message: 'revocation write failed' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify(null), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+    await assert.rejects(
+      Repository.deleteUserDataForSender('rev_delete_fail'),
+      /Failed to persist durable token revocation/
+    );
+
+    // 3. Ledger rate limiter fails closed on DB error and attaches attemptId on reservation
+    rpcHandler = (name) => {
+      if (name === 'reserve_rate_limit_attempt') {
+        return new Response(JSON.stringify({ message: 'pg unavailable' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (name === 'release_rate_limit_attempt') {
+        return new Response(JSON.stringify({ message: 'release failed' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify(null), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+
+    interface MockRateLimitResponse {
+      status: (c: number) => MockRateLimitResponse;
+      json: (b: { error?: string }) => void;
+      setHeader: () => void;
+    }
+    let rlStatus = 200;
+    let rlJson: { error?: string } | null = null;
+    let rlNextCalled = false;
+    const rlReq = { method: 'POST', url: '/auth/otp/verify', ip: '203.0.113.9', headers: {} } as unknown as import('express').Request;
+    const rlRes: MockRateLimitResponse = {
+      status: (c: number) => {
+        rlStatus = c;
+        return rlRes;
+      },
+      json: (b: { error?: string }) => {
+        rlJson = b;
+      },
+      setHeader: () => {},
+    };
+    await new Promise<void>((resolve) => {
+      const origJson = rlRes.json;
+      rlRes.json = (b: { error?: string }) => {
+        origJson(b);
+        resolve();
+      };
+      otpVerifyRateLimiter(rlReq, rlRes as unknown as import('express').Response, () => {
+        rlNextCalled = true;
+        resolve();
+      });
+    });
+    assert.equal(rlNextCalled, false, 'DB error during rate-limit reservation must fail closed');
+    assert.equal(rlStatus, 503);
+    assert.equal(rlJson?.error, 'AUTH_UNAVAILABLE');
+
+    await assert.rejects(
+      releaseOtpAttemptDurable('33333333-3333-4333-8333-333333333333'),
+      /Failed to release durable OTP rate-limit attempt/
+    );
+
+    // 4. In-memory multi-issuance OTP history preserves A when B and C both fail delivery
+    clearOtpsForTesting();
+    const {
+      createOtp: createSyncOtp,
+      createOtpDurable: createInMemOtpDurable,
+      rollbackOtpDurable: rollbackInMemOtpDurable,
+      verifyOtp: verifySyncOtp,
+    } = await import('../src/services/vaultAuthService.ts');
+    delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    resetSupabaseClientForTests();
+    const otpA = createSyncOtp({ role: 'user', senderId: 'hist_mem_user' });
+    const otpB = await createInMemOtpDurable({ role: 'user', senderId: 'hist_mem_user' });
+    const otpC = await createInMemOtpDurable({ role: 'user', senderId: 'hist_mem_user' });
+    assert.equal((await rollbackInMemOtpDurable(otpC.principalKey, otpC.issuanceId)).status, 'rolled_back');
+    assert.equal((await rollbackInMemOtpDurable(otpB.principalKey, otpB.issuanceId)).status, 'rolled_back');
+    assert.equal(verifySyncOtp(otpA).valid, true, 'Original delivered OTP A must remain valid after B and C fail');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = origUrl;
+    if (origKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = origKey;
+    if (origAdminUser === undefined) delete process.env.ADMIN_USERNAME;
+    else process.env.ADMIN_USERNAME = origAdminUser;
+    if (origIgUser === undefined) delete process.env.INSTAGRAM_USER_ID;
+    else process.env.INSTAGRAM_USER_ID = origIgUser;
+    clearTokenRevocationsForTesting();
+    resetSupabaseClientForTests();
+  }
+});

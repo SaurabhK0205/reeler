@@ -35,3 +35,42 @@ jobs:
 
       - name: Run Test Suites
         run: npm test
+
+  pg-integration:
+    name: PostgreSQL Concurrency & Durability Suite
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: reeler_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Install PostgreSQL Client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Run PostgreSQL Concurrency Integration Tests
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/reeler_test
+          REQUIRE_PG_TESTS: 'true'
+        run: node --experimental-strip-types tests/pgConcurrency.test.ts

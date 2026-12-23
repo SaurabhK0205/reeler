@@ -7,18 +7,16 @@ Inspired by Michael De Santa's line in GTA V (*"You forget a thousand things eve
 Reeler pairs an Instagram DM bot (`@er_reel_er`) with a private web vault ([reeler-staging.onrender.com](https://reeler-staging.onrender.com)). Share a Reel or Post to the bot, tell it when to remind you, and browse everything you have saved in one searchable place without giving up your Instagram password.
 
 ### Meta App Review Status
-Reeler is currently undergoing official Meta App Review for Instagram Messaging API permissions. As soon as public scopes are approved, live access opens for everyone.
+Reeler has completed official Meta App Review for Instagram Messaging API permissions (`pages_show_list`, `pages_manage_metadata`, `pages_messaging`, `instagram_manage_messages`, `instagram_basic`) and is **Live** for public Instagram users.
 
-In the meantime, feel free to explore the repository, run the server locally, or open an issue with suggestions and feedback.
-
-Note on early access: Meta currently delivers bot responses for select Instagram accounts outside the tester list. If `@er_reel_er` responds to your DM, you have early access; otherwise, full access unlocks once review finishes.
+Feel free to message `@er_reel_er` on Instagram, explore the repository, run the server locally, or open an issue with suggestions and feedback.
 
 ---
 
 ## How It Works
 
 ### 1. Instagram DM Bot (`@er_reel_er`)
-Built on Meta's official Messenger API for Instagram (`graph.facebook.com/v21.0/me/messages`). Every user's data is isolated per Instagram Scoped User ID (`instagram_sender_id`).
+Built on Meta's official Messenger API for Instagram (`graph.facebook.com/v27.0/me/messages`, **Meta App Review approved & Live**). Every user's data is isolated per Instagram Scoped User ID (`instagram_sender_id`).
 
 | DM Command | What It Does |
 |---|---|
@@ -113,7 +111,7 @@ A complete, self-contained SQL script is maintained in [`schema.sql`](schema.sql
 > **Repository Invariant**: Whenever a new migration is created or any change is made to the database schema, `schema.sql` MUST be updated in sync so local and self-hosted environments always match the latest schema.
 
 ### Incremental Migrations
-Alternatively, apply the migrations in [`supabase/migrations/`](supabase/migrations/) sequentially (`001_initial_schema.sql` through `016_saved_reels_sender_watch_order_index.sql`).
+Alternatively, apply the migrations in [`supabase/migrations/`](supabase/migrations/) sequentially (`001_initial_schema.sql` through `020_otp_history_and_deletion_tombstones.sql`).
 
 ### Configure `.env`
 Copy your Project API URL and `service_role` key into `.env`:
@@ -146,26 +144,18 @@ Endpoints exposed by the server:
 Reeler enforces a multi-tier automated quality gate to guarantee senior engineering standards, protect database parity, and eliminate AI slop:
 
 ### 1. Pre-Push Local Suite
-Run `npm test` before committing. All 24 test suites / 64 tests must pass cleanly.
+Run `npm test` before committing. All 9 test suites must pass cleanly.
 
-### 2. Gemini Principal Code Reviewer (`.github/workflows/ai-code-review.yml`)
-- Zero-dependency Node.js script (`scripts/gemini-pr-review.mjs`) executing on every PR event (`opened`, `reopened`, `ready_for_review`, `synchronize`).
-- **Dynamic Model Discovery**: Queries Google AI Studio's Model API (`https://generativelanguage.googleapis.com/v1beta/models`) to automatically detect active models (`gemini-flash-lite-latest`, `gemini-2.0-flash`, `gemini-2.5-flash`), with 15-second request timeouts and fallback resilience.
-- **Strict Invariant Audits**:
-  - `Anti-AI-slop`: Enforces direct, natural copy (<950 characters single-bubble limit) and rejects em-dashes or decorative punctuation.
-  - `Concurrency & CAS`: Verifies atomic Compare-And-Swap locks on all state transitions (reminders, choices).
-  - `Store Parity`: Asserts that `InMemoryStore` logic in tests is behaviorally identical to Supabase PostgREST queries in production.
-  - `Schema Parity`: Verifies that any database change in `supabase/migrations/` is synchronized in root `schema.sql`.
-
-### 3. NVIDIA Nemotron 3 Ultra 550B Deep Reasoning Auditor (`.github/workflows/ai-code-review.yml`)
-- High-capacity reasoning auditor (`scripts/nemotron-pr-review.mjs`) running on NVIDIA's OpenAI-compatible NIM endpoint (`https://integrate.api.nvidia.com/v1`).
+### 2. NVIDIA Nemotron 3 Ultra 550B Deep Reasoning Auditor (`.github/workflows/ai-code-review.yml`)
+- High-capacity reasoning auditor (`scripts/nemotron-pr-review.mjs`) running on same-repository, non-bot pull requests via NVIDIA's OpenAI-compatible NIM endpoint (`https://integrate.api.nvidia.com/v1`), with OpenRouter, Groq, and SambaNova fallbacks.
 - Leverages the **550-billion-parameter MoE architecture** (with 55B active parameters per token, Mamba-2 state space, and NVFP4 quantization) and native chain-of-thought reasoning tokens to detect:
   - Deep concurrency race conditions and non-atomic state updates.
   - Subtly breaking API signature changes and unintended default parameter behaviors.
   - Inconsistencies between test stores and live production database queries.
   - Meta 24-hour window compliance and fail-closed state machines.
+  - `Anti-AI-slop`, `Concurrency & CAS`, `Store Parity`, and `Schema Parity` invariants.
 
-### 4. Qodo PR-Agent (`.github/workflows/pr-agent.yml` & `.pr_agent.toml`)
+### 3. Qodo PR-Agent (`.github/workflows/pr-agent.yml` & `.pr_agent.toml`)
 - Open-source PR review and conversational review bot (`qodo-ai/pr-agent@main`).
 - Automatically analyzes code changes on pull request creation and responds to interactive PR commands in comments:
   - `/review`: Request an on-demand code review.

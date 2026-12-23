@@ -81,5 +81,5 @@ This document outlines the coding standards, architectural invariants, security 
 
 * **Test Suite**: Run tests with `npm test`. All 24 test suites across unit, integration, and security runners must pass with zero failures.
 * **Automated CI Gating**:
-  * Every pull request is audited by automated AI reviewers: Gemini Code Auditor, NVIDIA Nemotron 3 Ultra 550B, Qodo PR-Agent, and CodeRabbit.
+  * Every pull request is audited by automated AI reviewers: NVIDIA Nemotron 3 Ultra 550B, Sourcery, Qodo PR-Agent, and CodeRabbit.
   * CodeQL static analysis runs automatically on all PRs and pushes to `main` and `staging`. Zero open security alerts are maintained at all times.

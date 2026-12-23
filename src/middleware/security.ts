@@ -172,8 +172,8 @@ export function createRateLimiter(options: RateLimiterOptions): ManagedRateLimit
 const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
   "script-src 'self'",
-  "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob: https:",
+  "style-src 'self'",
+  "img-src 'self' data: blob: https://cdninstagram.com https://*.cdninstagram.com https://fbcdn.net https://*.fbcdn.net https://fbsbx.com https://*.fbsbx.com",
   "frame-src https://www.instagram.com https://instagram.com",
   "connect-src 'self'",
   "object-src 'none'",

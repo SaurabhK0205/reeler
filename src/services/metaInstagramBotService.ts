@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
-import { generateUserVaultKey, getAdminVaultKey, createOtp, isOtpActive, OtpCapacityError, isHostedOrProductionEnvironment } from './vaultAuthService.ts';
+import { buildMetaGraphUrl, getMetaGraphApiVersion } from '../config.ts';
+import { generateUserVaultKey, getAdminVaultKey, createOtpDurable, isOtpActiveDurable, OtpCapacityError, isHostedOrProductionEnvironment } from './vaultAuthService.ts';
 import { safeStringEqual } from '../middleware/security.ts';
 import { Repository, SenderReminderConflictError, SenderDeletionBarrierError } from '../db/repository.ts';
+import { isSupabaseConfigured } from '../db/client.ts';
 import { fetchReelMetadata } from './reelMetadataResolver.ts';
 import { parseDuration, formatTargetTime, isSameInstant } from '../utils/duration.ts';
 import { getTimeZoneSummary } from '../utils/timezone.ts';
@@ -33,19 +35,117 @@ import {
   format24HourWindowNotice,
 } from '../utils/reelMessages.ts';
 
-/**
- * Options for sending messages via Meta Graph API.
- */
-export interface SendDirectMessageOptions {
-  /**
-   * Optional message tag (e.g. 'HUMAN_AGENT' to message users up to 7 days after their last interaction).
-   */
-  tag?: 'HUMAN_AGENT';
-  /**
-   * If true (default), automatically attempts fallback with the HUMAN_AGENT tag
-   * when standard delivery fails due to the 24-hour messaging window having elapsed.
-   */
-  allowHumanAgentFallback?: boolean;
+export type DirectMessageErrorCategory =
+  | 'none'
+  | 'not_configured'
+  | 'window_expired'
+  | 'auth_failed'
+  | 'recipient_unavailable'
+  | 'rate_limited'
+  | 'transient'
+  | 'api_error';
+
+export interface DirectMessageDeliveryResult {
+  delivered: boolean;
+  errorCategory: DirectMessageErrorCategory;
+  retryable: boolean;
+  ambiguous?: boolean;
+  statusCode?: number;
+  graphCode?: number;
+  graphSubcode?: number;
+  messageId?: string;
+  errorMessage?: string;
+  graphApiVersion: string;
+}
+
+function redactSenderId(senderId: string): string {
+  const trimmed = String(senderId || '').trim();
+  if (!trimmed) return '(unknown)';
+  if (trimmed.length <= 6) return `***${trimmed.slice(-2)}`;
+  return `***${trimmed.slice(-4)}`;
+}
+
+export function classifyMetaGraphError(
+  statusCode: number,
+  errorData: unknown
+): {
+  errorCategory: DirectMessageErrorCategory;
+  retryable: boolean;
+  graphCode?: number;
+  graphSubcode?: number;
+  errorMessage?: string;
+} {
+  const errObj =
+    errorData && typeof errorData === 'object' && (errorData as Record<string, unknown>).error && typeof (errorData as Record<string, unknown>).error === 'object'
+      ? ((errorData as Record<string, unknown>).error as Record<string, unknown>)
+      : null;
+
+  const graphCode = typeof errObj?.code === 'number' ? errObj.code : undefined;
+  const graphSubcode = typeof errObj?.error_subcode === 'number' ? errObj.error_subcode : undefined;
+  const errorMessage = typeof errObj?.message === 'string' ? errObj.message : undefined;
+
+  if (isMetaMessagingWindowError(errorData)) {
+    return {
+      errorCategory: 'window_expired',
+      retryable: false,
+      graphCode,
+      graphSubcode,
+      errorMessage: errorMessage || '24-hour standard messaging window has expired',
+    };
+  }
+
+  if (statusCode === 429 || graphCode === 4 || graphCode === 17 || graphCode === 32 || graphCode === 613) {
+    return {
+      errorCategory: 'rate_limited',
+      retryable: true,
+      graphCode,
+      graphSubcode,
+      errorMessage: errorMessage || `Rate limited by Meta Graph API (HTTP ${statusCode})`,
+    };
+  }
+
+  if (statusCode === 401 || statusCode === 403 || graphCode === 190 || graphCode === 200 || graphCode === 10) {
+    return {
+      errorCategory: 'auth_failed',
+      retryable: false,
+      graphCode,
+      graphSubcode,
+      errorMessage: errorMessage || `Meta Graph API authentication/permission failure (HTTP ${statusCode})`,
+    };
+  }
+
+  if (
+    graphCode === 551 ||
+    graphSubcode === 2018109 ||
+    graphSubcode === 2018001 ||
+    (statusCode >= 400 && statusCode < 500 && typeof errorMessage === 'string' && /not available|cannot receive|recipient/i.test(errorMessage))
+  ) {
+    return {
+      errorCategory: 'recipient_unavailable',
+      retryable: false,
+      graphCode,
+      graphSubcode,
+      errorMessage: errorMessage || 'Recipient is unavailable or cannot receive messages',
+    };
+  }
+
+  if (statusCode >= 500 || graphCode === 1 || graphCode === 2) {
+    return {
+      errorCategory: 'transient',
+      retryable: true,
+      graphCode,
+      graphSubcode,
+      errorMessage: errorMessage || `Temporary Meta Graph API failure (HTTP ${statusCode})`,
+    };
+  }
+
+  return {
+    errorCategory: 'api_error',
+    retryable: false,
+    graphCode,
+    graphSubcode,
+    errorMessage: errorMessage || `Meta Graph API error (HTTP ${statusCode})`,
+  };
 }
 
 /**
@@ -167,6 +267,9 @@ interface WebhookDeliveryContext {
   isDeferredReply?: boolean;
   opId?: string;
   rawMid?: string;
+  activeWebhookEventId?: string;
+  activeClaimToken?: string;
+  skipCheckpoint?: boolean;
 }
 
 interface PendingWebhookReply {
@@ -672,12 +775,46 @@ export class MetaInstagramBotService {
     text: string,
     delivery?: WebhookDeliveryContext
   ): Promise<boolean> {
-    const ok = await this.sendDirectMessage(recipientId, text);
-    if (!ok && delivery) {
+    const hasCustomWrapper =
+      this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
+    if (hasCustomWrapper) {
+      try {
+        const ok = await this.sendDirectMessage(recipientId, text);
+        if (!ok && delivery) {
+          delivery.anyDeliveryFailed = true;
+          delivery.unsentMessages.push(text);
+        }
+        return ok;
+      } catch (err: any) {
+        console.error('[MetaIG] Custom sendDirectMessage wrapper threw:', err?.message || err);
+        if (delivery) {
+          delivery.anyDeliveryFailed = true;
+          delivery.unsentMessages.push(text);
+        }
+        return false;
+      }
+    }
+
+    const result = await this.sendDirectMessageWithResult(recipientId, text);
+    if (!result.delivered && delivery) {
+      if (result.ambiguous) {
+        console.warn(
+          JSON.stringify({
+            level: 'warn',
+            component: 'meta_webhook_reply',
+            event: 'webhook_reply_ambiguous',
+            recipient: redactSenderId(recipientId),
+            opId: delivery.opId,
+            errorCategory: result.errorCategory,
+          })
+        );
+        // Do not enqueue ambiguous replies for automatic retry to prevent duplicate DMs.
+        return false;
+      }
       delivery.anyDeliveryFailed = true;
       delivery.unsentMessages.push(text);
     }
-    return ok;
+    return result.delivered;
   }
 
   /**
@@ -711,86 +848,144 @@ export class MetaInstagramBotService {
   }
 
   /**
-   * Sends a message to a user via Meta Graph API (automatically splits into safe chunks <= 950 chars).
-   * Supports HUMAN_AGENT tag and automatic fallback when the standard 24-hour messaging window has elapsed.
-   * @param {string} recipientId - The Instagram-scoped ID of the message recipient.
-   * @param {string} text - Message text to send.
-   * @param {SendDirectMessageOptions} [options] - Optional messaging configuration including tags and fallback behavior.
-   * @returns {Promise<boolean>} Resolves to true if all message chunks were delivered successfully.
+   * Sends a Direct Message via Meta Graph API using only the standard 24-hour messaging window
+   * and returns structured delivery/error classification.
+   * Automated replies and scheduled reminders must never attach a HUMAN_AGENT tag.
    */
-  async sendDirectMessage(recipientId: string, text: string, options?: SendDirectMessageOptions): Promise<boolean> {
+  async sendDirectMessageWithResult(recipientId: string, text: string): Promise<DirectMessageDeliveryResult> {
+    const graphApiVersion = getMetaGraphApiVersion();
     if (!this.accessToken) {
       console.warn('[MetaIG] No META_PAGE_ACCESS_TOKEN configured. Cannot send DM reply.');
-      return false;
+      return {
+        delivered: false,
+        errorCategory: 'not_configured',
+        retryable: false,
+        errorMessage: 'META_PAGE_ACCESS_TOKEN is not configured',
+        graphApiVersion,
+      };
     }
 
     const chunks = this.splitMessageIntoChunks(text, 950);
-    let allSuccess = true;
-    const initialTag = options?.tag;
-    const allowFallback = options?.allowHumanAgentFallback !== false;
+    const url = buildMetaGraphUrl('me/messages', graphApiVersion);
+    let lastMessageId: string | undefined;
 
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i];
       try {
-        const url = 'https://graph.facebook.com/v21.0/me/messages';
-        const authHeaders = {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.accessToken}`,
-        };
-        const basePayload: Record<string, unknown> = {
-          recipient: { id: recipientId },
-          message: { text: chunk },
-        };
-        if (initialTag) {
-          basePayload.tag = initialTag;
-        }
-
-        let res = await fetch(url, {
+        const res = await fetch(url, {
           method: 'POST',
-          headers: authHeaders,
-          body: JSON.stringify(basePayload),
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.accessToken}`,
+          },
+          body: JSON.stringify({
+            recipient: { id: recipientId },
+            message: { text: chunk },
+          }),
           signal: AbortSignal.timeout(10000),
         });
 
-        let data = (await res.json()) as any;
-
-        // If standard delivery failed because the 24h window closed, attempt fallback with HUMAN_AGENT tag
-        if (!res.ok && !initialTag && allowFallback && isMetaMessagingWindowError(data)) {
-          console.warn('[MetaIG] 24-hour messaging window closed. Attempting fallback with HUMAN_AGENT tag...');
-          const fallbackPayload = {
-            recipient: { id: recipientId },
-            message: { text: chunk },
-            tag: 'HUMAN_AGENT',
-          };
-          res = await fetch(url, {
-            method: 'POST',
-            headers: authHeaders,
-            body: JSON.stringify(fallbackPayload),
-            signal: AbortSignal.timeout(10000),
-          });
-          data = (await res.json()) as any;
-          if (res.ok) {
-            console.log('[MetaIG] DM delivered via HUMAN_AGENT tag');
-          } else {
-            console.error(
-              '[MetaIG] HUMAN_AGENT tag fallback failed (requires Meta App Review approval for the Human Agent feature)'
-            );
-          }
-        }
+        const data = (await res.json().catch(() => null)) as Record<string, any> | null;
 
         if (!res.ok) {
-          console.error('[MetaIG] Failed to send DM (status %d)', res.status);
-          allSuccess = false;
-          // Stop sending subsequent chunks on failure to avoid out-of-order partial messages
-          break;
-        } else {
-          console.log('[MetaIG] DM sent successfully');
+          const classified = classifyMetaGraphError(res.status, data);
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              component: 'meta_graph_api',
+              event: 'dm_send_failed',
+              recipient: redactSenderId(recipientId),
+              graphApiVersion,
+              statusCode: res.status,
+              errorCategory: classified.errorCategory,
+              graphCode: classified.graphCode,
+              graphSubcode: classified.graphSubcode,
+              retryable: classified.retryable,
+            })
+          );
+          return {
+            delivered: false,
+            errorCategory: classified.errorCategory,
+            retryable: classified.retryable,
+            statusCode: res.status,
+            graphCode: classified.graphCode,
+            graphSubcode: classified.graphSubcode,
+            errorMessage: classified.errorMessage,
+            graphApiVersion,
+          };
         }
+
+        if (!data || typeof data !== 'object' || data.error) {
+          const classified = classifyMetaGraphError(res.status, data);
+          const category = data?.error ? classified.errorCategory : 'api_error';
+          const retryable = data?.error ? classified.retryable : false;
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              component: 'meta_graph_api',
+              event: 'dm_send_unexpected_payload',
+              recipient: redactSenderId(recipientId),
+              graphApiVersion,
+              statusCode: res.status,
+              errorCategory: category,
+            })
+          );
+          return {
+            delivered: false,
+            errorCategory: category,
+            retryable,
+            statusCode: res.status,
+            graphCode: classified.graphCode,
+            graphSubcode: classified.graphSubcode,
+            errorMessage: classified.errorMessage || 'Unexpected or malformed response from Meta Graph API',
+            graphApiVersion,
+          };
+        }
+
+        if (typeof data.message_id !== 'string' || !data.message_id.trim()) {
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              component: 'meta_graph_api',
+              event: 'dm_send_missing_message_id',
+              recipient: redactSenderId(recipientId),
+              graphApiVersion,
+              statusCode: res.status,
+            })
+          );
+          return {
+            delivered: false,
+            errorCategory: 'api_error',
+            retryable: false,
+            statusCode: res.status,
+            errorMessage: 'Meta Graph API response missing message_id',
+            graphApiVersion,
+          };
+        }
+
+        lastMessageId = data.message_id.trim();
       } catch (e: any) {
-        console.error('[MetaIG] Error calling Meta messages API:', e.message);
-        allSuccess = false;
-        // Stop sending on network or timeout exceptions
-        break;
+        const isTimeout = e?.name === 'TimeoutError' || e?.name === 'AbortError';
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            component: 'meta_graph_api',
+            event: 'dm_send_exception',
+            recipient: redactSenderId(recipientId),
+            graphApiVersion,
+            errorCategory: 'transient',
+            ambiguous: isTimeout,
+            errorMessage: e?.message || String(e),
+          })
+        );
+        return {
+          delivered: false,
+          errorCategory: 'transient',
+          retryable: true,
+          ambiguous: isTimeout,
+          errorMessage: e?.message || String(e),
+          graphApiVersion,
+        };
       }
 
       // Apply inter-chunk delay only between consecutive chunks, never after the final chunk
@@ -799,7 +994,21 @@ export class MetaInstagramBotService {
       }
     }
 
-    return allSuccess;
+    return {
+      delivered: true,
+      errorCategory: 'none',
+      retryable: false,
+      messageId: lastMessageId,
+      graphApiVersion,
+    };
+  }
+
+  /**
+   * Sends a Direct Message via Meta Graph API (boolean compatibility wrapper).
+   */
+  async sendDirectMessage(recipientId: string, text: string): Promise<boolean> {
+    const result = await this.sendDirectMessageWithResult(recipientId, text);
+    return result.delivered;
   }
 
   /**
@@ -903,8 +1112,13 @@ export class MetaInstagramBotService {
   async resolveMediaPermalinkFromId(mediaId: string): Promise<string | null> {
     if (!this.accessToken || !mediaId) return null;
     try {
-      const url = `https://graph.facebook.com/v21.0/${encodeURIComponent(mediaId)}?fields=permalink,shortcode&access_token=${encodeURIComponent(this.accessToken)}`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(4000) });
+      const url = buildMetaGraphUrl(`${encodeURIComponent(mediaId)}?fields=permalink,shortcode`);
+      const res = await fetch(url, {
+        headers: {
+          Authorization: `Bearer ${this.accessToken}`,
+        },
+        signal: AbortSignal.timeout(4000),
+      });
       if (!res.ok) return null;
       const data = (await res.json()) as any;
       if (typeof data?.permalink === 'string' && data.permalink.trim()) {
@@ -932,7 +1146,14 @@ export class MetaInstagramBotService {
     sourceLabel: 'messaging' | 'change' | 'deferred_share_prompt_retry',
     attempt: number = 0,
     existingOpId?: string,
-    retryState: WebhookRetryState = {}
+    retryState: WebhookRetryState = {},
+    options?: {
+      persistInInboxMode?: boolean;
+      fallbackOpId?: string;
+      activeWebhookEventId?: string;
+      activeClaimToken?: string;
+      eventCreatedAt?: string;
+    }
   ): Promise<void> {
     let reelUrl: string | null = null;
     let attachmentType: string | null = null;
@@ -1016,7 +1237,11 @@ export class MetaInstagramBotService {
     const combinedText = reelUrl ? `${reelUrl} ${text}`.trim() : text;
     // Use Meta's mid when supplied; for mid-less events, assign a unique per-received-event opId
     // so internal retries still retain an isolated mutation and pending-reply checkpoint.
-    const opId = existingOpId || this.normalizeWebhookMid(rawMid) || `event_${crypto.randomUUID()}`;
+    const opId =
+      existingOpId ||
+      this.normalizeWebhookMid(rawMid) ||
+      options?.fallbackOpId ||
+      `event_${crypto.randomUUID()}`;
 
     if (!combinedText && !hasShareAttachment && !this.pendingRepliesByMid.has(opId)) return;
     if (!this.claimWebhookMid(opId)) {
@@ -1024,15 +1249,36 @@ export class MetaInstagramBotService {
     }
 
     let shouldScheduleRetry = false;
+    let deferredFailureError: Error | null = null;
+    const persistInInboxMode = Boolean(options?.persistInInboxMode);
+    const opStartDeletionGen = Repository.getSenderDeletionGeneration(senderId);
 
     try {
-      // If a prior attempt already committed state and only failed sending reply DM(s),
-      // retry only the remaining unsent DM(s) without repeating the mutation.
-      const pending = this.pendingRepliesByMid.get(opId);
+      // Load durable business-operation checkpoint (survives restarts and multi-instance claims)
+      const durableCheckpoint = persistInInboxMode
+        ? await Repository.getWebhookOperationCheckpoint(opId)
+        : await Repository.getWebhookOperationCheckpoint(opId).catch(() => null);
+
+      // Hydrate pending reply context from durable checkpoint if process-local map lacks it
+      let pending = this.pendingRepliesByMid.get(opId);
+      if (
+        !pending &&
+        durableCheckpoint?.pending_replies &&
+        durableCheckpoint.reply_expires_at &&
+        Date.parse(durableCheckpoint.reply_expires_at) > Date.now()
+      ) {
+        pending = {
+          ...durableCheckpoint.pending_replies,
+          expiresAt: Date.parse(durableCheckpoint.reply_expires_at),
+        };
+        this.pendingRepliesByMid.set(opId, pending);
+      }
+
       if (pending && pending.expiresAt > Date.now()) {
-        if (pending.otpCode && !isOtpActive(pending.otpCode)) {
+        if (pending.otpCode && !(await isOtpActiveDurable(pending.otpCode))) {
           // A newer login code superseded (or already consumed/expired) this OTP; discard stale reply.
           this.markWebhookMidCompleted(opId);
+          await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
           return;
         }
         if (pending.targetReelId) {
@@ -1049,6 +1295,7 @@ export class MetaInstagramBotService {
           ) {
             // Choice already settled, deadline expired, status superseded, or item cancelled/watched; discard stale prompt replay.
             this.markWebhookMidCompleted(opId);
+            await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
             return;
           }
         }
@@ -1059,98 +1306,227 @@ export class MetaInstagramBotService {
             remaining.push(msg);
             continue;
           }
-          const ok = await this.sendDirectMessage(pending.recipientId, msg);
-          if (!ok) {
-            failed = true;
-            remaining.push(msg);
+          const hasCustomWrapper =
+            this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
+          if (hasCustomWrapper) {
+            let ok = false;
+            try {
+              ok = await this.sendDirectMessage(pending.recipientId, msg);
+            } catch {
+              ok = false;
+            }
+            if (!ok) {
+              failed = true;
+              remaining.push(msg);
+            }
+          } else {
+            const result = await this.sendDirectMessageWithResult(pending.recipientId, msg);
+            if (!result.delivered && !result.ambiguous) {
+              failed = true;
+              remaining.push(msg);
+            }
           }
         }
         if (!failed) {
           this.markWebhookMidCompleted(opId);
-        } else {
-          this.recordPendingWebhookReplies(
-            opId,
-            pending.recipientId,
-            remaining,
-            pending.otpCode,
-            pending.targetReelId,
-            pending.expectedAwaitingUntil,
-            pending.isStatusReply,
-            pending.expectedNextReminderAt
-          );
-          shouldScheduleRetry = true;
+          if (persistInInboxMode) {
+            await Repository.clearWebhookOperationPendingReplies(opId);
+          } else {
+            await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
+          }
+          return;
         }
-        return;
-      }
-      if (pending) {
-        this.pendingRepliesByMid.delete(opId);
-      }
-      // If the mutation already committed within Meta's 24h redelivery window (even after pending
-      // reply text expired), never re-execute the command and risk repeating a stateful mutation.
-      if (this.hasCommittedWebhookMutation(opId)) {
-        const isDeferredPending = this.pendingSharePrompts.get(senderId)?.opId === opId;
-        if (!isDeferredPending) {
-          this.markWebhookMidCompleted(opId);
+        const pendingPayload = {
+          recipientId: pending.recipientId,
+          messages: remaining,
+          otpCode: pending.otpCode,
+          targetReelId: pending.targetReelId,
+          expectedAwaitingUntil: pending.expectedAwaitingUntil,
+          isStatusReply: pending.isStatusReply,
+          expectedNextReminderAt: pending.expectedNextReminderAt,
+        };
+        this.recordPendingWebhookReplies(
+          opId,
+          pending.recipientId,
+          remaining,
+          pending.otpCode,
+          pending.targetReelId,
+          pending.expectedAwaitingUntil,
+          pending.isStatusReply,
+          pending.expectedNextReminderAt
+        );
+        if (!pending.otpCode) {
+          if (persistInInboxMode) {
+            await Repository.saveWebhookOperationPendingReplies(
+              opId,
+              senderId,
+              pendingPayload,
+              15 * 60 * 1000,
+              opStartDeletionGen
+            );
+          } else {
+            await Repository.saveWebhookOperationPendingReplies(
+              opId,
+              senderId,
+              pendingPayload,
+              15 * 60 * 1000,
+              opStartDeletionGen
+            ).catch(() => {});
+          }
         }
-        return;
-      }
-
-      const delivery: WebhookDeliveryContext = {
-        stateMutated: false,
-        anyDeliveryFailed: false,
-        unsentMessages: [],
-        retryState,
-        attempt,
-        opId,
-        rawMid: this.normalizeWebhookMid(rawMid) ?? undefined,
-      };
-
-      await this.processIncomingText(
-        senderId,
-        combinedText,
-        attachmentType,
-        attachmentTitle,
-        delivery,
-        hasShareAttachment,
-        attachmentThumbnailUrl
-      );
-
-      if (delivery.stateMutated) {
-        this.markWebhookMutationCommitted(opId);
-      }
-
-      if (!delivery.anyDeliveryFailed) {
-        if (!delivery.isDeferredReply) {
-          this.markWebhookMidCompleted(opId);
-        }
+        shouldScheduleRetry = true;
+        deferredFailureError = new Error(`Pending webhook reply delivery failed for ${opId}`);
+        // Do NOT return early here when failed: let control fall through to throw deferredFailureError in inbox mode
       } else {
-        if (delivery.stateMutated && delivery.unsentMessages.length > 0) {
-          const isStatusReply = Boolean(
-            delivery.retryState.expectedNextReminderAt ||
-            delivery.retryState.pinnedDurationUpdatesReshare
-          );
-          this.recordPendingWebhookReplies(
+        if (pending) {
+          this.pendingRepliesByMid.delete(opId);
+        }
+        // If the mutation already committed within Meta's 24h redelivery window (even after pending
+        // reply text expired or across restarts), never re-execute the command and risk repeating a stateful mutation.
+        if (this.hasCommittedWebhookMutation(opId) || durableCheckpoint?.state_mutated) {
+          const isDeferredPending = this.pendingSharePrompts.get(senderId)?.opId === opId;
+          if (!isDeferredPending) {
+            this.markWebhookMidCompleted(opId);
+          }
+          return;
+        }
+
+        const delivery: WebhookDeliveryContext = {
+          stateMutated: false,
+          anyDeliveryFailed: false,
+          unsentMessages: [],
+          retryState,
+          attempt,
+          opId,
+          rawMid: this.normalizeWebhookMid(rawMid) ?? undefined,
+          activeWebhookEventId: options?.activeWebhookEventId,
+          activeClaimToken: options?.activeClaimToken,
+        };
+
+        if (persistInInboxMode) {
+          const { allowed, alreadyMutated } = await Repository.beginWebhookOperation(
             opId,
             senderId,
-            delivery.unsentMessages,
-            delivery.issuedOtpCode,
-            delivery.retryState.pinnedDurationTargetReel?.id,
-            isStatusReply ? null : delivery.retryState.expectedAwaitingReminderChoiceUntil,
-            isStatusReply,
-            delivery.retryState.expectedNextReminderAt
+            opStartDeletionGen,
+            options?.eventCreatedAt
           );
+          if (!allowed) {
+            this.markWebhookMidCompleted(opId);
+            return;
+          }
+          if (alreadyMutated) {
+            this.markWebhookMutationCommitted(opId);
+            this.markWebhookMidCompleted(opId);
+            return;
+          }
         }
-        // The route already returned 200 EVENT_RECEIVED before dispatch, so Meta will not redeliver
-        // this event; schedule a bounded internal retry preserving the opId and mutation checkpoint.
-        shouldScheduleRetry = true;
+
+        await this.processIncomingText(
+          senderId,
+          combinedText,
+          attachmentType,
+          attachmentTitle,
+          delivery,
+          hasShareAttachment,
+          attachmentThumbnailUrl
+        );
+
+        const deletedDuringOp =
+          delivery.skipCheckpoint ||
+          Repository.isSenderDeletionActive(senderId) ||
+          Repository.getSenderDeletionGeneration(senderId) !== opStartDeletionGen;
+
+        // Never persist plaintext OTPs or post-deletion checkpoints in webhook_operation_checkpoints
+        if (delivery.stateMutated && !delivery.issuedOtpCode && !deletedDuringOp) {
+          this.markWebhookMutationCommitted(opId);
+          if (persistInInboxMode) {
+            await Repository.markWebhookOperationMutationCommitted(
+              opId,
+              senderId,
+              opStartDeletionGen,
+              options?.eventCreatedAt
+            );
+          } else {
+            await Repository.markWebhookOperationMutationCommitted(
+              opId,
+              senderId,
+              opStartDeletionGen,
+              options?.eventCreatedAt
+            ).catch(() => {});
+          }
+        }
+
+        if (!delivery.anyDeliveryFailed) {
+          if (!delivery.isDeferredReply) {
+            this.markWebhookMidCompleted(opId);
+            if (!deletedDuringOp) {
+              if (persistInInboxMode) {
+                await Repository.clearWebhookOperationPendingReplies(opId);
+              } else {
+                await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
+              }
+            }
+          }
+        } else {
+          if (delivery.stateMutated && delivery.unsentMessages.length > 0 && !deletedDuringOp) {
+            const isStatusReply = Boolean(
+              delivery.retryState.expectedNextReminderAt ||
+              delivery.retryState.pinnedDurationUpdatesReshare
+            );
+            const pendingPayload = {
+              recipientId: senderId,
+              messages: delivery.unsentMessages,
+              targetReelId: delivery.retryState.pinnedDurationTargetReel?.id,
+              expectedAwaitingUntil: isStatusReply ? null : delivery.retryState.expectedAwaitingReminderChoiceUntil,
+              isStatusReply,
+              expectedNextReminderAt: delivery.retryState.expectedNextReminderAt,
+            };
+            this.recordPendingWebhookReplies(
+              opId,
+              senderId,
+              delivery.unsentMessages,
+              delivery.issuedOtpCode,
+              delivery.retryState.pinnedDurationTargetReel?.id,
+              isStatusReply ? null : delivery.retryState.expectedAwaitingReminderChoiceUntil,
+              isStatusReply,
+              delivery.retryState.expectedNextReminderAt
+            );
+            if (!delivery.issuedOtpCode) {
+              if (persistInInboxMode) {
+                await Repository.saveWebhookOperationPendingReplies(
+                  opId,
+                  senderId,
+                  pendingPayload,
+                  15 * 60 * 1000,
+                  opStartDeletionGen,
+                  options?.eventCreatedAt
+                );
+              } else {
+                await Repository.saveWebhookOperationPendingReplies(
+                  opId,
+                  senderId,
+                  pendingPayload,
+                  15 * 60 * 1000,
+                  opStartDeletionGen,
+                  options?.eventCreatedAt
+                ).catch(() => {});
+              }
+            }
+          }
+          // The route already returned 200 EVENT_RECEIVED before dispatch, so Meta will not redeliver
+          // this event; schedule a bounded internal retry preserving the opId and mutation checkpoint.
+          shouldScheduleRetry = true;
+          deferredFailureError = new Error(`Webhook reply delivery failed for operation ${opId}`);
+        }
       }
-    } catch (error) {
+    } catch (error: any) {
       console.error('[MetaIG] Failed to process %s event for sender %s:', sourceLabel, senderId, error);
       // The route already sent 200 before dispatch; schedule a bounded internal retry after releasing claim.
       shouldScheduleRetry = true;
+      deferredFailureError = error instanceof Error ? error : new Error(String(error));
     } finally {
       this.inFlightMessageIds.delete(opId);
-      if (shouldScheduleRetry) {
+      if (shouldScheduleRetry && !persistInInboxMode) {
         this.scheduleWebhookRetry(opId, attempt, () =>
           this.dispatchWebhookMessage(
             senderId,
@@ -1165,12 +1541,312 @@ export class MetaInstagramBotService {
         );
       }
     }
+
+    if (shouldScheduleRetry && persistInInboxMode) {
+      throw deferredFailureError || new Error(`Webhook processing requires durable retry for ${opId}`);
+    }
+  }
+
+  private lastInboxCleanupAt = 0;
+  private isDrainingInbox = false;
+
+  /**
+   * Validates incoming webhook structure and derives a stable deduplication key.
+   */
+  extractWebhookInboxMetadata(body: unknown): {
+    valid: boolean;
+    reason?: string;
+    objectType?: string;
+    senderId?: string | null;
+    messageId?: string | null;
+    eventKey?: string;
+  } {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return { valid: false, reason: 'Webhook payload must be a JSON object' };
+    }
+    const obj = body as Record<string, any>;
+    if (obj.object !== 'instagram' && obj.object !== 'page') {
+      return { valid: false, reason: `Unsupported webhook object: ${String(obj.object || 'missing')}` };
+    }
+    if (!Array.isArray(obj.entry)) {
+      return { valid: false, reason: 'Webhook payload entry must be an array' };
+    }
+
+    const mids: string[] = [];
+    let firstSenderId: string | null = null;
+
+    for (const entry of obj.entry) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (Array.isArray(entry.messaging)) {
+        for (const evt of entry.messaging) {
+          if (!evt || typeof evt !== 'object') continue;
+          if (!firstSenderId && typeof evt.sender?.id === 'string' && !evt.message?.is_echo) {
+            firstSenderId = evt.sender.id;
+          }
+          const mid = evt.message?.mid ?? evt.postback?.mid;
+          if (typeof mid === 'string' && mid.trim()) {
+            mids.push(mid.trim());
+          }
+        }
+      }
+      if (Array.isArray(entry.changes)) {
+        for (const ch of entry.changes) {
+          const val = ch?.value;
+          if (!val || typeof val !== 'object') continue;
+          if (!firstSenderId && typeof val.sender?.id === 'string' && !val.message?.is_echo) {
+            firstSenderId = val.sender.id;
+          }
+          const mid = val.message?.mid ?? val.postback?.mid;
+          if (typeof mid === 'string' && mid.trim()) {
+            mids.push(mid.trim());
+          }
+        }
+      }
+    }
+
+    const uniqueMids = Array.from(new Set(mids)).sort();
+    const eventKey =
+      uniqueMids.length > 0
+        ? `mid:${uniqueMids.join(',')}`
+        : `sha256:${crypto.createHash('sha256').update(JSON.stringify(obj)).digest('hex')}`;
+
+    return {
+      valid: true,
+      objectType: obj.object,
+      senderId: firstSenderId,
+      messageId: uniqueMids[0] ?? null,
+      eventKey,
+    };
+  }
+
+  /**
+   * Splits a verified Meta webhook envelope into deterministic per-event / per-sender records
+   * so sender-scoped deletion never leaks across unrelated senders in the same envelope.
+   */
+  splitWebhookEnvelope(body: unknown): {
+    valid: boolean;
+    reason?: string;
+    events: Array<{
+      eventKey: string;
+      objectType: string;
+      senderId: string | null;
+      messageId: string | null;
+      payload: unknown;
+    }>;
+  } {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return { valid: false, reason: 'Webhook payload must be a JSON object', events: [] };
+    }
+    const obj = body as Record<string, any>;
+    if (obj.object !== 'instagram' && obj.object !== 'page') {
+      return { valid: false, reason: `Unsupported webhook object: ${String(obj.object || 'missing')}`, events: [] };
+    }
+    if (!Array.isArray(obj.entry)) {
+      return { valid: false, reason: 'Webhook payload entry must be an array', events: [] };
+    }
+
+    const events: Array<{
+      eventKey: string;
+      objectType: string;
+      senderId: string | null;
+      messageId: string | null;
+      payload: unknown;
+    }> = [];
+
+    for (let entryIdx = 0; entryIdx < obj.entry.length; entryIdx++) {
+      const entry = obj.entry[entryIdx];
+      if (!entry || typeof entry !== 'object') continue;
+      const entryBase: Record<string, unknown> = {};
+      if (entry.id !== undefined) entryBase.id = entry.id;
+      if (entry.time !== undefined) entryBase.time = entry.time;
+
+      if (Array.isArray(entry.messaging)) {
+        for (let msgIdx = 0; msgIdx < entry.messaging.length; msgIdx++) {
+          const evt = entry.messaging[msgIdx];
+          if (!evt || typeof evt !== 'object') continue;
+          const senderId = typeof evt.sender?.id === 'string' && evt.sender.id.trim() ? evt.sender.id.trim() : null;
+          const rawMid = evt.message?.mid ?? evt.postback?.mid;
+          const mid = typeof rawMid === 'string' && rawMid.trim() ? rawMid.trim() : null;
+          const singlePayload = { object: obj.object, entry: [{ ...entryBase, messaging: [evt] }] };
+          const eventKey = mid
+            ? `mid:${mid}`
+            : `sha256:${crypto.createHash('sha256').update(JSON.stringify({ entryIdx, channel: 'm', msgIdx, singlePayload })).digest('hex')}`;
+          events.push({ eventKey, objectType: obj.object, senderId, messageId: mid, payload: singlePayload });
+        }
+      }
+
+      if (Array.isArray(entry.changes)) {
+        for (let chIdx = 0; chIdx < entry.changes.length; chIdx++) {
+          const ch = entry.changes[chIdx];
+          if (!ch || typeof ch !== 'object') continue;
+          const val = ch?.value;
+          const senderId =
+            val && typeof val === 'object' && typeof val.sender?.id === 'string' && val.sender.id.trim()
+              ? val.sender.id.trim()
+              : null;
+          const rawMid = val && typeof val === 'object' ? (val.message?.mid ?? val.postback?.mid) : undefined;
+          const mid = typeof rawMid === 'string' && rawMid.trim() ? rawMid.trim() : null;
+          const singlePayload = { object: obj.object, entry: [{ ...entryBase, changes: [ch] }] };
+          const eventKey = mid
+            ? `mid:${mid}`
+            : `sha256:${crypto.createHash('sha256').update(JSON.stringify({ entryIdx, channel: 'c', chIdx, singlePayload })).digest('hex')}`;
+          events.push({ eventKey, objectType: obj.object, senderId, messageId: mid, payload: singlePayload });
+        }
+      }
+    }
+
+    if (events.length === 0) {
+      const eventKey = `sha256:${crypto.createHash('sha256').update(JSON.stringify(obj)).digest('hex')}`;
+      events.push({ eventKey, objectType: obj.object, senderId: null, messageId: null, payload: obj });
+    }
+
+    return { valid: true, events };
+  }
+
+  /**
+   * Validates and durably persists an incoming Meta webhook envelope as isolated per-sender/per-event
+   * rows before returning HTTP 200.
+   */
+  async ingestAndPersistWebhook(body: unknown): Promise<{
+    valid: boolean;
+    reason?: string;
+    inserted?: boolean;
+    eventId?: string;
+    eventKey?: string;
+    persistedCount?: number;
+  }> {
+    const split = this.splitWebhookEnvelope(body);
+    if (!split.valid) {
+      return { valid: false, reason: split.reason || 'Malformed webhook payload' };
+    }
+
+    if (isHostedOrProductionEnvironment() && !isSupabaseConfigured()) {
+      throw new Error('Cannot durably persist webhook event in hosted/production environment without Supabase configured');
+    }
+
+    let anyInserted = false;
+    let firstId: string | undefined;
+    let firstKey: string | undefined;
+
+    const batchResults = await Repository.enqueueWebhookEventsBatch(split.events);
+    for (const { inserted, record } of batchResults) {
+      if (!firstId) firstId = record.id;
+      if (!firstKey) firstKey = record.event_key;
+      if (inserted) anyInserted = true;
+
+      console.log(
+        JSON.stringify({
+          level: 'info',
+          component: 'meta_webhook_inbox',
+          event: inserted ? 'webhook_persisted' : 'webhook_duplicate_ignored',
+          eventId: record.id,
+          eventKey: record.event_key,
+          objectType: record.object_type,
+          sender: record.sender_id ? redactSenderId(record.sender_id) : null,
+        })
+      );
+    }
+
+    return {
+      valid: true,
+      inserted: anyInserted,
+      eventId: firstId,
+      eventKey: firstKey,
+      persistedCount: split.events.length,
+    };
+  }
+
+  /**
+   * Drains pending/recoverable webhook events from durable storage and updates processing outcomes.
+   */
+  async drainWebhookInbox(limit = 10): Promise<{ processed: number; failed: number }> {
+    if (this.isDrainingInbox) return { processed: 0, failed: 0 };
+    this.isDrainingInbox = true;
+    let processed = 0;
+    let failed = 0;
+
+    try {
+      for (let processedCount = 0; processedCount < limit; processedCount++) {
+        const events = await Repository.claimPendingWebhookEvents(1, 120);
+        const evt = events[0];
+        if (!evt || !evt.claim_token) break;
+        const startMs = Date.now();
+        try {
+          await this.handleWebhookPayload(evt.payload, {
+            throwOnRetryableFailure: true,
+            fallbackOpIdPrefix: `inbox:${evt.id}`,
+            activeWebhookEventId: evt.id,
+            activeClaimToken: evt.claim_token,
+            eventCreatedAt: evt.created_at,
+          });
+          await Repository.markWebhookEventProcessed(evt.id, evt.claim_token);
+          processed++;
+          console.log(
+            JSON.stringify({
+              level: 'info',
+              component: 'meta_webhook_inbox',
+              event: 'webhook_processed',
+              eventId: evt.id,
+              objectType: evt.object_type,
+              sender: evt.sender_id ? redactSenderId(evt.sender_id) : null,
+              attempt: evt.attempts,
+              durationMs: Date.now() - startMs,
+            })
+          );
+        } catch (err: any) {
+          failed++;
+          const outcome = await Repository.markWebhookEventFailed(
+            evt.id,
+            evt.claim_token,
+            err?.message || String(err)
+          ).catch(() => 'not_owner' as const);
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              component: 'meta_webhook_inbox',
+              event: 'webhook_processing_failed',
+              eventId: evt.id,
+              objectType: evt.object_type,
+              sender: evt.sender_id ? redactSenderId(evt.sender_id) : null,
+              attempt: evt.attempts,
+              outcome,
+              errorMessage: err?.message || String(err),
+              durationMs: Date.now() - startMs,
+            })
+          );
+        }
+      }
+
+      // Periodically prune processed/dead-letter records older than 7 days
+      if (Date.now() - this.lastInboxCleanupAt > 60 * 60 * 1000) {
+        this.lastInboxCleanupAt = Date.now();
+        await Repository.cleanupProcessedWebhookEvents().catch(() => {});
+      }
+    } finally {
+      this.isDrainingInbox = false;
+    }
+
+    return { processed, failed };
   }
 
   /**
    * Handles incoming webhook event payload from Meta Graph API
    */
-  async handleWebhookPayload(body: any): Promise<void> {
+  async handleWebhookPayload(
+    body: any,
+    options?: {
+      throwOnRetryableFailure?: boolean;
+      fallbackOpIdPrefix?: string;
+      activeWebhookEventId?: string;
+      activeClaimToken?: string;
+      eventCreatedAt?: string;
+    }
+  ): Promise<void> {
+    const persistInInboxMode = Boolean(options?.throwOnRetryableFailure);
+    const fallbackPrefix = options?.fallbackOpIdPrefix;
+    const activeWebhookEventId = options?.activeWebhookEventId;
+    const activeClaimToken = options?.activeClaimToken;
+    const eventCreatedAt = options?.eventCreatedAt;
     if (isHostedOrProductionEnvironment()) {
       const entryCount = Array.isArray(body?.entry) ? body.entry.length : 0;
       console.log(`[MetaIG] Webhook received event object="${body?.object || 'unknown'}" entries=${entryCount}`);
@@ -1178,12 +1854,38 @@ export class MetaInstagramBotService {
       console.log('[MetaIG] Webhook received body:', JSON.stringify(body, null, 2));
     }
 
+    // Retry path for scrubbed "delete my data" confirmation DM (retains zero personal payload)
+    if (body?._reeler_deletion_confirm?.recipientId && (!Array.isArray(body.entry) || body.entry.length === 0)) {
+      const recipientId = String(body._reeler_deletion_confirm.recipientId);
+      const confirmText =
+        `🗑️ Your data deletion request has been processed.\n\n` +
+        `Permanently removed your saved item(s) and cleared your user records from our systems.`;
+      const hasCustomWrapper = this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
+      let ok: boolean;
+      if (hasCustomWrapper) {
+        try {
+          ok = await this.sendDirectMessage(recipientId, confirmText);
+        } catch {
+          ok = false;
+        }
+      } else {
+        const result = await this.sendDirectMessageWithResult(recipientId, confirmText);
+        ok = Boolean(result.delivered || result.ambiguous);
+      }
+      if (!ok && persistInInboxMode) {
+        throw new Error(`Deletion confirmation DM retry failed for event ${activeWebhookEventId || 'unknown'}`);
+      }
+      return;
+    }
+
     // Official Meta Graph API Webhook format (handles both 'instagram' and 'page' objects)
     if ((body.object === 'instagram' || body.object === 'page') && Array.isArray(body.entry)) {
-      for (const entry of body.entry) {
+      for (let entryIdx = 0; entryIdx < body.entry.length; entryIdx++) {
+        const entry = body.entry[entryIdx];
         // A. Standard messaging events
         const messaging = entry.messaging || [];
-        for (const event of messaging) {
+        for (let msgIdx = 0; msgIdx < messaging.length; msgIdx++) {
+          const event = messaging[msgIdx];
           const senderId = event.sender?.id;
           if (!senderId || event.message?.is_echo) continue;
           // Silently ignore passive read/delivery receipts and emoji reactions without actionable messages or postbacks
@@ -1200,13 +1902,24 @@ export class MetaInstagramBotService {
             mid,
             text,
             event.message?.attachments,
-            'messaging'
+            'messaging',
+            0,
+            undefined,
+            {},
+            {
+              persistInInboxMode,
+              fallbackOpId: fallbackPrefix ? `${fallbackPrefix}:e${entryIdx}:m${msgIdx}` : undefined,
+              activeWebhookEventId,
+              activeClaimToken,
+              eventCreatedAt,
+            }
           );
         }
 
         // B. Changes events (some webhook subscriptions dispatch via changes)
         const changes = entry.changes || [];
-        for (const change of changes) {
+        for (let chIdx = 0; chIdx < changes.length; chIdx++) {
+          const change = changes[chIdx];
           if ((change.field === 'messages' || change.field === 'messaging_postbacks') && change.value) {
             const val = change.value;
             const senderId = val.sender?.id;
@@ -1224,7 +1937,17 @@ export class MetaInstagramBotService {
               mid,
               text,
               val.message?.attachments,
-              'change'
+              'change',
+              0,
+              undefined,
+              {},
+              {
+                persistInInboxMode,
+                fallbackOpId: fallbackPrefix ? `${fallbackPrefix}:e${entryIdx}:c${chIdx}` : undefined,
+                activeWebhookEventId,
+                activeClaimToken,
+                eventCreatedAt,
+              }
             );
           }
         }
@@ -2128,9 +2851,15 @@ export class MetaInstagramBotService {
     const normalizedText = text.trim().toLowerCase();
     if (['delete my data', 'delete account', 'purge data', 'purge my data', 'erase my data', 'delete all my data'].includes(normalizedText)) {
       try {
-        const deletedCount = await Repository.deleteUserDataForSender(senderId);
+        const deletedCount = await Repository.deleteUserDataForSender(senderId, {
+          preserveActiveEventId: delivery?.activeWebhookEventId,
+          preserveClaimToken: delivery?.activeClaimToken,
+        });
         this.lastConfirmedAdditionReelId.delete(senderId);
-        if (delivery) delivery.stateMutated = true;
+        if (delivery) {
+          delivery.stateMutated = true;
+          delivery.skipCheckpoint = true;
+        }
         const reply =
           `🗑️ Your data deletion request has been processed.\n\n` +
           `Permanently removed ${deletedCount} saved item(s) and cleared your user records from our systems.`;
@@ -2168,7 +2897,8 @@ export class MetaInstagramBotService {
       const session = isSenderAdmin ? { role: 'admin' as const } : { role: 'user' as const, senderId };
       let otpCode: string;
       try {
-        otpCode = createOtp(session);
+        const created = await createOtpDurable(session);
+        otpCode = created.code;
       } catch (error) {
         if (error instanceof OtpCapacityError) {
           await this.deliverReply(

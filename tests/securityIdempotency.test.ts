@@ -30,7 +30,7 @@ import {
 } from '../src/services/vaultAuthService.ts';
 import { apiRouter, resetApiRateLimitersForTesting } from '../src/api/router.ts';
 import { resetFeedMetaResolverStateForTests } from '../src/services/reelMetadataResolver.ts';
-import { createApp } from '../src/server.ts';
+import { createApp, resolveListenHost } from '../src/server.ts';
 import { MetaInstagramBotService } from '../src/services/metaInstagramBotService.ts';
 import { Repository } from '../src/db/repository.ts';
 
@@ -66,6 +66,37 @@ async function withServer<T>(
   }
 }
 
+test('Security - local development server binds loopback while hosted server remains externally reachable', () => {
+  const envKeys = [
+    'NODE_ENV',
+    'APP_ENV',
+    'RENDER',
+    'RENDER_EXTERNAL_URL',
+    'FLY_APP_NAME',
+    'HEROKU_APP_ID',
+    'DYNO',
+    'RAILWAY_ENVIRONMENT',
+    'VERCEL',
+    'AWS_EXECUTION_ENV',
+    'ECS_CONTAINER_METADATA_URI',
+    'KUBERNETES_SERVICE_HOST',
+  ];
+  const original = new Map(envKeys.map((key) => [key, process.env[key]]));
+  try {
+    for (const key of envKeys) delete process.env[key];
+    process.env.NODE_ENV = 'development';
+    assert.equal(resolveListenHost(), '127.0.0.1');
+
+    process.env.NODE_ENV = 'production';
+    assert.equal(resolveListenHost(), '0.0.0.0');
+  } finally {
+    for (const [key, value] of original) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test('Security - safeStringEqual performs constant-time comparison across lengths and UTF-8 strings', () => {
   assert.equal(safeStringEqual('abc123', 'abc123'), true);
   assert.equal(safeStringEqual('abc123', 'abc124'), false);
@@ -90,6 +121,14 @@ test('Security - securityHeadersMiddleware sets CSP, nosniff, frame deny, and HS
     assert.equal(res.headers.get('cross-origin-opener-policy'), 'same-origin');
     assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin');
     assert.match(res.headers.get('content-security-policy') || '', /script-src 'self'/);
+    const csp = res.headers.get('content-security-policy') || '';
+    const directive = (name: string) =>
+      csp.split(';').map((value) => value.trim()).find((value) => value.startsWith(`${name} `)) || '';
+    assert.equal(
+      directive('img-src'),
+      "img-src 'self' data: blob: https://cdninstagram.com https://*.cdninstagram.com https://fbcdn.net https://*.fbcdn.net https://fbsbx.com https://*.fbsbx.com",
+    );
+    assert.equal(directive('style-src'), "style-src 'self'");
     assert.match(res.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
     assert.match(res.headers.get('strict-transport-security') || '', /max-age=31536000/);
   });
@@ -621,7 +660,7 @@ test('Security - Meta oEmbed metadata lookup passes token in Authorization Beare
   try {
     globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
       const target = String(url);
-      if (target.includes('graph.facebook.com/v21.0/instagram_oembed')) {
+      if (target.includes('graph.facebook.com/v27.0/instagram_oembed')) {
         seenUrl = target;
         seenAuth = String((init?.headers as Record<string, string> | undefined)?.Authorization || '');
         return new Response(
@@ -2397,4 +2436,79 @@ test('MetaInstagramBotService - resilient webhook handling for passive events, p
     'messaging'
   );
   assert.ok(processedText.includes('https://www.instagram.com/reels/Creels789/'));
+});
+
+test('PR Review Router - rejects reasoning-only JSON/SSE responses and fails closed', async () => {
+  const http = await import('node:http');
+  const { callOpenAICompatibleStream, runOpenAICompatibleCascade } = await import('../scripts/pr-review-router.mjs');
+
+  let mode = 'json_reasoning_only';
+  const server = http.createServer((_req, res) => {
+    if (mode === 'json_reasoning_only') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '', reasoning_content: '**Verdict**: APPROVE' } }] }));
+    } else if (mode === 'sse_reasoning_only') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '**Verdict**: APPROVE' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ finish_reason: 'stop', delta: {} }] })}\n\n`);
+      res.end('data: [DONE]\n\n');
+    } else if (mode === 'sse_incomplete') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: '**Verdict**: APPROVE' } }] })}\n\n`);
+    } else if (mode === 'json_content_filter') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ finish_reason: 'content_filter', message: { content: '**Verdict**: APPROVE' } }] }));
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '**Verdict**: APPROVE' } }] }));
+    }
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const url = `http://127.0.0.1:${addr.port}/v1/chat/completions`;
+
+  try {
+    mode = 'json_reasoning_only';
+    await assert.rejects(
+      callOpenAICompatibleStream({ name: 'mock', url, apiKey: 'k', model: 'm', systemPrompt: 's', userPrompt: 'u' }),
+      /empty final content/
+    );
+
+    mode = 'sse_reasoning_only';
+    await assert.rejects(
+      callOpenAICompatibleStream({ name: 'mock', url, apiKey: 'k', model: 'm', systemPrompt: 's', userPrompt: 'u' }),
+      /empty final content/
+    );
+
+    mode = 'sse_incomplete';
+    await assert.rejects(
+      callOpenAICompatibleStream({ name: 'mock', url, apiKey: 'k', model: 'm', systemPrompt: 's', userPrompt: 'u' }),
+      /without a completion signal/
+    );
+
+    mode = 'json_content_filter';
+    await assert.rejects(
+      callOpenAICompatibleStream({ name: 'mock', url, apiKey: 'k', model: 'm', systemPrompt: 's', userPrompt: 'u' }),
+      /content_filter/
+    );
+
+    mode = 'json_reasoning_only';
+    const cascadeFail = await runOpenAICompatibleCascade({
+      providers: [{ name: 'mock', url, apiKey: 'k', model: 'm' }],
+      systemPrompt: 's',
+      userPrompt: 'u',
+    });
+    assert.strictEqual(cascadeFail.reviewBody, null, 'Reasoning-only response must not produce a reviewBody');
+
+    mode = 'valid_json';
+    const cascadeOk = await runOpenAICompatibleCascade({
+      providers: [{ name: 'mock', url, apiKey: 'k', model: 'm' }],
+      systemPrompt: 's',
+      userPrompt: 'u',
+    });
+    assert.ok(cascadeOk.reviewBody.includes('APPROVE'));
+  } finally {
+    server.close();
+  }
 });

@@ -1,3 +1,5 @@
+import { buildMetaGraphUrl } from '../config.ts';
+
 /**
  * Decodes common HTML entities found in Instagram meta attributes.
  */
@@ -636,7 +638,7 @@ async function fetchViaMetaOEmbed(
   }
 
   const targetUrl = `https://www.instagram.com/${preferredPath}/${encodeURIComponent(shortcode)}/`;
-  const oEmbedUrl = `https://graph.facebook.com/v21.0/instagram_oembed?url=${encodeURIComponent(targetUrl)}`;
+  const oEmbedUrl = buildMetaGraphUrl(`instagram_oembed?url=${encodeURIComponent(targetUrl)}`);
   try {
     const res = await fetch(oEmbedUrl, {
       signal: createCombinedSignal(6000, signal),
