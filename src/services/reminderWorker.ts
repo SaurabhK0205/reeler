@@ -791,6 +791,98 @@ export class ReminderWorker {
               };
             } else {
               deliveryResult = await this.metaBot.sendDirectMessageWithResult(recipientSenderId, reminderText);
+              if (!deliveryResult.delivered && deliveryResult.errorCategory === 'window_expired') {
+                let activeToken = null;
+                let tokenLookupFailed = false;
+                try {
+                  activeToken = await Repository.getActiveNotificationTokenForSender(
+                    recipientSenderId,
+                    freshReel.id
+                  );
+                } catch (tokenErr: any) {
+                  tokenLookupFailed = true;
+                  deliveryResult = {
+                    delivered: false,
+                    errorCategory: 'transient',
+                    retryable: true,
+                    errorMessage: `Notification token lookup failed: ${tokenErr?.message || tokenErr}`,
+                    graphApiVersion,
+                  };
+                }
+                if (!tokenLookupFailed && activeToken) {
+                  // Revalidate reminder state and claim ownership immediately before fallback token send
+                  let stillOwned = true;
+                  try {
+                    const recheckedReel = await Repository.getSavedItemById(freshReel.id);
+                    stillOwned = Boolean(
+                      recheckedReel &&
+                        recheckedReel.watch_status === 'watch_later' &&
+                        recheckedReel.reminder_claim_token === claimToken &&
+                        recheckedReel.next_reminder_at === freshReel.next_reminder_at
+                    );
+                  } catch (recheckErr: any) {
+                    stillOwned = false;
+                    deliveryResult = {
+                      delivered: false,
+                      errorCategory: 'transient',
+                      retryable: true,
+                      errorMessage: `Pre-token-send revalidation failed: ${recheckErr?.message || recheckErr}`,
+                      graphApiVersion,
+                    };
+                  }
+                  if (!stillOwned) {
+                    if (!deliveryResult.retryable) {
+                      await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', { decrementAttempt: true }).catch(() => {});
+                      continue;
+                    }
+                  } else {
+                    const tokenResult = await this.metaBot.sendDirectMessageWithResult(
+                      recipientSenderId,
+                      reminderText,
+                      {
+                        notificationToken: {
+                          token: activeToken.token,
+                          type: activeToken.token_type,
+                        },
+                      }
+                    );
+                    deliveryResult = tokenResult;
+                    if (tokenResult.delivered) {
+                      const nextStatus = activeToken.token_type === 'one_time_notif' ? 'USED' : undefined;
+                      const expectedStatus = activeToken.token_type === 'one_time_notif' ? 'ACTIVE' : undefined;
+                      for (let statusAttempt = 0; statusAttempt < 2; statusAttempt++) {
+                        try {
+                          await Repository.markNotificationTokenStatus(activeToken.id, nextStatus, {
+                            markUsedNow: true,
+                            expectedStatus,
+                          });
+                          break;
+                        } catch (statusErr: any) {
+                          if (statusAttempt === 1) {
+                            console.error(
+                              JSON.stringify({
+                                level: 'error',
+                                component: 'reminder_worker',
+                                event: 'notification_token_status_update_failed',
+                                tokenId: activeToken.id,
+                                errorMessage: statusErr?.message || String(statusErr),
+                              })
+                            );
+                          }
+                        }
+                      }
+                    } else if (
+                      tokenResult.graphCode === 10 ||
+                      tokenResult.graphCode === 100 ||
+                      tokenResult.graphCode === 200 ||
+                      tokenResult.errorCategory === 'auth_failed' ||
+                      tokenResult.errorCategory === 'recipient_unavailable'
+                    ) {
+                      await Repository.markNotificationTokenStatus(activeToken.id, 'EXPIRED').catch(() => {});
+                    }
+                  }
+                }
+              }
             }
           } else if (!recipientSenderId && this.adminUserId && config.instagram.isConfigured) {
             const sendResult = await this.actionClient.sendDirectMessage(this.adminUserId, reminderText);

@@ -321,6 +321,26 @@ CREATE TABLE IF NOT EXISTS public.vault_pins (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS public.sender_notification_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  instagram_sender_id TEXT NOT NULL,
+  token TEXT NOT NULL,
+  token_type TEXT NOT NULL DEFAULT 'notification_messages'
+    CHECK (token_type IN ('notification_messages', 'one_time_notif')),
+  payload TEXT,
+  frequency TEXT,
+  status TEXT NOT NULL DEFAULT 'ACTIVE'
+    CHECK (status IN ('ACTIVE', 'USED', 'EXPIRED', 'REVOKED')),
+  expires_at TIMESTAMPTZ,
+  last_used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT sender_notification_tokens_sender_token_key UNIQUE (instagram_sender_id, token)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sender_notification_tokens_lookup
+  ON public.sender_notification_tokens (instagram_sender_id, status, expires_at, updated_at DESC);
+
 -- ==============================================================================
 -- 4. Helper Functions (Search, Atomic Claims, Single-Use OTP)
 -- ==============================================================================
@@ -853,6 +873,9 @@ BEGIN
   DELETE FROM public.sender_preferences
   WHERE sender_id = p_sender_id;
 
+  DELETE FROM public.sender_notification_tokens
+  WHERE instagram_sender_id = p_sender_id;
+
   DELETE FROM public.vault_pins
   WHERE principal_key = 'user:' || p_sender_id;
 
@@ -885,6 +908,69 @@ BEGIN
   WHERE sender_id = p_sender_id;
 
   RETURN v_deleted_reels;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.save_sender_notification_token(
+  p_sender_id TEXT,
+  p_token TEXT,
+  p_token_type TEXT DEFAULT 'notification_messages',
+  p_payload TEXT DEFAULT NULL,
+  p_frequency TEXT DEFAULT NULL,
+  p_status TEXT DEFAULT 'ACTIVE',
+  p_expires_at TIMESTAMPTZ DEFAULT NULL,
+  p_event_created_at TIMESTAMPTZ DEFAULT NULL
+)
+RETURNS SETOF public.sender_notification_tokens
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_tombstone_at TIMESTAMPTZ;
+  v_effective_event_at TIMESTAMPTZ := COALESCE(p_event_created_at, clock_timestamp());
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('webhook_op:' || p_sender_id));
+
+  SELECT deleted_at
+  INTO v_tombstone_at
+  FROM public.sender_deletion_tombstones
+  WHERE sender_id = p_sender_id;
+
+  IF v_tombstone_at IS NOT NULL AND v_tombstone_at >= v_effective_event_at THEN
+    RETURN;
+  END IF;
+
+  RETURN QUERY
+  INSERT INTO public.sender_notification_tokens (
+    instagram_sender_id,
+    token,
+    token_type,
+    payload,
+    frequency,
+    status,
+    expires_at,
+    updated_at
+  )
+  VALUES (
+    p_sender_id,
+    p_token,
+    COALESCE(NULLIF(p_token_type, ''), 'notification_messages'),
+    p_payload,
+    p_frequency,
+    COALESCE(NULLIF(p_status, ''), 'ACTIVE'),
+    p_expires_at,
+    now()
+  )
+  ON CONFLICT (instagram_sender_id, token) DO UPDATE
+  SET
+    token_type = EXCLUDED.token_type,
+    payload = EXCLUDED.payload,
+    frequency = EXCLUDED.frequency,
+    status = EXCLUDED.status,
+    expires_at = EXCLUDED.expires_at,
+    updated_at = now()
+  RETURNING *;
 END;
 $$;
 
@@ -1127,6 +1213,7 @@ ALTER TABLE public.vault_rate_limits ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_rate_limit_attempts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_magic_tokens ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_pins ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sender_notification_tokens ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION) FROM PUBLIC;
@@ -1168,6 +1255,7 @@ BEGIN
     REVOKE ALL ON public.vault_rate_limit_attempts FROM anon;
     REVOKE ALL ON public.vault_magic_tokens FROM anon;
     REVOKE ALL ON public.vault_pins FROM anon;
+    REVOKE ALL ON public.sender_notification_tokens FROM anon;
     REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM anon;
     REVOKE ALL ON FUNCTION public.consume_vault_magic_token(TEXT) FROM anon;
     REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM anon;
@@ -1185,6 +1273,7 @@ BEGIN
     REVOKE ALL ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BOOLEAN, JSONB, TIMESTAMPTZ, TIMESTAMPTZ) FROM anon;
     REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM anon;
     REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT) FROM anon;
+    REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM anon;
     REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM anon;
     IF v_webhook_seq IS NOT NULL THEN
       EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM anon', v_webhook_seq);
@@ -1208,6 +1297,7 @@ BEGIN
     REVOKE ALL ON public.vault_rate_limit_attempts FROM authenticated;
     REVOKE ALL ON public.vault_magic_tokens FROM authenticated;
     REVOKE ALL ON public.vault_pins FROM authenticated;
+    REVOKE ALL ON public.sender_notification_tokens FROM authenticated;
     REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM authenticated;
     REVOKE ALL ON FUNCTION public.consume_vault_magic_token(TEXT) FROM authenticated;
     REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM authenticated;
@@ -1225,6 +1315,7 @@ BEGIN
     REVOKE ALL ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BOOLEAN, JSONB, TIMESTAMPTZ, TIMESTAMPTZ) FROM authenticated;
     REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM authenticated;
     REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT) FROM authenticated;
+    REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM authenticated;
     REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM authenticated;
     IF v_webhook_seq IS NOT NULL THEN
       EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM authenticated', v_webhook_seq);
@@ -1245,6 +1336,7 @@ BEGIN
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_rate_limit_attempts TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_magic_tokens TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_pins TO service_role;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.sender_notification_tokens TO service_role;
     GRANT EXECUTE ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) TO service_role;
     GRANT EXECUTE ON FUNCTION public.consume_vault_magic_token(TEXT) TO service_role;
     GRANT EXECUTE ON FUNCTION public.search_reels(TEXT) TO service_role;
@@ -1262,6 +1354,7 @@ BEGIN
     GRANT EXECUTE ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BOOLEAN, JSONB, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
     GRANT EXECUTE ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) TO service_role;
     GRANT EXECUTE ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
     GRANT EXECUTE ON FUNCTION public.enqueue_webhook_events_batch(JSONB) TO service_role;
     IF v_webhook_seq IS NOT NULL THEN
       EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %s TO service_role', v_webhook_seq);

@@ -649,9 +649,15 @@ test('Security - Meta oEmbed metadata lookup passes token in Authorization Beare
     '../src/services/reelMetadataResolver.ts'
   );
   const origFetch = globalThis.fetch;
+  const origOEmbedToken = process.env.META_OEMBED_ACCESS_TOKEN;
+  const origAppId = process.env.META_APP_ID;
+  const origAppSecret = process.env.META_APP_SECRET;
   const origToken = process.env.META_PAGE_ACCESS_TOKEN;
   const origProxy = process.env.METADATA_PROXY_URL;
   resetFeedMetaResolverStateForTests();
+  delete process.env.META_OEMBED_ACCESS_TOKEN;
+  delete process.env.META_APP_ID;
+  delete process.env.META_APP_SECRET;
   process.env.META_PAGE_ACCESS_TOKEN = 'secret_bearer_token_xyz';
   delete process.env.METADATA_PROXY_URL;
 
@@ -680,6 +686,12 @@ test('Security - Meta oEmbed metadata lookup passes token in Authorization Beare
     assert.ok(!seenUrl.includes('access_token='), 'Meta access token must never be placed in URL query string');
   } finally {
     globalThis.fetch = origFetch;
+    if (origOEmbedToken === undefined) delete process.env.META_OEMBED_ACCESS_TOKEN;
+    else process.env.META_OEMBED_ACCESS_TOKEN = origOEmbedToken;
+    if (origAppId === undefined) delete process.env.META_APP_ID;
+    else process.env.META_APP_ID = origAppId;
+    if (origAppSecret === undefined) delete process.env.META_APP_SECRET;
+    else process.env.META_APP_SECRET = origAppSecret;
     if (origToken === undefined) delete process.env.META_PAGE_ACCESS_TOKEN;
     else process.env.META_PAGE_ACCESS_TOKEN = origToken;
     if (origProxy === undefined) delete process.env.METADATA_PROXY_URL;

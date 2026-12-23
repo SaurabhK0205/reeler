@@ -53,6 +53,21 @@ export type DirectMessageErrorCategory =
   | 'transient'
   | 'api_error';
 
+export interface DirectMessageQuickReply {
+  content_type?: 'text';
+  title: string;
+  payload: string;
+}
+
+export interface DirectMessageSendOptions {
+  quickReplies?: DirectMessageQuickReply[];
+  attachment?: Record<string, unknown>;
+  notificationToken?: {
+    token: string;
+    type: 'notification_messages' | 'one_time_notif';
+  };
+}
+
 export interface DirectMessageDeliveryResult {
   delivered: boolean;
   errorCategory: DirectMessageErrorCategory;
@@ -775,6 +790,141 @@ export class MetaInstagramBotService {
     this.scheduledRetries.clear();
   }
 
+  private notificationOptInBlockedUntil = 0;
+
+  public resetNotificationOptInCooldownForTesting(): void {
+    this.notificationOptInBlockedUntil = 0;
+  }
+
+  private formatDisambiguationPillTitle(reel: SavedReel, index: number): string {
+    const prefix = `Post ${index + 1}: `;
+    const rawCaption = (reel.caption || '').replace(/\s+/g, ' ').trim();
+    const firstPart = rawCaption
+      ? rawCaption.split(/[.!?\n]/)[0].trim()
+      : 'saved post';
+    const maxSnippetLen = Math.max(3, 20 - prefix.length);
+    const snippet =
+      firstPart.length > maxSnippetLen
+        ? `${firstPart.slice(0, maxSnippetLen - 1).trim()}…`
+        : firstPart;
+    return `${prefix}${snippet}`.slice(0, 20);
+  }
+
+  private parseDisambiguationPickPayload(
+    text: string
+  ): { reelId: string; seconds: number; targetIso: string } | null {
+    const trimmed = String(text || '').trim();
+    const match = trimmed.match(/^REEL_PICK:([a-zA-Z0-9_-]+):(\d+):([^\s]+)$/);
+    if (!match) return null;
+    const seconds = Number(match[2]);
+    const targetDate = new Date(match[3]);
+    if (!Number.isFinite(seconds) || seconds <= 0 || Number.isNaN(targetDate.getTime())) {
+      return null;
+    }
+    return {
+      reelId: match[1],
+      seconds,
+      targetIso: targetDate.toISOString(),
+    };
+  }
+
+  /**
+   * Sends a Meta Notification Messages Opt-In card when a user schedules a >24h reminder
+   * and does not yet have an active notification token. Gracefully enters a 1h cooldown if Meta
+   * rejects the template (e.g. feature not yet enabled on the Page).
+   */
+  async maybeSendNotificationOptInPrompt(
+    recipientId: string,
+    reelId: string,
+    timezone = 'UTC',
+    delivery?: WebhookDeliveryContext
+  ): Promise<boolean> {
+    if (!this.isConfigured || !recipientId || Date.now() < this.notificationOptInBlockedUntil) {
+      return false;
+    }
+    const existing = await Repository.getActiveNotificationTokenForSender(recipientId, reelId).catch(
+      () => null
+    );
+    if (existing) {
+      return false;
+    }
+    const result = await this.sendDirectMessageWithResult(recipientId, '', {
+      attachment: {
+        type: 'template',
+        payload: {
+          template_type: 'notification_messages',
+          title: 'Get a reminder for this post',
+          payload: `REMIND:${reelId}`,
+          notification_messages_frequency: 'DAILY',
+          notification_messages_timezone: timezone || 'UTC',
+        },
+      },
+    });
+    if (!result.delivered) {
+      if (result.graphCode === 10 || result.graphCode === 100 || result.graphCode === 200) {
+        this.notificationOptInBlockedUntil = Date.now() + 60 * 60 * 1000;
+      } else if (result.retryable && delivery && !result.ambiguous) {
+        delivery.anyDeliveryFailed = true;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Handles Meta `messaging_optins` / `event.optin` callbacks carrying a
+   * `notification_messages_token` or `one_time_notif_token`.
+   */
+  async handleNotificationOptIn(
+    senderId: string,
+    optin: Record<string, any>,
+    eventCreatedAt?: string
+  ): Promise<boolean> {
+    const cleanSender = String(senderId || '').trim();
+    if (!cleanSender || !optin || typeof optin !== 'object') return false;
+    const rawNotifToken =
+      typeof optin.notification_messages_token === 'string'
+        ? optin.notification_messages_token.trim()
+        : '';
+    const rawOtnToken =
+      typeof optin.one_time_notif_token === 'string' ? optin.one_time_notif_token.trim() : '';
+    const token = rawNotifToken || rawOtnToken;
+    if (!token) return false;
+
+    const tokenType =
+      rawOtnToken && !rawNotifToken ? 'one_time_notif' : 'notification_messages';
+    const userStatus = String(optin.user_token_status || 'ACTIVE').toUpperCase();
+    const status =
+      userStatus === 'STOPPED' || userStatus === 'NOT_OPTED_IN' || userStatus === 'REVOKED'
+        ? 'REVOKED'
+        : 'ACTIVE';
+
+    let expiresAt: string | null = null;
+    if (optin.token_expiry_timestamp !== undefined && optin.token_expiry_timestamp !== null) {
+      const numericExp = Number(optin.token_expiry_timestamp);
+      if (Number.isFinite(numericExp) && numericExp > 0) {
+        // Meta sends unix seconds (10 digits), but guard against ms timestamps too.
+        const expMs = numericExp < 1e12 ? numericExp * 1000 : numericExp;
+        expiresAt = new Date(expMs).toISOString();
+      }
+    }
+
+    const saved = await Repository.saveSenderNotificationToken({
+      senderId: cleanSender,
+      token,
+      tokenType,
+      payload: typeof optin.payload === 'string' ? optin.payload.trim() : null,
+      frequency:
+        typeof optin.notification_messages_frequency === 'string'
+          ? optin.notification_messages_frequency.trim()
+          : null,
+      status,
+      expiresAt,
+      eventCreatedAt,
+    });
+    return Boolean(saved);
+  }
+
   /**
    * Sends a reply DM while tracking delivery failures in the active webhook delivery context.
    */
@@ -860,7 +1010,11 @@ export class MetaInstagramBotService {
    * and returns structured delivery/error classification.
    * Automated replies and scheduled reminders must never attach a HUMAN_AGENT tag.
    */
-  async sendDirectMessageWithResult(recipientId: string, text: string): Promise<DirectMessageDeliveryResult> {
+  async sendDirectMessageWithResult(
+    recipientId: string,
+    text: string,
+    options?: DirectMessageSendOptions
+  ): Promise<DirectMessageDeliveryResult> {
     const graphApiVersion = getMetaGraphApiVersion();
     if (!this.accessToken) {
       console.warn('[MetaIG] No META_PAGE_ACCESS_TOKEN configured. Cannot send DM reply.');
@@ -873,12 +1027,29 @@ export class MetaInstagramBotService {
       };
     }
 
-    const chunks = this.splitMessageIntoChunks(text, 950);
+    const recipient = options?.notificationToken
+      ? options.notificationToken.type === 'one_time_notif'
+        ? { one_time_notif_token: options.notificationToken.token }
+        : { notification_messages_token: options.notificationToken.token }
+      : { id: recipientId };
+
+    const chunks = options?.attachment ? [''] : this.splitMessageIntoChunks(text, 950);
     const url = buildMetaGraphUrl('me/messages', graphApiVersion);
     let lastMessageId: string | undefined;
 
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i];
+      const isLastChunk = i === chunks.length - 1;
+      const messagePayload: Record<string, unknown> = options?.attachment
+        ? { attachment: options.attachment }
+        : { text: chunk };
+      if (!options?.attachment && isLastChunk && options?.quickReplies && options.quickReplies.length > 0) {
+        messagePayload.quick_replies = options.quickReplies.slice(0, 13).map((qr) => ({
+          content_type: qr.content_type || 'text',
+          title: String(qr.title || '').slice(0, 20),
+          payload: String(qr.payload || '').slice(0, 1000),
+        }));
+      }
       try {
         const res = await fetch(url, {
           method: 'POST',
@@ -887,8 +1058,8 @@ export class MetaInstagramBotService {
             Authorization: `Bearer ${this.accessToken}`,
           },
           body: JSON.stringify({
-            recipient: { id: recipientId },
-            message: { text: chunk },
+            recipient,
+            message: messagePayload,
           }),
           signal: AbortSignal.timeout(10000),
         });
@@ -1896,11 +2067,15 @@ export class MetaInstagramBotService {
           const event = messaging[msgIdx];
           const senderId = event.sender?.id;
           if (!senderId || event.message?.is_echo) continue;
-          // Silently ignore passive read/delivery receipts and emoji reactions without actionable messages or postbacks
+          // Silently ignore passive read/delivery receipts and emoji reactions without actionable messages, postbacks, or optins
+          if (event.optin && typeof event.optin === 'object') {
+            await this.handleNotificationOptIn(senderId, event.optin, eventCreatedAt);
+            continue;
+          }
           if (!event.message && !event.postback) continue;
           const text =
-            event.message?.text ||
             event.message?.quick_reply?.payload ||
+            event.message?.text ||
             event.postback?.payload ||
             event.postback?.title ||
             '';
@@ -1928,14 +2103,18 @@ export class MetaInstagramBotService {
         const changes = entry.changes || [];
         for (let chIdx = 0; chIdx < changes.length; chIdx++) {
           const change = changes[chIdx];
+          if (change.field === 'messaging_optins' && change.value?.sender?.id && change.value?.optin) {
+            await this.handleNotificationOptIn(change.value.sender.id, change.value.optin, eventCreatedAt);
+            continue;
+          }
           if ((change.field === 'messages' || change.field === 'messaging_postbacks') && change.value) {
             const val = change.value;
             const senderId = val.sender?.id;
             if (!senderId || val.message?.is_echo) continue;
             if (!val.message && !val.postback) continue;
             const text =
-              val.message?.text ||
               val.message?.quick_reply?.payload ||
+              val.message?.text ||
               val.postback?.payload ||
               val.postback?.title ||
               '';
@@ -2297,15 +2476,19 @@ export class MetaInstagramBotService {
 
       if (customDuration) {
         // User provided a specific time along with the item or right before it!
+        const isBeyond24 = isScheduleBeyond24Hours(customDuration.targetDate);
         const reminderActionLabel = isAlreadyInWatchLater ? 'Reminder updated for:' : 'Reminder set for:';
         let reply = `${addedHeading}${creatorLine}\n\n⏰ ${reminderActionLabel} ${customDuration.label} (${customDuration.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
-        if (isScheduleBeyond24Hours(customDuration.targetDate)) {
+        if (isBeyond24) {
           reply += `\n\n${format24HourWindowNotice()}`;
         }
         if (senderTz === 'UTC') {
           reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
         }
         await this.deliverReply(senderId, reply, delivery);
+        if (isBeyond24 && savedReel) {
+          await this.maybeSendNotificationOptInPrompt(senderId, savedReel.id, senderTz, delivery);
+        }
       } else if (isAlreadyInWatchLater) {
         if (savedReel) {
           this.recordLastConfirmedAddition(senderId, savedReel.id);
@@ -2469,15 +2652,19 @@ export class MetaInstagramBotService {
         delivery.retryState.pinnedDurationUpdatesReshare = true;
         if (promptInfo.opId) this.markWebhookMidCompleted(promptInfo.opId);
 
+        const isBeyond24 = isScheduleBeyond24Hours(effectiveDur.targetDate);
         const reminderActionLabel = promptInfo.isAlreadyInWatchLater ? 'Reminder updated for:' : 'Reminder set for:';
         let reply = `${promptInfo.addedHeading}${promptInfo.creatorLine}\n\n⏰ ${reminderActionLabel} ${effectiveDur.label} (${effectiveDur.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
-        if (isScheduleBeyond24Hours(effectiveDur.targetDate)) {
+        if (isBeyond24) {
           reply += `\n\n${format24HourWindowNotice()}`;
         }
         if (senderTz === 'UTC') {
           reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
         }
         await this.deliverReply(senderId, reply, delivery);
+        if (isBeyond24) {
+          await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
+        }
         return;
       }
     }
@@ -2529,8 +2716,67 @@ export class MetaInstagramBotService {
           reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
         }
         await this.deliverReply(senderId, reply, delivery);
+        if (isBeyond24) {
+          await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
+        }
         return;
       }
+    }
+
+    // 0.0 Interactive quick-reply disambiguation pick (REEL_PICK:<reelId>:<seconds>:<targetIso>)
+    const disambiguationPick = this.parseDisambiguationPickPayload(text);
+    if (disambiguationPick) {
+      const targetDate = new Date(disambiguationPick.targetIso);
+      if (targetDate.getTime() <= Date.now()) {
+        await this.deliverReply(
+          senderId,
+          '⏰ That reminder time has already passed. Please reply with a new time (e.g. "2h" or "tomorrow 9am").',
+          delivery
+        );
+        return;
+      }
+      const pickedReel = await Repository.getSavedItemById(disambiguationPick.reelId);
+      if (!pickedReel || pickedReel.instagram_sender_id !== senderId || pickedReel.watch_status !== 'watch_later') {
+        await this.deliverReply(
+          senderId,
+          'ℹ️ That post is no longer in your active Watch Later queue.',
+          delivery
+        );
+        return;
+      }
+      const applied = await Repository.updateReminderSchedule(
+        pickedReel.id,
+        targetDate.toISOString(),
+        disambiguationPick.seconds,
+        {
+          expectedNextReminderAt: pickedReel.next_reminder_at ?? null,
+          expectedIntervalSeconds: pickedReel.reminder_interval_seconds ?? null,
+          expectedAwaitingReminderChoiceUntil: pickedReel.awaiting_reminder_choice_until ?? null,
+          ...(pickedReel.watch_status ? { expectedWatchStatus: pickedReel.watch_status } : {}),
+        }
+      );
+      if (!applied) {
+        await this.deliverReply(
+          senderId,
+          'ℹ️ Reminder schedule for that post was already updated by a newer command.',
+          delivery
+        );
+        return;
+      }
+      this.recentReshareReelIds.delete(pickedReel.id);
+      if (delivery) delivery.stateMutated = true;
+      const isBeyond24 = isScheduleBeyond24Hours(targetDate);
+      const formattedTarget = formatTargetTime(targetDate, new Date(), senderTz);
+      const label = `${Math.round(disambiguationPick.seconds / 60)}m`;
+      let reply = formatReminderSetMessage(pickedReel, label, formattedTarget, true, isBeyond24);
+      if (senderTz === 'UTC') {
+        reply += `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`;
+      }
+      await this.deliverReply(senderId, reply, delivery);
+      if (isBeyond24) {
+        await this.maybeSendNotificationOptInPrompt(senderId, pickedReel.id, senderTz, delivery);
+      }
+      return;
     }
 
     // 0. Check if a share prompt is currently pending debounce for this sender
@@ -2642,15 +2888,19 @@ export class MetaInstagramBotService {
             }
             if (pending.opId) this.markWebhookMidCompleted(pending.opId);
 
+            const isBeyond24 = isScheduleBeyond24Hours(effectiveDur.targetDate);
             const reminderActionLabel = pending.isAlreadyInWatchLater ? 'Reminder updated for:' : 'Reminder set for:';
             let reply = `${pending.addedHeading}${pending.creatorLine}\n\n⏰ ${reminderActionLabel} ${effectiveDur.label} (${effectiveDur.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
-            if (isScheduleBeyond24Hours(effectiveDur.targetDate)) {
+            if (isBeyond24) {
               reply += `\n\n${format24HourWindowNotice()}`;
             }
             if (senderTz === 'UTC') {
               reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
             }
             await this.deliverReply(senderId, reply, delivery);
+            if (isBeyond24) {
+              await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
+            }
             return;
           } else {
             // Unrecognized text or greeting or search query: flush prompt and proceed
@@ -3065,6 +3315,9 @@ export class MetaInstagramBotService {
               reply += `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`;
             }
             await this.deliverReply(senderId, reply, delivery);
+            if (isBeyond24) {
+              await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
+            }
             return;
           } else {
             const creatorDisplay = formatCreatorDisplayLabel(targetReel.creator, { includeProfileUrl: false }) || `@${targetedUpdate.targetCreator}`;
@@ -3199,6 +3452,9 @@ export class MetaInstagramBotService {
               reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <your city>" to use your local time.`;
             }
             await this.deliverReply(senderId, reply, delivery);
+            if (isBeyond24) {
+              await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
+            }
             return;
           }
           const effectivePinnedTargetId = pinnedTargetId || delivery?.retryState?.pinnedTargetReelId;
@@ -3216,6 +3472,35 @@ export class MetaInstagramBotService {
         // retargets a newer Reel saved after the first attempt failed.
         targetReel = delivery.retryState.pinnedDurationTargetReel;
       } else {
+        // Milestone 3: If multiple unattributed posts are awaiting a reminder choice and no attributed
+        // reshare is pinned, ask the user via interactive quick-reply pills instead of guessing.
+        const unattributedAwaiting = await Repository.getUnattributedAwaitingReelsForSender(senderId, 5);
+        if (unattributedAwaiting.length >= 2) {
+          const targetIso = customDuration.targetDate.toISOString();
+          const quickReplies: DirectMessageQuickReply[] = unattributedAwaiting.map((item, idx) => ({
+            content_type: 'text',
+            title: this.formatDisambiguationPillTitle(item, idx),
+            payload: `REEL_PICK:${item.id}:${customDuration.seconds}:${targetIso}`,
+          }));
+          const promptText = 'Which post would you like to set a reminder for?';
+          const hasCustomWrapper =
+            this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
+          if (hasCustomWrapper) {
+            await this.deliverReply(senderId, promptText, delivery);
+          } else {
+            const qrResult = await this.sendDirectMessageWithResult(senderId, promptText, {
+              quickReplies,
+            });
+            if (!qrResult.delivered && delivery) {
+              delivery.anyDeliveryFailed = true;
+              if (qrResult.retryable) {
+                delivery.unsentMessages.push(promptText);
+              }
+            }
+          }
+          return;
+        }
+
         const lastConfirmedId = this.lastConfirmedAdditionReelId.get(senderId);
         let resolved: SavedReel | null = null;
         if (lastConfirmedId && this.isRecentReshare(lastConfirmedId)) {
@@ -3276,6 +3561,9 @@ export class MetaInstagramBotService {
           reply += `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`;
         }
         await this.deliverReply(senderId, reply, delivery);
+        if (isBeyond24) {
+          await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
+        }
       } else {
         this.recordRecentDurationHint(senderId, customDuration);
         if (delivery) delivery.stateMutated = true;
