@@ -6357,6 +6357,10 @@ export class Repository {
     if (!isSupabaseConfigured()) {
       const key = `${senderId}::${token}`;
       const existing = memoryStore.notificationTokens.get(key);
+      const preservedStatus: NotificationTokenStatus =
+        existing?.status === 'USED' && existing?.token_type === 'one_time_notif'
+          ? 'USED'
+          : status;
       const record: SenderNotificationToken = {
         id: existing?.id || randomUUID(),
         instagram_sender_id: senderId,
@@ -6364,7 +6368,7 @@ export class Repository {
         token_type: tokenType,
         payload: input.payload ?? null,
         frequency: input.frequency ?? null,
-        status,
+        status: preservedStatus,
         expires_at: input.expiresAt ?? null,
         last_used_at: existing?.last_used_at ?? null,
         created_at: existing?.created_at || now,
@@ -6432,6 +6436,23 @@ export class Repository {
 
     const supabase = getSupabase();
     const nowIso = new Date(nowMs).toISOString();
+    if (expectedPayload) {
+      const { data: exactData, error: exactErr } = await supabase
+        .from('sender_notification_tokens')
+        .select('*')
+        .eq('instagram_sender_id', trimmed)
+        .eq('status', 'ACTIVE')
+        .eq('payload', expectedPayload)
+        .or(`expires_at.is.null,expires_at.gt.${nowIso}`)
+        .order('updated_at', { ascending: false })
+        .limit(1);
+      if (exactErr) {
+        throw new Error(`Failed to fetch reel-specific notification token: ${exactErr.message}`);
+      }
+      const exactBest = pickBest((exactData as SenderNotificationToken[]) || []);
+      if (exactBest) return exactBest;
+    }
+
     const { data, error } = await supabase
       .from('sender_notification_tokens')
       .select('*')
@@ -6439,13 +6460,53 @@ export class Repository {
       .eq('status', 'ACTIVE')
       .or(`expires_at.is.null,expires_at.gt.${nowIso}`)
       .order('updated_at', { ascending: false })
-      .limit(25);
+      .limit(1);
 
     if (error) {
       throw new Error(`Failed to fetch active notification token: ${error.message}`);
     }
 
     return pickBest((data as SenderNotificationToken[]) || []);
+  }
+
+  /**
+   * Atomically claims an ACTIVE one-time notification token by transitioning it to USED before send.
+   * Returns true if claimed by this worker, false if already claimed/used/revoked.
+   */
+  static async claimOneTimeNotificationToken(tokenId: string): Promise<boolean> {
+    const id = String(tokenId || '').trim();
+    if (!id) return false;
+    const now = new Date().toISOString();
+
+    if (!isSupabaseConfigured()) {
+      for (const tok of memoryStore.notificationTokens.values()) {
+        if (tok.id === id) {
+          if (tok.status !== 'ACTIVE') return false;
+          tok.status = 'USED';
+          tok.last_used_at = now;
+          tok.updated_at = now;
+          return true;
+        }
+      }
+      return false;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('sender_notification_tokens')
+      .update({
+        status: 'USED',
+        last_used_at: now,
+        updated_at: now,
+      })
+      .eq('id', id)
+      .eq('status', 'ACTIVE')
+      .select('id');
+
+    if (error) {
+      throw new Error(`Failed to claim one-time notification token: ${error.message}`);
+    }
+    return Array.isArray(data) && data.length > 0;
   }
 
   /**

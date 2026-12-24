@@ -836,49 +836,53 @@ export class ReminderWorker {
                       continue;
                     }
                   } else {
-                    const tokenResult = await this.metaBot.sendDirectMessageWithResult(
-                      recipientSenderId,
-                      reminderText,
-                      {
-                        notificationToken: {
-                          token: activeToken.token,
-                          type: activeToken.token_type,
-                        },
+                    const isOneTime = activeToken.token_type === 'one_time_notif';
+                    let otnClaimed = true;
+                    if (isOneTime) {
+                      try {
+                        otnClaimed = await Repository.claimOneTimeNotificationToken(activeToken.id);
+                      } catch (claimErr: any) {
+                        otnClaimed = false;
+                        deliveryResult = {
+                          delivered: false,
+                          errorCategory: 'transient',
+                          retryable: true,
+                          errorMessage: `One-time token pre-send claim failed: ${claimErr?.message || claimErr}`,
+                          graphApiVersion,
+                        };
                       }
-                    );
-                    deliveryResult = tokenResult;
-                    if (tokenResult.delivered) {
-                      const nextStatus = activeToken.token_type === 'one_time_notif' ? 'USED' : undefined;
-                      const expectedStatus = activeToken.token_type === 'one_time_notif' ? 'ACTIVE' : undefined;
-                      for (let statusAttempt = 0; statusAttempt < 2; statusAttempt++) {
-                        try {
-                          await Repository.markNotificationTokenStatus(activeToken.id, nextStatus, {
-                            markUsedNow: true,
-                            expectedStatus,
-                          });
-                          break;
-                        } catch (statusErr: any) {
-                          if (statusAttempt === 1) {
-                            console.error(
-                              JSON.stringify({
-                                level: 'error',
-                                component: 'reminder_worker',
-                                event: 'notification_token_status_update_failed',
-                                tokenId: activeToken.id,
-                                errorMessage: statusErr?.message || String(statusErr),
-                              })
-                            );
-                          }
+                    }
+                    if (otnClaimed) {
+                      const tokenResult = await this.metaBot.sendDirectMessageWithResult(
+                        recipientSenderId,
+                        reminderText,
+                        {
+                          notificationToken: {
+                            token: activeToken.token,
+                            type: activeToken.token_type,
+                          },
                         }
+                      );
+                      deliveryResult = tokenResult;
+                      if (tokenResult.delivered) {
+                        if (!isOneTime) {
+                          await Repository.markNotificationTokenStatus(activeToken.id, undefined, {
+                            markUsedNow: true,
+                          }).catch(() => {});
+                        }
+                      } else if (
+                        tokenResult.graphCode === 10 ||
+                        tokenResult.graphCode === 100 ||
+                        tokenResult.graphCode === 200 ||
+                        tokenResult.errorCategory === 'auth_failed' ||
+                        tokenResult.errorCategory === 'recipient_unavailable'
+                      ) {
+                        await Repository.markNotificationTokenStatus(activeToken.id, 'EXPIRED').catch(() => {});
+                      } else if (isOneTime && tokenResult.retryable && !tokenResult.ambiguous) {
+                        await Repository.markNotificationTokenStatus(activeToken.id, 'ACTIVE', {
+                          expectedStatus: 'USED',
+                        }).catch(() => {});
                       }
-                    } else if (
-                      tokenResult.graphCode === 10 ||
-                      tokenResult.graphCode === 100 ||
-                      tokenResult.graphCode === 200 ||
-                      tokenResult.errorCategory === 'auth_failed' ||
-                      tokenResult.errorCategory === 'recipient_unavailable'
-                    ) {
-                      await Repository.markNotificationTokenStatus(activeToken.id, 'EXPIRED').catch(() => {});
                     }
                   }
                 }

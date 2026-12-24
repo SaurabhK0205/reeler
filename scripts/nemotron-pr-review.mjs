@@ -37,7 +37,7 @@ if (!GITHUB_TOKEN || !PR_NUMBER || !REPO) {
   process.exit(1);
 }
 
-const MAX_DIFF_CHARS = 150000;
+const MAX_DIFF_CHARS = 75000;
 let chunks = [];
 try {
   chunks = await fetchPrDiffChunks({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN, maxDiffChars: MAX_DIFF_CHARS });
@@ -126,14 +126,8 @@ const providers = [
       url: 'https://integrate.api.nvidia.com/v1/chat/completions',
       apiKey: NVIDIA_API_KEY,
       model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      maxTokens: 32768,
       overallTimeoutMs: 300000,
-    },
-    {
-      name: 'NVIDIA NIM',
-      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
-      apiKey: NVIDIA_API_KEY,
-      model: 'nvidia/nemotron-3-ultra-550b-a55b',
-      overallTimeoutMs: 240000,
     },
   ] : []),
   ...(OPENROUTER_API_KEY ? [

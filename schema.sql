@@ -967,10 +967,48 @@ BEGIN
     token_type = EXCLUDED.token_type,
     payload = EXCLUDED.payload,
     frequency = EXCLUDED.frequency,
-    status = EXCLUDED.status,
+    status = CASE
+      WHEN public.sender_notification_tokens.status = 'USED'
+        AND public.sender_notification_tokens.token_type = 'one_time_notif'
+      THEN 'USED'
+      ELSE EXCLUDED.status
+    END,
     expires_at = EXCLUDED.expires_at,
     updated_at = now()
   RETURNING *;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.set_vault_pin_atomic(
+  p_principal_key TEXT,
+  p_pin_hash TEXT
+)
+RETURNS TEXT
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_sender_id TEXT;
+BEGIN
+  IF p_principal_key LIKE 'user:%' THEN
+    v_sender_id := substring(p_principal_key FROM 6);
+    PERFORM pg_advisory_xact_lock(hashtext('webhook_op:' || v_sender_id));
+    IF EXISTS (
+      SELECT 1 FROM public.sender_deletion_tombstones WHERE sender_id = v_sender_id
+    ) THEN
+      RETURN 'DELETED';
+    END IF;
+  END IF;
+
+  INSERT INTO public.vault_pins (principal_key, pin_hash, updated_at)
+  VALUES (p_principal_key, p_pin_hash, now())
+  ON CONFLICT (principal_key) DO NOTHING;
+
+  IF FOUND THEN
+    RETURN 'OK';
+  END IF;
+  RETURN 'CONFLICT';
 END;
 $$;
 
@@ -1274,6 +1312,7 @@ BEGIN
     REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM anon;
     REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT) FROM anon;
     REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM anon;
+    REVOKE ALL ON FUNCTION public.set_vault_pin_atomic(TEXT, TEXT) FROM anon;
     REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM anon;
     IF v_webhook_seq IS NOT NULL THEN
       EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM anon', v_webhook_seq);
@@ -1316,6 +1355,7 @@ BEGIN
     REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM authenticated;
     REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT) FROM authenticated;
     REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM authenticated;
+    REVOKE ALL ON FUNCTION public.set_vault_pin_atomic(TEXT, TEXT) FROM authenticated;
     REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM authenticated;
     IF v_webhook_seq IS NOT NULL THEN
       EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM authenticated', v_webhook_seq);
@@ -1355,6 +1395,7 @@ BEGIN
     GRANT EXECUTE ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) TO service_role;
     GRANT EXECUTE ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT) TO service_role;
     GRANT EXECUTE ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.set_vault_pin_atomic(TEXT, TEXT) TO service_role;
     GRANT EXECUTE ON FUNCTION public.enqueue_webhook_events_batch(JSONB) TO service_role;
     IF v_webhook_seq IS NOT NULL THEN
       EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %s TO service_role', v_webhook_seq);
@@ -1364,3 +1405,6 @@ BEGIN
     END IF;
   END IF;
 END $$;
+
+REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.set_vault_pin_atomic(TEXT, TEXT) FROM PUBLIC;

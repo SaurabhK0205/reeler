@@ -32,6 +32,7 @@ const principalToOtp = new Map<string, string>();
 const principalOtpHistory = new Map<string, PendingOtp[]>();
 const pendingMagicTokens = new Map<string, { role: 'admin' | 'user'; senderId?: string; createdAt: number; expiresAt: number }>();
 const memoryVaultPins = new Map<string, string>();
+const memoryDeletedPinPrincipals = new Set<string>();
 const MAX_PENDING_OTPS = 500;
 const REEL_META_PATH_RE = /^\/reels\/[^/]+\/meta$/;
 export const VAULT_SESSION_COOKIE = 'reeler_vault_session';
@@ -1307,6 +1308,9 @@ export async function setVaultPinDurable(
   const nextHash = hashVaultPin(cleanPin);
   const nowIso = new Date().toISOString();
   if (!isSupabaseConfigured()) {
+    if (memoryDeletedPinPrincipals.has(principalKey)) {
+      return { ok: false, reason: 'Account has been deleted.' };
+    }
     const currentStored = memoryVaultPins.get(principalKey) || null;
     if (currentStored !== existingHash) {
       return { ok: false, reason: 'Vault PIN was modified concurrently. Please retry.' };
@@ -1316,14 +1320,18 @@ export async function setVaultPinDurable(
   }
   const supabase = getSupabase();
   if (!existingHash) {
-    const { error } = await supabase
-      .from('vault_pins')
-      .insert({ principal_key: principalKey, pin_hash: nextHash, updated_at: nowIso });
+    const { data: setStatus, error } = await supabase.rpc('set_vault_pin_atomic', {
+      p_principal_key: principalKey,
+      p_pin_hash: nextHash,
+    });
     if (error) {
-      if (error.code === '23505') {
-        return { ok: false, reason: 'Vault PIN was already configured concurrently. Please retry.' };
-      }
       throw new Error(`Failed to save vault PIN: ${error.message}`);
+    }
+    if (setStatus === 'DELETED') {
+      return { ok: false, reason: 'Account has been deleted.' };
+    }
+    if (setStatus === 'CONFLICT') {
+      return { ok: false, reason: 'Vault PIN was already configured concurrently. Please retry.' };
     }
     return { ok: true };
   }
@@ -1382,6 +1390,7 @@ export function clearMagicAndPinForSender(senderId: string): void {
     }
   }
   memoryVaultPins.delete(`user:${trimmed}`);
+  memoryDeletedPinPrincipals.add(`user:${trimmed}`);
 }
 
 export function generatePinVerifiedToken(session: VaultUserSession): string {
@@ -1429,4 +1438,5 @@ export async function isVaultPinSatisfiedForRequest(req: Request): Promise<boole
 export function clearMagicAndPinsForTesting(): void {
   pendingMagicTokens.clear();
   memoryVaultPins.clear();
+  memoryDeletedPinPrincipals.clear();
 }

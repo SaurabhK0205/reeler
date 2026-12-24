@@ -376,7 +376,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         return;
       }
       setVaultSessionCookie(res, result.vaultKey, req);
-      res.redirect(302, '/');
+      res.redirect(302, '/?magic=1');
     } catch (err: any) {
       console.error('[VaultAuth] Magic link exchange failed:', err?.message || err);
       res.status(503).send('Authentication service temporarily unavailable. Please try again.');
