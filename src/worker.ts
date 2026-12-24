@@ -34,8 +34,7 @@ function getNodeHandler(): WorkerExportedHandler {
       enableCleanupIntervals: false,
     });
     const server = createServer(app);
-    server.listen(8080);
-    cachedNodeHandler = httpServerHandler({ port: 8080 }) as unknown as WorkerExportedHandler;
+    cachedNodeHandler = httpServerHandler(server) as unknown as WorkerExportedHandler;
   }
   return cachedNodeHandler;
 }
@@ -56,8 +55,7 @@ function isDynamicBackendPath(pathname: string): boolean {
     pathname.startsWith('/api/') ||
     pathname === '/webhook' ||
     pathname.startsWith('/webhook/') ||
-    pathname === '/vault/unlock' ||
-    pathname === '/health'
+    pathname === '/vault/unlock'
   );
 }
 
@@ -97,8 +95,23 @@ export default {
     syncWorkerEnvToProcess(env);
 
     const runScheduledTick = async () => {
-      const { metaBot, reminderWorker } = getCronServices();
-      const config = loadConfig();
+      let metaBot: MetaInstagramBotService;
+      let reminderWorker: ReminderWorker;
+      let config: ReturnType<typeof loadConfig>;
+      try {
+        ({ metaBot, reminderWorker } = getCronServices());
+        config = loadConfig();
+      } catch (err: any) {
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            component: 'cloudflare_cron',
+            event: 'cron_init_failed',
+            errorMessage: err?.message || String(err),
+          })
+        );
+        return;
+      }
 
       try {
         await metaBot.drainWebhookInbox(15);

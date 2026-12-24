@@ -14,8 +14,9 @@ export function encodingExists(encoding: string): boolean {
   return ['utf8', 'ascii', 'usascii', 'latin1', 'iso88591', 'binary', 'utf16le', 'ucs2'].includes(lower);
 }
 
-export function decode(buf: Buffer, encoding = 'utf8'): string {
-  const str = Buffer.from(buf).toString(normalizeEncoding(encoding));
+export function decode(buf: Buffer | Uint8Array, encoding = 'utf8'): string {
+  const buffer = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  const str = buffer.toString(normalizeEncoding(encoding));
   return str.charCodeAt(0) === 0xfeff ? str.slice(1) : str;
 }
 
