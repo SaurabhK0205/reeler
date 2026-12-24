@@ -1430,6 +1430,20 @@ test('Milestone 6 Phase 3: Client-side Web Crypto AES-GCM-256 note encryption & 
   assert.equal(ReelerCrypto.isUnlocked(), false);
   await assert.rejects(() => ReelerCrypto.decryptNote(envelope), /CRYPTO_LOCKED/);
 
+  // Race guard: lock() during in-flight encrypt/decrypt must reject with CRYPTO_LOCKED
+  ReelerCrypto.unlockWithPin('2580');
+  const inFlightDecrypt = ReelerCrypto.decryptNote(envelope);
+  ReelerCrypto.lock();
+  await assert.rejects(() => inFlightDecrypt, /CRYPTO_LOCKED/);
+
+  // Multi-byte UTF-8 4000-char note + tags envelope fits within server validation bounds
+  ReelerCrypto.unlockWithPin('2580');
+  const utf8Envelope = await ReelerCrypto.encryptNote({
+    note: '界'.repeat(4000),
+    tags: ['unicode', 'long'],
+  });
+  ReelerCrypto.lock();
+
   // 2. Test API endpoint PUT /api/reels/:id/encrypted-note
   const { clearMagicAndPinsForTesting, generateUserVaultKey } = await import('../src/services/vaultAuthService.ts');
   const { createApp } = await import('../src/server.ts');
@@ -1525,6 +1539,17 @@ test('Milestone 6 Phase 3: Client-side Web Crypto AES-GCM-256 note encryption & 
     const savedBody = await saveRes.json();
     assert.equal(savedBody.id, reelA.id);
     assert.equal(savedBody.encrypted_note, envelope);
+
+    // 4000-char multi-byte UTF-8 note envelope is also accepted
+    const utf8SaveRes = await fetch(`${baseUrl}/reels/${reelA.id}/encrypted-note`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-vault-key': keyA,
+      },
+      body: JSON.stringify({ encryptedNote: utf8Envelope }),
+    });
+    assert.equal(utf8SaveRes.status, 200);
 
     // Clearing with null succeeds
     const clearRes = await fetch(`${baseUrl}/reels/${reelA.id}/encrypted-note`, {

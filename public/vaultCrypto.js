@@ -11,6 +11,7 @@
 
   let inMemoryPin = null;
   let sessionSaltBase64 = null;
+  let cryptoSessionGen = 0;
   /** @type {Map<string, CryptoKey>} */
   const derivedKeyCache = new Map();
 
@@ -41,7 +42,7 @@
     return bytes;
   }
 
-  async function deriveAesGcmKey(pin, saltBase64, iterations) {
+  async function deriveAesGcmKey(pin, saltBase64, iterations, expectedGen) {
     const cacheKey = `${iterations}:${saltBase64}`;
     const cached = derivedKeyCache.get(cacheKey);
     if (cached) return cached;
@@ -54,6 +55,10 @@
       false,
       ['deriveKey']
     );
+
+    if (expectedGen !== cryptoSessionGen || !inMemoryPin) {
+      throw new Error('CRYPTO_LOCKED');
+    }
 
     const saltBytes = base64ToBytes(saltBase64);
     const derivedKey = await globalScope.crypto.subtle.deriveKey(
@@ -69,6 +74,10 @@
       ['encrypt', 'decrypt']
     );
 
+    if (expectedGen !== cryptoSessionGen || !inMemoryPin) {
+      throw new Error('CRYPTO_LOCKED');
+    }
+
     derivedKeyCache.set(cacheKey, derivedKey);
     return derivedKey;
   }
@@ -79,6 +88,7 @@
       throw new Error('PIN_REQUIRED');
     }
     if (inMemoryPin !== normalized) {
+      cryptoSessionGen += 1;
       derivedKeyCache.clear();
       sessionSaltBase64 = null;
     }
@@ -86,6 +96,7 @@
   }
 
   function lock() {
+    cryptoSessionGen += 1;
     inMemoryPin = null;
     sessionSaltBase64 = null;
     derivedKeyCache.clear();
@@ -103,17 +114,24 @@
       throw new Error('CRYPTO_LOCKED');
     }
 
+    const expectedGen = cryptoSessionGen;
+    const pinSnapshot = inMemoryPin;
+
     if (!sessionSaltBase64) {
       const saltBytes = new Uint8Array(SALT_BYTE_LENGTH);
       globalScope.crypto.getRandomValues(saltBytes);
       sessionSaltBase64 = bytesToBase64(saltBytes);
     }
+    const saltSnapshot = sessionSaltBase64;
 
     const ivBytes = new Uint8Array(IV_BYTE_LENGTH);
     globalScope.crypto.getRandomValues(ivBytes);
     const ivBase64 = bytesToBase64(ivBytes);
 
-    const key = await deriveAesGcmKey(inMemoryPin, sessionSaltBase64, DEFAULT_PBKDF2_ITERATIONS);
+    const key = await deriveAesGcmKey(pinSnapshot, saltSnapshot, DEFAULT_PBKDF2_ITERATIONS, expectedGen);
+    if (expectedGen !== cryptoSessionGen || !inMemoryPin) {
+      throw new Error('CRYPTO_LOCKED');
+    }
     const encoder = new globalScope.TextEncoder();
     const plaintextObj = {
       note: typeof payload?.note === 'string' ? payload.note : '',
@@ -129,13 +147,16 @@
       key,
       plaintextBytes
     );
+    if (expectedGen !== cryptoSessionGen || !inMemoryPin) {
+      throw new Error('CRYPTO_LOCKED');
+    }
 
     return JSON.stringify({
       v: ENVELOPE_VERSION,
       alg: CIPHER_ALGORITHM,
       kdf: KDF_ALGORITHM,
       iter: DEFAULT_PBKDF2_ITERATIONS,
-      salt: sessionSaltBase64,
+      salt: saltSnapshot,
       iv: ivBase64,
       ct: bytesToBase64(new Uint8Array(cipherBuffer)),
     });
@@ -148,6 +169,8 @@
     if (!inMemoryPin) {
       throw new Error('CRYPTO_LOCKED');
     }
+    const expectedGen = cryptoSessionGen;
+    const pinSnapshot = inMemoryPin;
     if (typeof envelopeJson !== 'string' || !envelopeJson.trim()) {
       return null;
     }
@@ -176,7 +199,10 @@
       throw new Error('INVALID_ENVELOPE');
     }
 
-    const key = await deriveAesGcmKey(inMemoryPin, envelope.salt, iter);
+    const key = await deriveAesGcmKey(pinSnapshot, envelope.salt, iter, expectedGen);
+    if (expectedGen !== cryptoSessionGen || !inMemoryPin) {
+      throw new Error('CRYPTO_LOCKED');
+    }
     const ivBytes = base64ToBytes(envelope.iv);
     const ctBytes = base64ToBytes(envelope.ct);
 
@@ -189,6 +215,9 @@
       );
     } catch {
       throw new Error('DECRYPT_FAILED');
+    }
+    if (expectedGen !== cryptoSessionGen || !inMemoryPin) {
+      throw new Error('CRYPTO_LOCKED');
     }
 
     const decoder = new globalScope.TextDecoder();

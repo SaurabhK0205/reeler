@@ -742,7 +742,7 @@ apiRouter.patch('/reels/:id/status', async (req: Request, res: Response) => {
   }
 });
 
-const MAX_ENCRYPTED_NOTE_LENGTH = 16384;
+const MAX_ENCRYPTED_NOTE_LENGTH = 24576;
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function validateEncryptedNoteEnvelope(raw: unknown): { ok: true; value: string | null } | { ok: false; message: string } {
@@ -750,7 +750,7 @@ function validateEncryptedNoteEnvelope(raw: unknown): { ok: true; value: string 
     return { ok: true, value: null };
   }
   if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_ENCRYPTED_NOTE_LENGTH) {
-    return { ok: false, message: 'encryptedNote must be null or a valid ciphertext envelope string (<= 16 KB).' };
+    return { ok: false, message: 'encryptedNote must be null or a valid ciphertext envelope string (<= 24 KB).' };
   }
 
   let parsed: any;
@@ -780,7 +780,7 @@ function validateEncryptedNoteEnvelope(raw: unknown): { ok: true; value: string 
   if (
     salt.length < 16 || salt.length > 64 || !BASE64_PATTERN.test(salt) ||
     iv.length < 12 || iv.length > 48 || !BASE64_PATTERN.test(iv) ||
-    ct.length < 16 || ct.length > 15_500 || !BASE64_PATTERN.test(ct)
+    ct.length < 16 || ct.length > 24_000 || !BASE64_PATTERN.test(ct)
   ) {
     return { ok: false, message: 'Invalid base64 ciphertext fields in encryptedNote.' };
   }

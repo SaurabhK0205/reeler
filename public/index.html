@@ -47,12 +47,12 @@
           <span class="badge-label badge-label-short" aria-hidden="true">Checking</span>
         </div>
 
-        <button type="button" id="vault-pin-btn" class="nav-btn nav-btn-secondary nav-btn-pin" aria-label="Manage Zero-Knowledge Vault PIN" title="Zero-Knowledge Vault PIN (encrypts private notes in your browser)" hidden>
+        <button type="button" id="vault-pin-btn" class="nav-btn nav-btn-secondary nav-btn-pin" aria-label="Unlock or lock Zero-Knowledge Private Notes" title="Zero-Knowledge Note Passphrase (never sent to server)" hidden>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
             <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
           </svg>
-          <span class="hide-narrow" id="vault-pin-btn-label">Vault PIN</span>
+          <span class="hide-narrow" id="vault-pin-btn-label">Unlock Notes</span>
         </button>
 
         <button type="button" id="switch-vault-btn" class="nav-btn nav-btn-secondary nav-btn-switch" aria-label="Switch to another vault or sign out" title="Switch to another Instagram vault or sign out (keeps current vault if you cancel)" hidden>
@@ -614,7 +614,7 @@
         <div class="private-note-header">
           <div>
             <h2 id="private-note-modal-title" class="private-note-title">Zero-Knowledge Private Note</h2>
-            <p class="private-note-subtitle">Encrypted locally in your browser (AES-GCM-256) with your Vault PIN. The server only stores ciphertext.</p>
+            <p class="private-note-subtitle">Encrypted locally in your browser (AES-GCM-256) with your client-only Note Passphrase. Never sent to the server.</p>
           </div>
           <button type="button" id="private-note-close-btn" class="popover-close-btn" aria-label="Close private note dialog">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
