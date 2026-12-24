@@ -6210,15 +6210,16 @@ function showToast(message, type = 'info', options = {}) {
   });
 
   toast.replaceChildren(
-    el('span', { className: 'toast-dot', attrs: { 'aria-hidden': 'true' } }),
-    msgEl,
-    hasAction && el('button', { className: 'toast-action-btn', text: options.actionLabel, attrs: { type: 'button' } }),
-    isError &&
-      el(
-        'button',
-        { className: 'toast-dismiss-btn', attrs: { type: 'button', 'aria-label': 'Dismiss error notice' } },
-        svgEl(
-          {
+    ...[
+      el('span', { className: 'toast-dot', attrs: { 'aria-hidden': 'true' } }),
+      msgEl,
+      hasAction && el('button', { className: 'toast-action-btn', text: options.actionLabel, attrs: { type: 'button' } }),
+      isError &&
+        el(
+          'button',
+          { className: 'toast-dismiss-btn', attrs: { type: 'button', 'aria-label': 'Dismiss error notice' } },
+          svgEl(
+            {
             width: 14,
             height: 14,
             viewBox: '0 0 24 24',
@@ -6235,6 +6236,7 @@ function showToast(message, type = 'info', options = {}) {
           ]
         )
       )
+    ].filter(Boolean)
   );
   toastContainer.appendChild(toast);
   requestAnimationFrame(() => toast.classList.add('visible'));
