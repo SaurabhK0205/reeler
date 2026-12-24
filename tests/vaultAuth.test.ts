@@ -1291,7 +1291,7 @@ test('Milestone 6 - burn-on-read magic link (/vault/unlock), HttpOnly cookie ses
       redirect: 'manual',
     });
     assert.equal(unlockRes.status, 302);
-    assert.equal(unlockRes.headers.get('location'), '/');
+    assert.equal(unlockRes.headers.get('location'), '/?magic=1');
     const setCookie = unlockRes.headers.get('set-cookie') || '';
     assert.ok(setCookie.includes('reeler_vault_session='), 'Must set HttpOnly session cookie');
     assert.ok(setCookie.toLowerCase().includes('httponly'), 'Session cookie must be HttpOnly');
@@ -1346,8 +1346,13 @@ test('Milestone 6 - burn-on-read magic link (/vault/unlock), HttpOnly cookie ses
       headers: { Cookie: 'reeler_vault_session=invalid_expired_token' },
     });
     assert.equal(logoutRes.status, 200);
-    const logoutCookie = logoutRes.headers.get('set-cookie') || '';
-    assert.ok(logoutCookie.includes('Max-Age=0'), 'Logout must clear session cookies even when invalid');
+    const logoutCookies = logoutRes.headers.getSetCookie
+      ? logoutRes.headers.getSetCookie()
+      : (logoutRes.headers.get('set-cookie') || '').split(/,(?=\s*[^;=]+=)/);
+    const sessionLogout = logoutCookies.find((c) => c.trim().startsWith('reeler_vault_session='));
+    const pinLogout = logoutCookies.find((c) => c.trim().startsWith('reeler_pin_verified='));
+    assert.ok(sessionLogout && sessionLogout.includes('Max-Age=0'), 'Logout must expire reeler_vault_session');
+    assert.ok(pinLogout && pinLogout.includes('Max-Age=0'), 'Logout must expire reeler_pin_verified');
 
     // 5. Concurrent in-memory magic token consumption allows only 1 winner
     const raceTok = await createMagicTokenDurable({ role: 'user', senderId: 'm6_race_user' }, 120_000);

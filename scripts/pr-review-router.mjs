@@ -228,10 +228,12 @@ export function splitDiffIntoChunks(diff, maxChars = 150000) {
             chunks.push(part);
             part = contPrefix;
           }
-          const sliceBudget = Math.max(1, maxChars - part.length - 1);
-          for (let offset = 0; offset < hunkLine.length; offset += sliceBudget) {
-            const segment = hunkLine.slice(offset, offset + sliceBudget);
-            chunks.push(`${part}${segment}\n`);
+          const linePrefix = hunkLine[0] === '+' || hunkLine[0] === '-' || hunkLine[0] === ' ' ? hunkLine[0] : '';
+          const lineBody = linePrefix ? hunkLine.slice(1) : hunkLine;
+          const sliceBudget = Math.max(1, maxChars - part.length - linePrefix.length - 1);
+          for (let offset = 0; offset < lineBody.length; offset += sliceBudget) {
+            const segment = lineBody.slice(offset, offset + sliceBudget);
+            chunks.push(`${part}${linePrefix}${segment}\n`);
             part = contPrefix;
           }
           continue;

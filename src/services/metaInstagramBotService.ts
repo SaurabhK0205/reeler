@@ -41,6 +41,7 @@ import {
   formatWatchLaterQueueMessage,
   isScheduleBeyond24Hours,
   format24HourWindowNotice,
+  isPlaceholderCreator,
 } from '../utils/reelMessages.ts';
 
 export type DirectMessageErrorCategory =
@@ -863,8 +864,13 @@ export class MetaInstagramBotService {
     if (!result.delivered) {
       if (result.graphCode === 10 || result.graphCode === 100 || result.graphCode === 200) {
         this.notificationOptInBlockedUntil = Date.now() + 60 * 60 * 1000;
-      } else if (result.retryable && delivery && !result.ambiguous) {
-        delivery.anyDeliveryFailed = true;
+      } else if (result.retryable && !result.ambiguous) {
+        if (delivery) {
+          delivery.anyDeliveryFailed = true;
+        }
+        this.scheduleWebhookRetry(`optin:${recipientId}:${reelId}`, 0, async () => {
+          await this.maybeSendNotificationOptInPrompt(recipientId, reelId, timezone);
+        });
       }
       return false;
     }
@@ -894,10 +900,7 @@ export class MetaInstagramBotService {
     const tokenType =
       rawOtnToken && !rawNotifToken ? 'one_time_notif' : 'notification_messages';
     const userStatus = String(optin.user_token_status || 'ACTIVE').toUpperCase();
-    const status =
-      userStatus === 'STOPPED' || userStatus === 'NOT_OPTED_IN' || userStatus === 'REVOKED'
-        ? 'REVOKED'
-        : 'ACTIVE';
+    const status = userStatus === 'ACTIVE' ? 'ACTIVE' : 'REVOKED';
 
     let expiresAt: string | null = null;
     if (optin.token_expiry_timestamp !== undefined && optin.token_expiry_timestamp !== null) {
@@ -3472,35 +3475,6 @@ export class MetaInstagramBotService {
         // retargets a newer Reel saved after the first attempt failed.
         targetReel = delivery.retryState.pinnedDurationTargetReel;
       } else {
-        // Milestone 3: If multiple unattributed posts are awaiting a reminder choice and no attributed
-        // reshare is pinned, ask the user via interactive quick-reply pills instead of guessing.
-        const unattributedAwaiting = await Repository.getUnattributedAwaitingReelsForSender(senderId, 5);
-        if (unattributedAwaiting.length >= 2) {
-          const targetIso = customDuration.targetDate.toISOString();
-          const quickReplies: DirectMessageQuickReply[] = unattributedAwaiting.map((item, idx) => ({
-            content_type: 'text',
-            title: this.formatDisambiguationPillTitle(item, idx),
-            payload: `REEL_PICK:${item.id}:${customDuration.seconds}:${targetIso}`,
-          }));
-          const promptText = 'Which post would you like to set a reminder for?';
-          const hasCustomWrapper =
-            this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
-          if (hasCustomWrapper) {
-            await this.deliverReply(senderId, promptText, delivery);
-          } else {
-            const qrResult = await this.sendDirectMessageWithResult(senderId, promptText, {
-              quickReplies,
-            });
-            if (!qrResult.delivered && delivery) {
-              delivery.anyDeliveryFailed = true;
-              if (qrResult.retryable) {
-                delivery.unsentMessages.push(promptText);
-              }
-            }
-          }
-          return;
-        }
-
         const lastConfirmedId = this.lastConfirmedAdditionReelId.get(senderId);
         let resolved: SavedReel | null = null;
         if (lastConfirmedId && this.isRecentReshare(lastConfirmedId)) {
@@ -3509,6 +3483,38 @@ export class MetaInstagramBotService {
             resolved = candidate;
           }
         }
+
+        // Milestone 3: If no attributed recent reshare is active and multiple unattributed posts
+        // are awaiting a reminder choice, ask the user via interactive quick-reply pills.
+        if (!resolved || isPlaceholderCreator(resolved.creator)) {
+          const unattributedAwaiting = await Repository.getUnattributedAwaitingReelsForSender(senderId, 5);
+          if (unattributedAwaiting.length >= 2) {
+            const targetIso = customDuration.targetDate.toISOString();
+            const quickReplies: DirectMessageQuickReply[] = unattributedAwaiting.map((item, idx) => ({
+              content_type: 'text',
+              title: this.formatDisambiguationPillTitle(item, idx),
+              payload: `REEL_PICK:${item.id}:${customDuration.seconds}:${targetIso}`,
+            }));
+            const promptText = 'Which post would you like to set a reminder for?';
+            const hasCustomWrapper =
+              this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
+            if (hasCustomWrapper) {
+              await this.deliverReply(senderId, promptText, delivery);
+            } else {
+              const qrResult = await this.sendDirectMessageWithResult(senderId, promptText, {
+                quickReplies,
+              });
+              if (!qrResult.delivered && delivery) {
+                delivery.anyDeliveryFailed = true;
+                if (qrResult.retryable) {
+                  delivery.unsentMessages.push(promptText);
+                }
+              }
+            }
+            return;
+          }
+        }
+
         if (!resolved) {
           resolved = await Repository.getActiveAwaitingReelForSender(senderId);
         }
