@@ -370,45 +370,82 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       res.status(429).send('Too many unlock attempts. Please wait a few minutes and try again.');
     },
   });
+  const renderUnlockHtml = (tokenValue: string) => {
+    const escapedToken = tokenValue
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Reeler | Unlock Private Vault</title>
+  <style>
+    body { margin: 0; min-height: 100dvh; display: grid; place-items: center; padding: 20px; background: #010102; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif; }
+    .card { width: 100%; max-width: 380px; background: #0d0e12; border: 1px solid rgba(255,255,255,0.12); border-radius: 16px; padding: 24px; text-align: center; box-sizing: border-box; }
+    h1 { margin: 0 0 8px; font-size: 19px; font-weight: 700; }
+    p { margin: 0 0 18px; font-size: 13.5px; line-height: 1.5; color: #94a3b8; }
+    button { width: 100%; padding: 12px 16px; border: 0; border-radius: 10px; background: #5e6ad2; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; }
+    button:active { transform: scale(0.98); }
+    .tip { margin-top: 14px; margin-bottom: 0; font-size: 12px; color: #64748b; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Open Your Reeler Vault</h1>
+    <p>Tap below to unlock your saved Reels &amp; Posts. Your link stays valid until you tap Open.</p>
+    <form method="POST" action="/vault/unlock">
+      <input type="hidden" name="token" value="${escapedToken}">
+      <button type="submit">Open My Vault</button>
+    </form>
+    <p class="tip">Opening in Chrome or Safari? Tap &ldquo;Open in Browser&rdquo; first, then tap Open My Vault.</p>
+  </main>
+</body>
+</html>`;
+  };
+
   app.get('/vault/unlock', magicUnlockLimiter, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const ua = String(req.headers['user-agent'] || '');
-    const purpose = String(req.headers['sec-purpose'] || req.headers['purpose'] || req.headers['x-purpose'] || '');
-    const isPreviewOrPrefetch =
-      req.method === 'HEAD' ||
-      /\b(prefetch|preview|prerender)\b/i.test(purpose) ||
-      /facebookexternalhit|facebot|meta-externalagent|whatsapp|slackbot|discordbot|twitterbot|linkedinbot|telegrambot|googlebot|bingbot|applebot/i.test(
-        ua
-      );
-    if (isPreviewOrPrefetch) {
-      res
-        .status(200)
-        .type('html')
-        .send('<!doctype html><html><head><title>Reeler | Reels &amp; Posts Vault</title><meta name="robots" content="noindex,nofollow"></head><body></body></html>');
-      return;
-    }
     const rawToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
     if (!rawToken) {
       res.status(400).send('Missing magic link token. Message "vault" to @er_reel_er on Instagram for a fresh link.');
       return;
     }
-    try {
-      const result = await consumeMagicTokenDurable(rawToken);
-      if (!result.valid || !result.vaultKey) {
-        res
-          .status(401)
-          .send(
-            'This magic link has expired or has already been used. Message "vault" to @er_reel_er on Instagram for a fresh link.'
-          );
+    res.status(200).type('html').send(renderUnlockHtml(rawToken));
+  });
+
+  app.post(
+    '/vault/unlock',
+    magicUnlockLimiter,
+    express.urlencoded({ extended: false }),
+    async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+      if (!rawToken) {
+        res.status(400).send('Missing magic link token. Message "vault" to @er_reel_er on Instagram for a fresh link.');
         return;
       }
-      setVaultSessionCookie(res, result.vaultKey, req);
-      res.redirect(302, '/?magic=1');
-    } catch (err: any) {
-      console.error('[VaultAuth] Magic link exchange failed:', err?.message || err);
-      res.status(503).send('Authentication service temporarily unavailable. Please try again.');
+      try {
+        const result = await consumeMagicTokenDurable(rawToken);
+        if (!result.valid || !result.vaultKey) {
+          res
+            .status(401)
+            .send(
+              'This magic link has expired or has already been used. Message "vault" to @er_reel_er on Instagram for a fresh link.'
+            );
+          return;
+        }
+        setVaultSessionCookie(res, result.vaultKey, req);
+        res.redirect(302, '/?magic=1');
+      } catch (err: any) {
+        console.error('[VaultAuth] Magic link exchange failed:', err?.message || err);
+        res.status(503).send('Authentication service temporarily unavailable. Please try again.');
+      }
     }
-  });
+  );
 
   // API Routes
   app.use('/api', apiRouter);
