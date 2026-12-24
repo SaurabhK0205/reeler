@@ -15,6 +15,7 @@ import { isSupabaseConfigured } from '../db/client.ts';
 import { fetchReelMetadata } from './reelMetadataResolver.ts';
 import { parseDuration, formatTargetTime, isSameInstant } from '../utils/duration.ts';
 import { getTimeZoneSummary } from '../utils/timezone.ts';
+import { getWorkerWaitUntil } from '../utils/workerContext.ts';
 import { extractCreatorQueryWithFilter, extractCreatorQuery } from '../utils/creatorQuery.ts';
 import {
   classifySavedMediaType,
@@ -2515,7 +2516,7 @@ export class MetaInstagramBotService {
           await this.flushPendingSharePrompt(senderId);
         }
 
-        if (hasShareAttachment && this.shareDebounceDelayMs > 0) {
+        if (hasShareAttachment && this.shareDebounceDelayMs > 0 && !getWorkerWaitUntil()) {
           await this.serializePromptOperation(senderId, async () => {
             if (customDuration || shareCtx.acceptedDuration) return;
             const promptReel = savedReel
@@ -2571,7 +2572,7 @@ export class MetaInstagramBotService {
           await this.flushPendingSharePrompt(senderId);
         }
 
-        if (hasShareAttachment && this.shareDebounceDelayMs > 0) {
+        if (hasShareAttachment && this.shareDebounceDelayMs > 0 && !getWorkerWaitUntil()) {
           await this.serializePromptOperation(senderId, async () => {
             if (customDuration || shareCtx.acceptedDuration) return;
             const promptReel = savedReel
