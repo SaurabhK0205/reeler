@@ -1,0 +1,132 @@
+import { createServer } from 'node:http';
+import { httpServerHandler } from 'cloudflare:node';
+import { createApp } from './server.ts';
+import { MetaInstagramBotService } from './services/metaInstagramBotService.ts';
+import { ReminderWorker } from './services/reminderWorker.ts';
+import { runWithWorkerWaitUntil, syncWorkerEnvToProcess } from './utils/workerContext.ts';
+
+interface WorkerAssetsBinding {
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+
+export interface ReelerWorkerEnv extends Record<string, unknown> {
+  ASSETS: WorkerAssetsBinding;
+}
+
+interface WorkerExecutionContext {
+  waitUntil(promise: Promise<unknown>): void;
+  passThroughOnException?(): void;
+}
+
+interface WorkerExportedHandler {
+  fetch(request: Request, env: ReelerWorkerEnv, ctx: WorkerExecutionContext): Promise<Response>;
+}
+
+let cachedNodeHandler: WorkerExportedHandler | null = null;
+
+function getNodeHandler(): WorkerExportedHandler {
+  if (!cachedNodeHandler) {
+    const app = createApp({
+      serveStatic: false,
+      enableCleanupIntervals: false,
+    });
+    const server = createServer(app);
+    server.listen(8080);
+    cachedNodeHandler = httpServerHandler({ port: 8080 }) as unknown as WorkerExportedHandler;
+  }
+  return cachedNodeHandler;
+}
+
+function isDynamicBackendPath(pathname: string): boolean {
+  return (
+    pathname === '/api' ||
+    pathname.startsWith('/api/') ||
+    pathname === '/webhook' ||
+    pathname.startsWith('/webhook/') ||
+    pathname === '/vault/unlock' ||
+    pathname === '/health'
+  );
+}
+
+export default {
+  async fetch(request: Request, env: ReelerWorkerEnv, ctx: WorkerExecutionContext): Promise<Response> {
+    syncWorkerEnvToProcess(env);
+    const url = new URL(request.url);
+
+    if (isDynamicBackendPath(url.pathname)) {
+      const handler = getNodeHandler();
+      return runWithWorkerWaitUntil(
+        (promise) => ctx.waitUntil(promise),
+        () => handler.fetch(request, env, ctx)
+      );
+    }
+
+    if (url.pathname === '/favicon.ico') {
+      return new Response(null, { status: 204 });
+    }
+
+    // Serve static assets & clean compliance page aliases from Workers Static Assets CDN
+    if (url.pathname === '/privacy' || url.pathname === '/terms' || url.pathname === '/data-deletion') {
+      const assetUrl = new URL(`${url.pathname}.html`, url.origin);
+      return env.ASSETS.fetch(new Request(assetUrl.toString(), request));
+    }
+
+    const assetRes = await env.ASSETS.fetch(request);
+    if (assetRes.status === 404 && !url.pathname.includes('.')) {
+      // SPA fallback to index.html for extensionless frontend routes
+      const indexUrl = new URL('/index.html', url.origin);
+      return env.ASSETS.fetch(new Request(indexUrl.toString(), request));
+    }
+    return assetRes;
+  },
+
+  async scheduled(_controller: unknown, env: ReelerWorkerEnv, ctx: WorkerExecutionContext): Promise<void> {
+    syncWorkerEnvToProcess(env);
+
+    const runScheduledTick = async () => {
+      const metaBot = new MetaInstagramBotService();
+      const reminderWorker = new ReminderWorker();
+
+      try {
+        await metaBot.drainWebhookInbox(15);
+      } catch (err: any) {
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            component: 'cloudflare_cron',
+            event: 'inbox_drain_failed',
+            errorMessage: err?.message || String(err),
+          })
+        );
+      }
+
+      try {
+        await reminderWorker.checkDueReminders();
+      } catch (err: any) {
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            component: 'cloudflare_cron',
+            event: 'due_reminders_failed',
+            errorMessage: err?.message || String(err),
+          })
+        );
+      }
+
+      try {
+        await reminderWorker.checkAwaitingChoices();
+      } catch (err: any) {
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            component: 'cloudflare_cron',
+            event: 'awaiting_choices_failed',
+            errorMessage: err?.message || String(err),
+          })
+        );
+      }
+    };
+
+    ctx.waitUntil(runWithWorkerWaitUntil((promise) => ctx.waitUntil(promise), runScheduledTick));
+  },
+};

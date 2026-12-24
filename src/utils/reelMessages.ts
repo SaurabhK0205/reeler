@@ -303,29 +303,52 @@ export function parseTargetedReminderUpdateCommand(
 /**
  * Detects common casual greetings, help, and instruction queries.
  */
-export function isGreetingOrHelpMessage(text: string): boolean {
-  const trimmed = String(text || '').trim();
-  if (!trimmed || trimmed.startsWith('@')) return false;
+const HELP_COMMAND_PHRASES = new Set([
+  'help', 'command', 'commands', 'menu', 'start', 'info',
+  'instruction', 'instructions', 'guide', 'option', 'options',
+  'how to use', 'what can you do', 'what do you do', 'how does this work', 'how it works',
+]);
 
-  const lower = trimmed.toLowerCase();
-  let cleaned = lower;
+function normalizeGreetingText(text: string): string {
+  const trimmed = String(text || '').trim();
+  if (!trimmed || trimmed.startsWith('@')) return '';
+
+  let cleaned = trimmed.toLowerCase();
   while (cleaned.length > 0 && !/[a-z0-9]/.test(cleaned[0])) {
     cleaned = cleaned.slice(1);
   }
   while (cleaned.length > 0 && !/[a-z0-9]/.test(cleaned[cleaned.length - 1])) {
     cleaned = cleaned.slice(0, -1);
   }
-  if (!cleaned) return false;
-  cleaned = cleaned.replace(/\s+/g, ' ');
+  return cleaned.replace(/\s+/g, ' ');
+}
 
-  const greetings = new Set([
-    'hi', 'hello', 'hey', 'heya', 'yo', 'sup', 'wassup', "what's up", 'whats up', 'howdy', 'hola', 'greetings', 'gm', 'gn',
-    'bro', 'dude', 'homie', 'pal', 'buddy', 'help', 'command', 'commands', 'menu', 'start', 'info',
-    'instruction', 'instructions', 'guide', 'option', 'options',
-    'how to use', 'what can you do', 'what do you do', 'how does this work', 'how it works'
+/**
+ * Detects explicit help / command-reference requests (distinct from casual greetings like "hi").
+ */
+export function isHelpCommandMessage(text: string): boolean {
+  const cleaned = normalizeGreetingText(text);
+  if (!cleaned) return false;
+  return HELP_COMMAND_PHRASES.has(cleaned);
+}
+
+/**
+ * Detects common casual greetings, help, and instruction queries.
+ */
+export function isGreetingOrHelpMessage(text: string): boolean {
+  const cleaned = normalizeGreetingText(text);
+  if (!cleaned) return false;
+
+  if (HELP_COMMAND_PHRASES.has(cleaned)) {
+    return true;
+  }
+
+  const casualGreetings = new Set([
+    'hi', 'hello', 'hey', 'heya', 'yo', 'sup', 'wassup', "what's up", 'whats up',
+    'howdy', 'hola', 'greetings', 'gm', 'gn', 'bro', 'dude', 'homie', 'pal', 'buddy',
   ]);
 
-  if (greetings.has(cleaned)) {
+  if (casualGreetings.has(cleaned)) {
     return true;
   }
 
@@ -338,6 +361,20 @@ export function isGreetingOrHelpMessage(text: string): boolean {
     }
   }
   return false;
+}
+
+/**
+ * Returns a short, minimal welcome message for casual greetings like "hi".
+ */
+export function formatBotGreetingMessage(): string {
+  return (
+    `👋 Hey! Welcome to Reeler.\n\n` +
+    `• Send any Reel or Post here to save it\n` +
+    `• Reply with a time (e.g. "2h", "tomorrow 9am") to set a reminder\n` +
+    `• "vault" - open your saved library\n` +
+    `• "queue" - view upcoming reminders\n\n` +
+    `Reply "help" anytime to see all commands.`
+  );
 }
 
 /**

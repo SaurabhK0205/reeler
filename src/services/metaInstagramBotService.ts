@@ -28,6 +28,8 @@ import {
   parseTargetedWatchedCommand,
   parseTargetedReminderUpdateCommand,
   isGreetingOrHelpMessage,
+  isHelpCommandMessage,
+  formatBotGreetingMessage,
   formatBotHelpMessage,
   formatHumanReelLabel,
   extractPublicCreatorUsername,
@@ -3063,7 +3065,10 @@ export class MetaInstagramBotService {
 
     // 1c. Greeting / Help / Instructions command (e.g. "hi", "hello", "hey", "sup", "help", "commands")
     if (isGreetingOrHelpMessage(text)) {
-      await this.deliverReply(senderId, formatBotHelpMessage(), delivery);
+      const reply = isHelpCommandMessage(text)
+        ? formatBotHelpMessage()
+        : formatBotGreetingMessage();
+      await this.deliverReply(senderId, reply, delivery);
       return;
     }
 
@@ -3682,7 +3687,7 @@ export class MetaInstagramBotService {
         delivery
       );
     } else {
-      await this.deliverReply(senderId, formatBotHelpMessage(), delivery);
+      await this.deliverReply(senderId, formatBotGreetingMessage(), delivery);
     }
   }
 }

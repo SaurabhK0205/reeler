@@ -144,18 +144,19 @@ export function createIdempotencyMiddleware(
     }
   };
 
-  const cleanupInterval = setInterval(() => {
-    const now = Date.now();
-    pruneCompleted(now);
-    pruneAbandonedActive(now);
-  }, 60_000);
-  cleanupInterval.unref();
+  let lastCleanupAt = 0;
 
   const middleware = (req: Request, res: Response, next: NextFunction): void => {
     const method = req.method.toUpperCase();
     if (!MUTATING_METHODS.has(method)) {
       next();
       return;
+    }
+    const sweepNow = Date.now();
+    if (sweepNow - lastCleanupAt >= 60_000) {
+      lastCleanupAt = sweepNow;
+      pruneCompleted(sweepNow);
+      pruneAbandonedActive(sweepNow);
     }
 
     // Meta webhook uses its own HMAC + message-ID deduplication contract

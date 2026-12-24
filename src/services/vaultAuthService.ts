@@ -407,18 +407,16 @@ const OTP_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
 const MAX_TRACKED_OTP_IPS = 2000;
 const otpIpAttempts = new Map<string, { count: number; resetAt: number }>();
 
+let lastOtpPruneAt = 0;
 function pruneExpiredOtpAttempts(now: number): void {
+  if (now - lastOtpPruneAt < 60_000) return;
+  lastOtpPruneAt = now;
   for (const [ip, record] of otpIpAttempts.entries()) {
     if (record.resetAt <= now) {
       otpIpAttempts.delete(ip);
     }
   }
 }
-
-const otpAttemptCleanupInterval = setInterval(() => {
-  pruneExpiredOtpAttempts(Date.now());
-}, 60_000);
-otpAttemptCleanupInterval.unref();
 
 const otpRequestLimiter = createRateLimiter({
   windowMs: 10 * 60 * 1000,
