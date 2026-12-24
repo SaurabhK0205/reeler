@@ -399,18 +399,25 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   });
 
   if (options.serveStatic !== false) {
+    const staticPageLimiter = rateLimit({
+      windowMs: 60 * 1000,
+      max: 300,
+      standardHeaders: true,
+      legacyHeaders: false,
+    });
+
     // Static Frontend files
     const publicDir = path.join(__dirname, '../public');
     app.use(express.static(publicDir));
 
     // Explicit compliance pages for Meta App Review and platform policies
-    app.get(['/privacy', '/privacy.html'], (_req, res) => {
+    app.get(['/privacy', '/privacy.html'], staticPageLimiter, (_req, res) => {
       res.sendFile(path.join(publicDir, 'privacy.html'));
     });
-    app.get(['/terms', '/terms.html'], (_req, res) => {
+    app.get(['/terms', '/terms.html'], staticPageLimiter, (_req, res) => {
       res.sendFile(path.join(publicDir, 'terms.html'));
     });
-    app.get(['/data-deletion', '/data-deletion.html'], (_req, res) => {
+    app.get(['/data-deletion', '/data-deletion.html'], staticPageLimiter, (_req, res) => {
       res.sendFile(path.join(publicDir, 'data-deletion.html'));
     });
 
@@ -420,7 +427,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     });
 
     // Fallback to index.html for SPA-style routing
-    app.get('*', (_req, res) => {
+    app.get('*', staticPageLimiter, (_req, res) => {
       res.sendFile(path.join(publicDir, 'index.html'));
     });
   }
