@@ -408,8 +408,8 @@ const MAX_TRACKED_OTP_IPS = 2000;
 const otpIpAttempts = new Map<string, { count: number; resetAt: number }>();
 
 let lastOtpPruneAt = 0;
-function pruneExpiredOtpAttempts(now: number): void {
-  if (now - lastOtpPruneAt < 60_000) return;
+function pruneExpiredOtpAttempts(now: number, force = false): void {
+  if (!force && now - lastOtpPruneAt < 60_000) return;
   lastOtpPruneAt = now;
   for (const [ip, record] of otpIpAttempts.entries()) {
     if (record.resetAt <= now) {
@@ -455,7 +455,7 @@ export function otpVerifyRateLimiter(req: Request, res: Response, next: NextFunc
         otpIpAttempts.delete(ip);
       }
       if (otpIpAttempts.size >= MAX_TRACKED_OTP_IPS) {
-        pruneExpiredOtpAttempts(now);
+        pruneExpiredOtpAttempts(now, true);
       }
       if (otpIpAttempts.size >= MAX_TRACKED_OTP_IPS) {
         const oldestIp = otpIpAttempts.keys().next().value;
@@ -526,8 +526,17 @@ export function recordOtpFailure(ip: string): void {
   if (record && record.resetAt > now) {
     record.count++;
   } else {
+    if (record) {
+      otpIpAttempts.delete(ip);
+    }
     if (otpIpAttempts.size >= MAX_TRACKED_OTP_IPS) {
-      pruneExpiredOtpAttempts(now);
+      pruneExpiredOtpAttempts(now, true);
+    }
+    if (otpIpAttempts.size >= MAX_TRACKED_OTP_IPS) {
+      const oldestIp = otpIpAttempts.keys().next().value;
+      if (oldestIp !== undefined) {
+        otpIpAttempts.delete(oldestIp);
+      }
     }
     otpIpAttempts.set(ip, { count: 1, resetAt: now + OTP_RATE_LIMIT_WINDOW_MS });
   }

@@ -15,7 +15,8 @@ export function encodingExists(encoding: string): boolean {
 }
 
 export function decode(buf: Buffer, encoding = 'utf8'): string {
-  return Buffer.from(buf).toString(normalizeEncoding(encoding));
+  const str = Buffer.from(buf).toString(normalizeEncoding(encoding));
+  return str.charCodeAt(0) === 0xfeff ? str.slice(1) : str;
 }
 
 export function encode(str: string, encoding = 'utf8'): Buffer {
@@ -32,12 +33,18 @@ export interface SyncStreamDecoder {
  */
 export function getDecoder(encoding = 'utf8'): SyncStreamDecoder {
   const decoder = new StringDecoder(normalizeEncoding(encoding));
+  let awaitingLeadingChar = true;
+  const stripLeadingBomOnce = (text: string): string => {
+    if (!awaitingLeadingChar || text.length === 0) return text;
+    awaitingLeadingChar = false;
+    return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  };
   return {
     write(chunk: Buffer | Uint8Array): string {
-      return decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      return stripLeadingBomOnce(decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
     },
     end(): string {
-      return decoder.end();
+      return stripLeadingBomOnce(decoder.end());
     },
   };
 }

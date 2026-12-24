@@ -1362,13 +1362,19 @@ test('Milestone 6 - burn-on-read magic link (/vault/unlock), HttpOnly cookie ses
     ]);
     assert.equal([raceA.valid, raceB.valid].filter(Boolean).length, 1, 'Only one concurrent consumer may win');
 
-    // 6. Worker iconv-lite shim implements synchronous StringDecoder write/end contract for raw-body
-    const { getDecoder } = await import('../src/utils/iconvLiteShim.ts');
+    // 6. Worker iconv-lite shim implements synchronous StringDecoder write/end contract for raw-body and strips leading BOM
+    const { getDecoder, decode } = await import('../src/utils/iconvLiteShim.ts');
     const dec = getDecoder('utf-8');
     const fullUtf8 = Buffer.from('{"ok":true,"emoji":"🎬"}', 'utf8');
     const splitAt = fullUtf8.length - 3; // split inside multi-byte emoji
     const decoded = dec.write(fullUtf8.subarray(0, splitAt)) + dec.write(fullUtf8.subarray(splitAt)) + dec.end();
     assert.equal(decoded, '{"ok":true,"emoji":"🎬"}');
+
+    const bomDec = getDecoder('utf-8');
+    const bomBytes = Buffer.from('\uFEFF{"ok":true,"inner":"\uFEFF"}', 'utf8');
+    const bomDecoded = bomDec.write(bomBytes.subarray(0, 2)) + bomDec.write(bomBytes.subarray(2)) + bomDec.end();
+    assert.equal(bomDecoded, '{"ok":true,"inner":"\uFEFF"}');
+    assert.equal(decode(bomBytes, 'utf-8'), '{"ok":true,"inner":"\uFEFF"}');
   } finally {
     clearMagicAndPinsForTesting();
     await new Promise<void>((resolve) => server.close(() => resolve()));
