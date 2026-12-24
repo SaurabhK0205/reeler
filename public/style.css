@@ -4410,6 +4410,8 @@ kbd {
   .creator-chip,
   .strip-reset-btn,
   .card-bookmark-btn,
+  .card-note-btn,
+  .card-note-btn:active,
   .status-pill-toggle,
   .poster-actual-img,
   .play-icon-box,
@@ -4426,6 +4428,11 @@ kbd {
   .vault-gate-signout-btn {
     transition-property: opacity;
     transition-duration: 0.12s;
+    transform: none !important;
+  }
+  .card-note-btn,
+  .card-note-btn:active {
+    transition: none !important;
     transform: none !important;
   }
   .vault-poster-card:hover,
@@ -4594,11 +4601,55 @@ body.legal-page {
 }
 
 /* ==========================================================================
-   Zero-Knowledge Private Notes & Vault PIN UI
+   Zero-Knowledge Private Notes, Mobile-Native Polish, Tag Filter,
+   Bulk Multi-Select, and Command Palette (v5.0)
    ========================================================================== */
+html {
+  -webkit-tap-highlight-color: transparent;
+  overflow-x: clip;
+}
+
+html,
+body {
+  overscroll-behavior: none;
+}
+
+button,
+.nav-btn,
+[role="button"] {
+  touch-action: manipulation;
+  user-select: none;
+}
+
+.nav-btn:active,
+.card-note-btn:active {
+  transform: scale(0.97);
+}
+
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select,
+  .private-note-textarea,
+  .private-note-input,
+  .command-palette-input {
+    font-size: 16px;
+  }
+}
+
+.reels-feed-modal {
+  height: 100dvh;
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.reels-feed-modal .feed-top-bar {
+  top: env(safe-area-inset-top);
+}
+
 .nav-btn-pin.is-unlocked {
-  border-color: rgba(74, 222, 128, 0.35);
-  color: #86efac;
+  border-color: var(--status-watched-border);
+  color: var(--status-watched-text);
 }
 
 .card-note-btn {
@@ -4607,34 +4658,39 @@ body.legal-page {
   justify-content: center;
   width: 24px;
   height: 24px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.04);
-  color: #9ca3af;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--hairline-rail);
+  background: var(--surface-monogram-glow);
+  color: var(--ink-muted);
   cursor: pointer;
-  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+  transition: background-color 140ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color 140ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color 140ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 100ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
-.card-note-btn:hover,
-.btn-table-note:hover {
-  background: rgba(255, 255, 255, 0.1);
-  color: #ffffff;
+@media (hover: hover) and (pointer: fine) {
+  .card-note-btn:hover,
+  .btn-table-note:hover {
+    background: var(--surface-active);
+    color: var(--ink-primary);
+  }
 }
 
 .card-note-btn.has-encrypted-note,
 .btn-table-note.has-encrypted-note {
-  border-color: rgba(134, 239, 172, 0.45);
-  background: rgba(74, 222, 128, 0.12);
-  color: #86efac;
+  border-color: var(--status-watched-border);
+  background: var(--status-watched-bg);
+  color: var(--status-watched-text);
 }
 
 .card-encrypted-note-chip {
   margin-top: 4px;
   padding: 4px 8px;
-  border-radius: 6px;
-  background: rgba(74, 222, 128, 0.08);
-  border: 1px solid rgba(74, 222, 128, 0.2);
-  color: #bbf7d0;
+  border-radius: var(--radius-sm);
+  background: var(--status-watched-bg);
+  border: 1px solid var(--status-watched-border);
+  color: var(--status-watched-text);
   font-size: 11px;
   line-height: 1.35;
   display: -webkit-box;
@@ -4652,7 +4708,8 @@ body.legal-page {
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background: rgba(5, 5, 8, 0.78);
+  padding-bottom: max(16px, env(safe-area-inset-bottom));
+  background: var(--surface-scrim);
   backdrop-filter: blur(8px);
 }
 
@@ -4663,11 +4720,11 @@ body.legal-page {
 .private-note-card {
   width: 100%;
   max-width: 460px;
-  border-radius: 16px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: #111116;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--hairline-rail);
+  background: var(--surface-panel);
   padding: 20px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  box-shadow: var(--shadow-stage);
 }
 
 .private-note-header {
@@ -4682,14 +4739,14 @@ body.legal-page {
   margin: 0;
   font-size: 16px;
   font-weight: 600;
-  color: #f9fafb;
+  color: var(--ink-primary);
 }
 
 .private-note-subtitle {
   margin: 4px 0 0;
   font-size: 12px;
   line-height: 1.4;
-  color: #9ca3af;
+  color: var(--ink-muted);
 }
 
 .private-note-form {
@@ -4707,25 +4764,25 @@ body.legal-page {
 .private-note-label {
   font-size: 12px;
   font-weight: 600;
-  color: #d1d5db;
+  color: var(--ink-secondary);
 }
 
 .private-note-hint {
   font-weight: 400;
-  color: #9ca3af;
+  color: var(--ink-muted);
 }
 
 .private-note-textarea,
 .private-note-input {
   width: 100%;
   box-sizing: border-box;
-  border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: #09090d;
-  color: #f9fafb;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hairline-rail);
+  background: var(--surface-nav);
+  color: var(--ink-primary);
   padding: 10px 12px;
   font-family: inherit;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.45;
   resize: vertical;
 }
@@ -4733,12 +4790,12 @@ body.legal-page {
 .private-note-textarea:focus,
 .private-note-input:focus {
   outline: none;
-  border-color: rgba(134, 239, 172, 0.6);
+  border-color: var(--hairline-focus);
 }
 
 .private-note-status {
   font-size: 12px;
-  color: #fca5a5;
+  color: var(--accent-error-text);
 }
 
 .private-note-actions {
@@ -4753,4 +4810,129 @@ body.legal-page {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* Private Tag Filter Strip */
+.private-tag-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 12px;
+}
+
+.private-tag-filter-bar[hidden] {
+  display: none;
+}
+
+.private-tag-pill {
+  padding: 4px 10px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--hairline-rail);
+  background: var(--surface-card);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.private-tag-pill.active {
+  border-color: var(--status-watched-border);
+  background: var(--status-watched-bg);
+  color: var(--status-watched-text);
+}
+
+/* Bulk Multi-Select */
+.bulk-select-toggle.active {
+  border-color: var(--accent-linear-border);
+  background: var(--accent-linear-subtle);
+  color: var(--accent-linear-text);
+}
+
+.bulk-action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--accent-linear-border);
+  background: var(--accent-linear-subtle);
+}
+
+.bulk-action-bar[hidden] {
+  display: none;
+}
+
+.bulk-selected-count {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.bulk-action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.vault-poster-card.is-bulk-selected,
+.table-row.is-bulk-selected {
+  outline: 2px solid var(--accent-linear);
+  outline-offset: -2px;
+}
+
+/* Command Palette */
+.command-palette-card {
+  padding: 12px;
+  max-width: 520px;
+}
+
+.command-palette-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  max-height: 300px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.command-palette-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .command-palette-item:hover,
+  .command-palette-item.is-active {
+    background: var(--surface-active);
+    border-color: var(--hairline-rail);
+    color: var(--ink-primary);
+  }
+}
+
+.command-palette-kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+/* Feed Slide Note Button */
+.feed-note-btn.has-encrypted-note {
+  color: var(--status-watched-text);
+  border-color: var(--status-watched-border);
 }

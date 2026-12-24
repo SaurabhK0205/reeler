@@ -594,6 +594,29 @@ let privateNoteOpenToken = 0;
 let privateNoteDecryptFailed = false;
 let lastPrivateNoteTriggerEl = null;
 const pendingNoteSaves = new Set();
+const decryptedNoteTagsByReelId = new Map();
+let activePrivateTagFilter = '';
+let bulkSelectMode = false;
+const bulkSelectedIds = new Set();
+let cancelActiveSecretPrompt = null;
+let lastCommandPaletteTriggerEl = null;
+
+function trapModalTabKey(modalEl, e) {
+  if (e.key !== 'Tab' || !modalEl) return;
+  const focusable = Array.from(
+    modalEl.querySelectorAll('button:not([disabled]), textarea:not([disabled]), input:not([disabled]), a[href]')
+  ).filter((node) => !node.hidden && node.offsetParent !== null);
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+}
 
 function createLockSvg(size = 13) {
   return svgEl({ width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' }, [
@@ -622,7 +645,10 @@ function syncVaultPinButtonUI() {
 function syncSwitchVaultButtonVisibility() {
   if (!switchVaultBtn) return;
   const gateOpen = Boolean(vaultGateScreen && !vaultGateScreen.classList.contains('is-hidden'));
-  switchVaultBtn.hidden = gateOpen || !isVaultAuthenticated();
+  const authed = isVaultAuthenticated();
+  switchVaultBtn.hidden = gateOpen || !authed;
+  const cmdBtn = document.getElementById('cmd-palette-btn');
+  if (cmdBtn) cmdBtn.hidden = gateOpen || !authed;
   syncVaultPinButtonUI();
 }
 
@@ -1594,9 +1620,110 @@ function renderInitialSkeletons() {
 /**
  * Initializes the vault application, restores URL state, binds events, and loads data in parallel.
  */
+function promptMaskedSecretModal(options = {}) {
+  if (typeof cancelActiveSecretPrompt === 'function') {
+    cancelActiveSecretPrompt();
+  }
+  return new Promise((resolve) => {
+    const modal = document.getElementById('passphrase-modal');
+    const titleEl = document.getElementById('passphrase-modal-title');
+    const subEl = document.getElementById('passphrase-modal-subtitle');
+    const labelEl = document.getElementById('passphrase-input-label');
+    const inputEl = document.getElementById('passphrase-input');
+    const submitBtn = document.getElementById('passphrase-submit-btn');
+    const cancelBtn = document.getElementById('passphrase-cancel-btn');
+    const closeBtn = document.getElementById('passphrase-close-btn');
+    const formEl = document.getElementById('passphrase-form');
+    const statusEl = document.getElementById('passphrase-status');
+
+    if (!modal || !inputEl || !formEl) {
+      const fallback = window.prompt(options.title || 'Enter secret:');
+      resolve(fallback === null ? null : fallback);
+      return;
+    }
+
+    const triggerEl = document.activeElement;
+    if (titleEl) titleEl.textContent = options.title || 'Unlock Zero-Knowledge Notes';
+    if (subEl) subEl.textContent = options.subtitle || '';
+    if (labelEl) labelEl.textContent = options.label || 'Passphrase';
+    if (submitBtn) submitBtn.textContent = options.submitLabel || 'Unlock';
+    inputEl.value = '';
+    inputEl.placeholder = options.placeholder || 'Enter passphrase...';
+    inputEl.setAttribute('inputmode', options.numeric ? 'numeric' : 'text');
+    if (statusEl) {
+      statusEl.hidden = true;
+      statusEl.textContent = '';
+    }
+
+    let settled = false;
+    const cleanup = (value) => {
+      if (settled) return;
+      settled = true;
+      if (cancelActiveSecretPrompt === onCancel) {
+        cancelActiveSecretPrompt = null;
+      }
+      modal.hidden = true;
+      inputEl.value = '';
+      formEl.removeEventListener('submit', onSubmit);
+      cancelBtn?.removeEventListener('click', onCancel);
+      closeBtn?.removeEventListener('click', onCancel);
+      modal.removeEventListener('click', onBackdrop);
+      modal.removeEventListener('keydown', onKeydown);
+      if (triggerEl && typeof triggerEl.focus === 'function' && triggerEl.isConnected) {
+        triggerEl.focus();
+      }
+      resolve(value);
+    };
+
+    const onCancel = () => cleanup(null);
+    cancelActiveSecretPrompt = onCancel;
+    const onBackdrop = (e) => {
+      if (e.target === modal) cleanup(null);
+    };
+    const onKeydown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        cleanup(null);
+        return;
+      }
+      trapModalTabKey(modal, e);
+    };
+    const onSubmit = (e) => {
+      e.preventDefault();
+      const val = inputEl.value.trim();
+      if (!val) {
+        if (statusEl) {
+          statusEl.textContent = options.emptyError || 'Please enter a value.';
+          statusEl.hidden = false;
+        }
+        inputEl.focus();
+        return;
+      }
+      cleanup(val);
+    };
+
+    formEl.addEventListener('submit', onSubmit);
+    cancelBtn?.addEventListener('click', onCancel);
+    closeBtn?.addEventListener('click', onCancel);
+    modal.addEventListener('click', onBackdrop);
+    modal.addEventListener('keydown', onKeydown);
+
+    modal.hidden = false;
+    inputEl.focus();
+  });
+}
+
 async function promptAndVerifyVaultPin() {
   for (let attempt = 0; attempt < 3; attempt++) {
-    const enteredPin = window.prompt('Enter your Vault PIN to unlock your saved items:');
+    const enteredPin = await promptMaskedSecretModal({
+      title: 'Enter Vault PIN',
+      subtitle: 'Enter your 4-8 digit Vault PIN to unlock your saved items.',
+      label: 'Vault PIN',
+      placeholder: '4-8 digit PIN',
+      submitLabel: 'Unlock Vault',
+      emptyError: 'Please enter your Vault PIN.',
+      numeric: true,
+    });
     if (enteredPin === null) {
       showToast('Vault PIN is required to unlock your saved items.', 'info');
       return false;
@@ -1625,6 +1752,10 @@ async function promptAndVerifyVaultPin() {
 }
 
 function clearRenderedEncryptedNotesUI() {
+  decryptedNoteTagsByReelId.clear();
+  activePrivateTagFilter = '';
+  renderPrivateTagFilterBar();
+  applyPrivateTagFilterToDOM();
   document.querySelectorAll('.card-encrypted-note-chip').forEach((chip) => {
     chip.hidden = true;
     chip.textContent = '';
@@ -1643,14 +1774,29 @@ function clearRenderedEncryptedNotesUI() {
 function lockAllNoteCrypto() {
   noteCryptoOperationGen += 1;
   privateNoteOpenToken += 1;
+  if (typeof cancelActiveSecretPrompt === 'function') {
+    cancelActiveSecretPrompt();
+  }
   window.ReelerCrypto?.lock?.();
   clearRenderedEncryptedNotesUI();
   syncVaultPinButtonUI();
 }
 
 async function promptAndUnlockNotePassphrase() {
-  const entered = window.prompt('Enter your client-only Zero-Knowledge Note Passphrase (never sent to the server):');
+  const opGen = noteCryptoOperationGen;
+  const sessionGen = vaultSessionGeneration;
+  const entered = await promptMaskedSecretModal({
+    title: 'Unlock Zero-Knowledge Notes',
+    subtitle: 'Enter your client-only Note Passphrase. It stays in browser memory and is never sent to the server.',
+    label: 'Note Passphrase',
+    placeholder: 'At least 4 characters...',
+    submitLabel: 'Unlock Notes',
+    emptyError: 'Note Passphrase must be at least 4 characters.',
+  });
   if (entered === null) return false;
+  if (opGen !== noteCryptoOperationGen || sessionGen !== vaultSessionGeneration || !isVaultAuthenticated()) {
+    return false;
+  }
   const trimmed = entered.trim();
   if (trimmed.length < 4) {
     showToast('Note Passphrase must be at least 4 characters.', 'error');
@@ -1684,7 +1830,85 @@ async function handleVaultPinButtonClick() {
   await ensureCryptoUnlockedForNotes();
 }
 
+function renderPrivateTagFilterBar() {
+  const bar = document.getElementById('private-tag-filter-bar');
+  if (!bar) return;
+  const tagCounts = new Map();
+  for (const tags of decryptedNoteTagsByReelId.values()) {
+    for (const tag of tags) {
+      const normalized = String(tag).trim().toLowerCase();
+      if (!normalized) continue;
+      tagCounts.set(normalized, (tagCounts.get(normalized) || 0) + 1);
+    }
+  }
+  if (activePrivateTagFilter && !tagCounts.has(activePrivateTagFilter)) {
+    activePrivateTagFilter = '';
+  }
+  if (tagCounts.size === 0) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  const pills = [
+    el(
+      'button',
+      {
+        className: `private-tag-pill ${activePrivateTagFilter === '' ? 'active' : ''}`,
+        attrs: { type: 'button', 'data-private-tag': '' },
+        text: 'All Notes',
+      }
+    ),
+  ];
+  for (const [tag, count] of Array.from(tagCounts.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
+    pills.push(
+      el(
+        'button',
+        {
+          className: `private-tag-pill ${activePrivateTagFilter === tag ? 'active' : ''}`,
+          attrs: { type: 'button', 'data-private-tag': tag },
+          text: `#${tag} (${count})`,
+        }
+      )
+    );
+  }
+  bar.replaceChildren(...pills);
+  bar.hidden = false;
+  bar.querySelectorAll('.private-tag-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tag = btn.getAttribute('data-private-tag') || '';
+      activePrivateTagFilter = activePrivateTagFilter === tag ? '' : tag;
+      renderPrivateTagFilterBar();
+      applyPrivateTagFilterToDOM();
+    });
+  });
+}
+
+function applyPrivateTagFilterToDOM() {
+  const targetTag = activePrivateTagFilter;
+  const shouldShow = (reelId) => {
+    if (!targetTag) return true;
+    const tags = decryptedNoteTagsByReelId.get(reelId) || [];
+    return tags.some((t) => String(t).trim().toLowerCase() === targetTag);
+  };
+  reelsGrid?.querySelectorAll('.vault-poster-card').forEach((card) => {
+    const id = card.getAttribute('data-id');
+    card.hidden = !shouldShow(id);
+  });
+  reelsTableBody?.querySelectorAll('.table-row').forEach((row) => {
+    const id = row.getAttribute('data-id');
+    row.hidden = !shouldShow(id);
+  });
+}
+
 function syncReelEncryptedNoteUI(reelId, encryptedNote, decryptedPayload) {
+  if (decryptedPayload && Array.isArray(decryptedPayload.tags) && decryptedPayload.tags.length > 0) {
+    decryptedNoteTagsByReelId.set(reelId, decryptedPayload.tags);
+  } else {
+    decryptedNoteTagsByReelId.delete(reelId);
+  }
+  renderPrivateTagFilterBar();
+  applyPrivateTagFilterToDOM();
+
   const escapedId = CSS.escape(String(reelId));
   const hasNote = Boolean(encryptedNote);
   const previewText = decryptedPayload
@@ -1725,6 +1949,145 @@ function syncReelEncryptedNoteUI(reelId, encryptedNote, decryptedPayload) {
       btn.setAttribute('title', previewText || (hasNote ? 'View or edit Zero-Knowledge Private Note' : 'Add Zero-Knowledge Private Note'));
     }
   }
+
+  const feedBtn = feedScrollTrack?.querySelector(`.feed-reel-slide[data-reel-id="${escapedId}"] .feed-note-btn`);
+  if (feedBtn) {
+    feedBtn.classList.toggle('has-encrypted-note', hasNote);
+    feedBtn.setAttribute('title', previewText || (hasNote ? 'View or edit Zero-Knowledge Private Note' : 'Add Zero-Knowledge Private Note'));
+  }
+}
+
+function updateBulkSelectionUI() {
+  const toggleBtn = document.getElementById('bulk-select-toggle');
+  const bar = document.getElementById('bulk-action-bar');
+  const countEl = document.getElementById('bulk-selected-count');
+  if (toggleBtn) {
+    toggleBtn.classList.toggle('active', bulkSelectMode);
+    toggleBtn.setAttribute('aria-pressed', String(bulkSelectMode));
+  }
+  if (bar) {
+    bar.hidden = !bulkSelectMode;
+  }
+  if (countEl) {
+    countEl.textContent = `${bulkSelectedIds.size} selected`;
+  }
+  reelsGrid?.querySelectorAll('.vault-poster-card').forEach((card) => {
+    const id = card.getAttribute('data-id');
+    const selected = bulkSelectMode && bulkSelectedIds.has(id);
+    card.classList.toggle('is-bulk-selected', selected);
+    card.setAttribute('aria-selected', String(selected));
+  });
+  reelsTableBody?.querySelectorAll('.table-row').forEach((row) => {
+    const id = row.getAttribute('data-id');
+    const selected = bulkSelectMode && bulkSelectedIds.has(id);
+    row.classList.toggle('is-bulk-selected', selected);
+    row.setAttribute('aria-selected', String(selected));
+  });
+}
+
+function toggleBulkSelectMode(forceState) {
+  bulkSelectMode = typeof forceState === 'boolean' ? forceState : !bulkSelectMode;
+  if (!bulkSelectMode) {
+    bulkSelectedIds.clear();
+  }
+  updateBulkSelectionUI();
+}
+
+function toggleBulkSelectItem(reelId) {
+  if (!bulkSelectMode) return;
+  if (bulkSelectedIds.has(reelId)) {
+    bulkSelectedIds.delete(reelId);
+  } else {
+    bulkSelectedIds.add(reelId);
+  }
+  updateBulkSelectionUI();
+}
+
+async function applyBulkWatchStatus(nextStatus) {
+  const ids = Array.from(bulkSelectedIds);
+  if (ids.length === 0) {
+    showToast('Select at least one item first.', 'info');
+    return;
+  }
+  try {
+    await Promise.allSettled(ids.map((id) => updateReelStatus(id, nextStatus)));
+    const succeededCount = ids.filter((id) => state.reels.find((r) => r.id === id)?.watch_status === nextStatus).length;
+    const failedCount = ids.length - succeededCount;
+    if (failedCount > 0) {
+      showToast(`Updated ${succeededCount} item(s); ${failedCount} failed or skipped.`, 'error');
+    } else {
+      showToast(`Updated ${succeededCount} item(s).`, 'success');
+    }
+  } catch (_) {
+    showToast('Failed to update selected items.', 'error');
+  } finally {
+    toggleBulkSelectMode(false);
+  }
+}
+
+function getCommandPaletteCommands() {
+  return [
+    { id: 'all', label: 'Filter: All Items', kbd: 'Filter', run: () => document.getElementById('metric-filter-all')?.click() },
+    { id: 'later', label: 'Filter: Watch Later', kbd: 'Filter', run: () => document.getElementById('metric-filter-later')?.click() },
+    { id: 'watched', label: 'Filter: Watched', kbd: 'Filter', run: () => document.getElementById('metric-filter-watched')?.click() },
+    {
+      id: 'notes-lock',
+      label: window.ReelerCrypto?.isUnlocked?.() ? 'Lock Zero-Knowledge Notes' : 'Unlock Zero-Knowledge Notes',
+      kbd: 'Privacy',
+      run: () => handleVaultPinButtonClick(),
+    },
+    { id: 'grid', label: 'View: Poster Grid', kbd: 'View', run: () => applyViewMode('grid') },
+    { id: 'list', label: 'View: Dense List', kbd: 'View', run: () => applyViewMode('list') },
+    { id: 'select', label: 'Toggle Bulk Select Mode', kbd: 'Action', run: () => toggleBulkSelectMode() },
+    { id: 'import', label: 'Import Instagram Archive (saved_posts.json)', kbd: 'Action', run: () => importBtn?.click() },
+    { id: 'switch', label: 'Switch Vault / Sign Out', kbd: 'Account', run: () => handleSwitchVault() },
+  ];
+}
+
+function closeCommandPalette(options = {}) {
+  const modal = document.getElementById('command-palette-modal');
+  if (modal) modal.hidden = true;
+  const trigger = lastCommandPaletteTriggerEl;
+  lastCommandPaletteTriggerEl = null;
+  if (options.restoreFocus !== false && trigger && typeof trigger.focus === 'function' && trigger.isConnected) {
+    trigger.focus();
+  }
+}
+
+function renderCommandPaletteList(query = '') {
+  const listEl = document.getElementById('command-palette-list');
+  if (!listEl) return;
+  const q = query.trim().toLowerCase();
+  const commands = getCommandPaletteCommands().filter((c) => !q || c.label.toLowerCase().includes(q));
+  const items = commands.map((cmd, idx) => {
+    const btn = el(
+      'button',
+      {
+        className: `command-palette-item ${idx === 0 ? 'is-active' : ''}`,
+        attrs: { type: 'button', role: 'option' },
+      },
+      el('span', { text: cmd.label }),
+      el('span', { className: 'command-palette-kbd', text: cmd.kbd })
+    );
+    btn.addEventListener('click', () => {
+      closeCommandPalette({ restoreFocus: true });
+      cmd.run();
+    });
+    return el('li', {}, btn);
+  });
+  listEl.replaceChildren(...items);
+}
+
+function openCommandPalette() {
+  if (!isVaultAuthenticated()) return;
+  const modal = document.getElementById('command-palette-modal');
+  const input = document.getElementById('command-palette-input');
+  if (!modal || !input) return;
+  lastCommandPaletteTriggerEl = document.activeElement;
+  input.value = '';
+  renderCommandPaletteList('');
+  modal.hidden = false;
+  input.focus();
 }
 
 async function hydrateEncryptedNotePreviews() {
@@ -2847,6 +3210,10 @@ function createGridCard(reel, rankNum) {
 
   const posterPlayTrigger = card.querySelector('.poster-play-trigger');
   posterPlayTrigger.addEventListener('click', () => {
+    if (bulkSelectMode) {
+      toggleBulkSelectItem(reel.id);
+      return;
+    }
     openReelsFeed(reel, posterPlayTrigger);
   });
 
@@ -3149,6 +3516,10 @@ function createTableRow(reel, rankNum) {
 
   row.addEventListener('click', (e) => {
     if (e.target.closest('a') || e.target.closest('button')) return;
+    if (bulkSelectMode) {
+      toggleBulkSelectItem(reel.id);
+      return;
+    }
     openReelsFeed(reel, row.querySelector('.btn-table-play'));
   });
 
@@ -3168,6 +3539,10 @@ function createTableRow(reel, rankNum) {
   const tablePlayBtn = row.querySelector('.btn-table-play');
   tablePlayBtn.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (bulkSelectMode) {
+      toggleBulkSelectItem(reel.id);
+      return;
+    }
     openReelsFeed(reel, tablePlayBtn);
   });
 
@@ -3442,6 +3817,8 @@ function renderReels(options = {}) {
   if (state.viewMode === 'grid') {
     observeGridCardsForThumbnails();
   }
+  updateBulkSelectionUI();
+  applyPrivateTagFilterToDOM();
   hydrateEncryptedNotePreviews();
 }
 
@@ -4975,6 +5352,24 @@ function createFeedSlide(reel, index) {
             el(
               'button',
               {
+                className: `rail-action-btn feed-note-btn ${reel.encrypted_note ? 'has-encrypted-note' : ''}`,
+                attrs: {
+                  type: 'button',
+                  'data-action': 'feed-note',
+                  title: reel.encrypted_note ? 'View or edit Zero-Knowledge Private Note' : 'Add Zero-Knowledge Private Note',
+                  'aria-label': 'Private encrypted note',
+                },
+              },
+              createLockSvg(17)
+            ),
+            el('span', { className: 'rail-action-sublabel', text: 'Note' })
+          ),
+          el(
+            'div',
+            { className: 'rail-action-item' },
+            el(
+              'button',
+              {
                 className: 'rail-action-btn',
                 attrs: {
                   type: 'button',
@@ -5085,6 +5480,12 @@ function createFeedSlide(reel, index) {
       const latestStatus = state.reels.find((r) => r.id === reel.id)?.watch_status || reel.watch_status;
       const newStatus = latestStatus === 'watch_later' ? 'unwatched' : 'watch_later';
       await updateReelStatus(reel.id, newStatus);
+      return;
+    }
+
+    const noteBtn = e.target.closest('[data-action="feed-note"]');
+    if (noteBtn) {
+      await openPrivateNoteModal(reel.id, noteBtn);
       return;
     }
 
@@ -5992,6 +6393,32 @@ function setupEventListeners() {
   viewModeGridBtn.addEventListener('click', () => applyViewMode('grid'));
   viewModeListBtn.addEventListener('click', () => applyViewMode('list'));
 
+  document.getElementById('bulk-select-toggle')?.addEventListener('click', () => toggleBulkSelectMode());
+  document.getElementById('bulk-cancel-btn')?.addEventListener('click', () => toggleBulkSelectMode(false));
+  document.getElementById('bulk-mark-later-btn')?.addEventListener('click', () => applyBulkWatchStatus('watch_later'));
+  document.getElementById('bulk-mark-watched-btn')?.addEventListener('click', () => applyBulkWatchStatus('watched'));
+
+  document.getElementById('cmd-palette-btn')?.addEventListener('click', openCommandPalette);
+  const cmdModal = document.getElementById('command-palette-modal');
+  const cmdInput = document.getElementById('command-palette-input');
+  cmdInput?.addEventListener('input', () => renderCommandPaletteList(cmdInput.value));
+  cmdModal?.addEventListener('click', (e) => {
+    if (e.target === cmdModal) closeCommandPalette();
+  });
+  cmdModal?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeCommandPalette();
+      return;
+    }
+    if (e.key === 'Enter' && document.activeElement === cmdInput) {
+      e.preventDefault();
+      cmdModal.querySelector('.command-palette-item')?.click();
+      return;
+    }
+    trapModalTabKey(cmdModal, e);
+  });
+
   document.getElementById('vault-pin-btn')?.addEventListener('click', handleVaultPinButtonClick);
   document.getElementById('private-note-close-btn')?.addEventListener('click', closePrivateNoteModal);
   document.getElementById('private-note-cancel-btn')?.addEventListener('click', closePrivateNoteModal);
@@ -6194,6 +6621,17 @@ function setupEventListeners() {
   });
 
   window.addEventListener('keydown', (e) => {
+    const privateNoteModalEl = document.getElementById('private-note-modal');
+    const passphraseModalEl = document.getElementById('passphrase-modal');
+    const cmdPaletteModalEl = document.getElementById('command-palette-modal');
+    if (
+      (privateNoteModalEl && !privateNoteModalEl.hidden) ||
+      (passphraseModalEl && !passphraseModalEl.hidden) ||
+      (cmdPaletteModalEl && !cmdPaletteModalEl.hidden)
+    ) {
+      return;
+    }
+
     if (feedModal.classList.contains('active')) {
       handleModalKeydown(e);
       return;
@@ -6213,8 +6651,8 @@ function setupEventListeners() {
 
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      searchInput.focus();
-      searchInput.select();
+      if (cmdPaletteModalEl && !cmdPaletteModalEl.hidden) closeCommandPalette();
+      else openCommandPalette();
       return;
     }
 

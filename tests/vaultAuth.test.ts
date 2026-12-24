@@ -809,9 +809,9 @@ test('Frontend CSS tokens, locked workspace isolation, and optical craft invaria
   );
 
   // 4. HTML cache-busting query versions and PWA manifest stay aligned
-  assert.ok(html.includes('style.css?v=4.9'), 'index.html must reference style.css?v=4.9');
+  assert.ok(html.includes('style.css?v=5.0'), 'index.html must reference style.css?v=5.0');
   assert.ok(html.includes('vaultCrypto.js?v=1.0'), 'index.html must reference vaultCrypto.js?v=1.0');
-  assert.ok(html.includes('app.js?v=4.9'), 'index.html must reference app.js?v=4.9');
+  assert.ok(html.includes('app.js?v=5.0'), 'index.html must reference app.js?v=5.0');
   assert.ok(html.includes('rel="manifest" href="/manifest.json"'), 'index.html must reference /manifest.json');
   assert.ok(html.includes('name="apple-mobile-web-app-capable"'), 'index.html must support standalone iOS web app mode');
 
