@@ -25,5 +25,19 @@
     "META_GRAPH_API_VERSION": "v27.0",
     "TRUST_PROXY": "1",
     "ALLOW_INSECURE_WEBHOOK": "false"
+  },
+  "env": {
+    "staging": {
+      "name": "reeler-staging",
+      "triggers": {
+        "crons": []
+      },
+      "vars": {
+        "NODE_ENV": "staging",
+        "META_GRAPH_API_VERSION": "v27.0",
+        "TRUST_PROXY": "1",
+        "ALLOW_INSECURE_WEBHOOK": "false"
+      }
+    }
   }
 }
