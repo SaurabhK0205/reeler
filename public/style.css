@@ -4410,6 +4410,8 @@ kbd {
   .creator-chip,
   .strip-reset-btn,
   .card-bookmark-btn,
+  .card-note-btn,
+  .card-note-btn:active,
   .status-pill-toggle,
   .poster-actual-img,
   .play-icon-box,
@@ -4426,6 +4428,11 @@ kbd {
   .vault-gate-signout-btn {
     transition-property: opacity;
     transition-duration: 0.12s;
+    transform: none !important;
+  }
+  .card-note-btn,
+  .card-note-btn:active {
+    transition: none !important;
     transform: none !important;
   }
   .vault-poster-card:hover,
@@ -4622,7 +4629,10 @@ button,
 @media (pointer: coarse) {
   input,
   textarea,
-  select {
+  select,
+  .private-note-textarea,
+  .private-note-input,
+  .command-palette-input {
     font-size: 16px;
   }
 }
@@ -4631,6 +4641,10 @@ button,
   height: 100dvh;
   padding-top: env(safe-area-inset-top);
   padding-bottom: env(safe-area-inset-bottom);
+}
+
+.reels-feed-modal .feed-top-bar {
+  top: env(safe-area-inset-top);
 }
 
 .nav-btn-pin.is-unlocked {
@@ -4836,6 +4850,7 @@ button,
 
 .bulk-action-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -4858,6 +4873,7 @@ button,
 
 .bulk-action-buttons {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }

@@ -598,6 +598,25 @@ const decryptedNoteTagsByReelId = new Map();
 let activePrivateTagFilter = '';
 let bulkSelectMode = false;
 const bulkSelectedIds = new Set();
+let cancelActiveSecretPrompt = null;
+let lastCommandPaletteTriggerEl = null;
+
+function trapModalTabKey(modalEl, e) {
+  if (e.key !== 'Tab' || !modalEl) return;
+  const focusable = Array.from(
+    modalEl.querySelectorAll('button:not([disabled]), textarea:not([disabled]), input:not([disabled]), a[href]')
+  ).filter((node) => !node.hidden && node.offsetParent !== null);
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+}
 
 function createLockSvg(size = 13) {
   return svgEl({ width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' }, [
@@ -1602,6 +1621,9 @@ function renderInitialSkeletons() {
  * Initializes the vault application, restores URL state, binds events, and loads data in parallel.
  */
 function promptMaskedSecretModal(options = {}) {
+  if (typeof cancelActiveSecretPrompt === 'function') {
+    cancelActiveSecretPrompt();
+  }
   return new Promise((resolve) => {
     const modal = document.getElementById('passphrase-modal');
     const titleEl = document.getElementById('passphrase-modal-title');
@@ -1637,6 +1659,9 @@ function promptMaskedSecretModal(options = {}) {
     const cleanup = (value) => {
       if (settled) return;
       settled = true;
+      if (cancelActiveSecretPrompt === onCancel) {
+        cancelActiveSecretPrompt = null;
+      }
       modal.hidden = true;
       inputEl.value = '';
       formEl.removeEventListener('submit', onSubmit);
@@ -1651,6 +1676,7 @@ function promptMaskedSecretModal(options = {}) {
     };
 
     const onCancel = () => cleanup(null);
+    cancelActiveSecretPrompt = onCancel;
     const onBackdrop = (e) => {
       if (e.target === modal) cleanup(null);
     };
@@ -1658,7 +1684,9 @@ function promptMaskedSecretModal(options = {}) {
       if (e.key === 'Escape') {
         e.preventDefault();
         cleanup(null);
+        return;
       }
+      trapModalTabKey(modal, e);
     };
     const onSubmit = (e) => {
       e.preventDefault();
@@ -1746,12 +1774,17 @@ function clearRenderedEncryptedNotesUI() {
 function lockAllNoteCrypto() {
   noteCryptoOperationGen += 1;
   privateNoteOpenToken += 1;
+  if (typeof cancelActiveSecretPrompt === 'function') {
+    cancelActiveSecretPrompt();
+  }
   window.ReelerCrypto?.lock?.();
   clearRenderedEncryptedNotesUI();
   syncVaultPinButtonUI();
 }
 
 async function promptAndUnlockNotePassphrase() {
+  const opGen = noteCryptoOperationGen;
+  const sessionGen = vaultSessionGeneration;
   const entered = await promptMaskedSecretModal({
     title: 'Unlock Zero-Knowledge Notes',
     subtitle: 'Enter your client-only Note Passphrase. It stays in browser memory and is never sent to the server.',
@@ -1761,6 +1794,9 @@ async function promptAndUnlockNotePassphrase() {
     emptyError: 'Note Passphrase must be at least 4 characters.',
   });
   if (entered === null) return false;
+  if (opGen !== noteCryptoOperationGen || sessionGen !== vaultSessionGeneration || !isVaultAuthenticated()) {
+    return false;
+  }
   const trimmed = entered.trim();
   if (trimmed.length < 4) {
     showToast('Note Passphrase must be at least 4 characters.', 'error');
@@ -1804,6 +1840,9 @@ function renderPrivateTagFilterBar() {
       if (!normalized) continue;
       tagCounts.set(normalized, (tagCounts.get(normalized) || 0) + 1);
     }
+  }
+  if (activePrivateTagFilter && !tagCounts.has(activePrivateTagFilter)) {
+    activePrivateTagFilter = '';
   }
   if (tagCounts.size === 0) {
     bar.hidden = true;
@@ -1910,6 +1949,12 @@ function syncReelEncryptedNoteUI(reelId, encryptedNote, decryptedPayload) {
       btn.setAttribute('title', previewText || (hasNote ? 'View or edit Zero-Knowledge Private Note' : 'Add Zero-Knowledge Private Note'));
     }
   }
+
+  const feedBtn = feedScrollTrack?.querySelector(`.feed-reel-slide[data-reel-id="${escapedId}"] .feed-note-btn`);
+  if (feedBtn) {
+    feedBtn.classList.toggle('has-encrypted-note', hasNote);
+    feedBtn.setAttribute('title', previewText || (hasNote ? 'View or edit Zero-Knowledge Private Note' : 'Add Zero-Knowledge Private Note'));
+  }
 }
 
 function updateBulkSelectionUI() {
@@ -1928,11 +1973,15 @@ function updateBulkSelectionUI() {
   }
   reelsGrid?.querySelectorAll('.vault-poster-card').forEach((card) => {
     const id = card.getAttribute('data-id');
-    card.classList.toggle('is-bulk-selected', bulkSelectMode && bulkSelectedIds.has(id));
+    const selected = bulkSelectMode && bulkSelectedIds.has(id);
+    card.classList.toggle('is-bulk-selected', selected);
+    card.setAttribute('aria-selected', String(selected));
   });
   reelsTableBody?.querySelectorAll('.table-row').forEach((row) => {
     const id = row.getAttribute('data-id');
-    row.classList.toggle('is-bulk-selected', bulkSelectMode && bulkSelectedIds.has(id));
+    const selected = bulkSelectMode && bulkSelectedIds.has(id);
+    row.classList.toggle('is-bulk-selected', selected);
+    row.setAttribute('aria-selected', String(selected));
   });
 }
 
@@ -1961,12 +2010,13 @@ async function applyBulkWatchStatus(nextStatus) {
     return;
   }
   try {
-    const results = await Promise.allSettled(ids.map((id) => updateReelStatus(id, nextStatus)));
-    const failedCount = results.filter((r) => r.status === 'rejected').length;
+    await Promise.allSettled(ids.map((id) => updateReelStatus(id, nextStatus)));
+    const succeededCount = ids.filter((id) => state.reels.find((r) => r.id === id)?.watch_status === nextStatus).length;
+    const failedCount = ids.length - succeededCount;
     if (failedCount > 0) {
-      showToast(`Updated ${ids.length - failedCount} item(s); ${failedCount} failed.`, 'error');
+      showToast(`Updated ${succeededCount} item(s); ${failedCount} failed or skipped.`, 'error');
     } else {
-      showToast(`Updated ${ids.length} item(s).`, 'success');
+      showToast(`Updated ${succeededCount} item(s).`, 'success');
     }
   } catch (_) {
     showToast('Failed to update selected items.', 'error');
@@ -1994,9 +2044,14 @@ function getCommandPaletteCommands() {
   ];
 }
 
-function closeCommandPalette() {
+function closeCommandPalette(options = {}) {
   const modal = document.getElementById('command-palette-modal');
   if (modal) modal.hidden = true;
+  const trigger = lastCommandPaletteTriggerEl;
+  lastCommandPaletteTriggerEl = null;
+  if (options.restoreFocus !== false && trigger && typeof trigger.focus === 'function' && trigger.isConnected) {
+    trigger.focus();
+  }
 }
 
 function renderCommandPaletteList(query = '') {
@@ -2015,7 +2070,7 @@ function renderCommandPaletteList(query = '') {
       el('span', { className: 'command-palette-kbd', text: cmd.kbd })
     );
     btn.addEventListener('click', () => {
-      closeCommandPalette();
+      closeCommandPalette({ restoreFocus: true });
       cmd.run();
     });
     return el('li', {}, btn);
@@ -2028,6 +2083,7 @@ function openCommandPalette() {
   const modal = document.getElementById('command-palette-modal');
   const input = document.getElementById('command-palette-input');
   if (!modal || !input) return;
+  lastCommandPaletteTriggerEl = document.activeElement;
   input.value = '';
   renderCommandPaletteList('');
   modal.hidden = false;
@@ -3483,6 +3539,10 @@ function createTableRow(reel, rankNum) {
   const tablePlayBtn = row.querySelector('.btn-table-play');
   tablePlayBtn.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (bulkSelectMode) {
+      toggleBulkSelectItem(reel.id);
+      return;
+    }
     openReelsFeed(reel, tablePlayBtn);
   });
 
@@ -3757,6 +3817,8 @@ function renderReels(options = {}) {
   if (state.viewMode === 'grid') {
     observeGridCardsForThumbnails();
   }
+  updateBulkSelectionUI();
+  applyPrivateTagFilterToDOM();
   hydrateEncryptedNotePreviews();
 }
 
@@ -6347,17 +6409,14 @@ function setupEventListeners() {
     if (e.key === 'Escape') {
       e.preventDefault();
       closeCommandPalette();
-    } else if (e.key === 'Enter' && document.activeElement === cmdInput) {
+      return;
+    }
+    if (e.key === 'Enter' && document.activeElement === cmdInput) {
       e.preventDefault();
       cmdModal.querySelector('.command-palette-item')?.click();
+      return;
     }
-  });
-  window.addEventListener('keydown', (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-      e.preventDefault();
-      if (cmdModal && !cmdModal.hidden) closeCommandPalette();
-      else openCommandPalette();
-    }
+    trapModalTabKey(cmdModal, e);
   });
 
   document.getElementById('vault-pin-btn')?.addEventListener('click', handleVaultPinButtonClick);
@@ -6562,6 +6621,17 @@ function setupEventListeners() {
   });
 
   window.addEventListener('keydown', (e) => {
+    const privateNoteModalEl = document.getElementById('private-note-modal');
+    const passphraseModalEl = document.getElementById('passphrase-modal');
+    const cmdPaletteModalEl = document.getElementById('command-palette-modal');
+    if (
+      (privateNoteModalEl && !privateNoteModalEl.hidden) ||
+      (passphraseModalEl && !passphraseModalEl.hidden) ||
+      (cmdPaletteModalEl && !cmdPaletteModalEl.hidden)
+    ) {
+      return;
+    }
+
     if (feedModal.classList.contains('active')) {
       handleModalKeydown(e);
       return;
@@ -6581,8 +6651,8 @@ function setupEventListeners() {
 
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      searchInput.focus();
-      searchInput.select();
+      if (cmdPaletteModalEl && !cmdPaletteModalEl.hidden) closeCommandPalette();
+      else openCommandPalette();
       return;
     }
 
