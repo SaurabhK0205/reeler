@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { httpServerHandler } from 'cloudflare:node';
+import { loadConfig } from './config.ts';
 import { createApp } from './server.ts';
 import { MetaInstagramBotService } from './services/metaInstagramBotService.ts';
 import { ReminderWorker } from './services/reminderWorker.ts';
@@ -23,6 +24,8 @@ interface WorkerExportedHandler {
 }
 
 let cachedNodeHandler: WorkerExportedHandler | null = null;
+let cachedMetaBot: MetaInstagramBotService | null = null;
+let cachedReminderWorker: ReminderWorker | null = null;
 
 function getNodeHandler(): WorkerExportedHandler {
   if (!cachedNodeHandler) {
@@ -35,6 +38,16 @@ function getNodeHandler(): WorkerExportedHandler {
     cachedNodeHandler = httpServerHandler({ port: 8080 }) as unknown as WorkerExportedHandler;
   }
   return cachedNodeHandler;
+}
+
+function getCronServices(): { metaBot: MetaInstagramBotService; reminderWorker: ReminderWorker } {
+  if (!cachedMetaBot) {
+    cachedMetaBot = new MetaInstagramBotService();
+  }
+  if (!cachedReminderWorker) {
+    cachedReminderWorker = new ReminderWorker();
+  }
+  return { metaBot: cachedMetaBot, reminderWorker: cachedReminderWorker };
 }
 
 function isDynamicBackendPath(pathname: string): boolean {
@@ -84,8 +97,8 @@ export default {
     syncWorkerEnvToProcess(env);
 
     const runScheduledTick = async () => {
-      const metaBot = new MetaInstagramBotService();
-      const reminderWorker = new ReminderWorker();
+      const { metaBot, reminderWorker } = getCronServices();
+      const config = loadConfig();
 
       try {
         await metaBot.drainWebhookInbox(15);
@@ -98,6 +111,13 @@ export default {
             errorMessage: err?.message || String(err),
           })
         );
+      }
+
+      // Mirror ReminderWorker.start() prerequisite guard: only claim/dispatch reminders when an outbound channel is configured
+      const hasOutboundChannel =
+        metaBot.isConfigured || (config.instagram.isConfigured && Boolean(config.instagram.adminUsername));
+      if (!hasOutboundChannel) {
+        return;
       }
 
       try {

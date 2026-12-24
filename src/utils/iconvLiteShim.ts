@@ -1,4 +1,4 @@
-import { Transform } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 
 function normalizeEncoding(encoding: string): BufferEncoding {
   const lower = String(encoding || 'utf8').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -22,21 +22,24 @@ export function encode(str: string, encoding = 'utf8'): Buffer {
   return Buffer.from(str, normalizeEncoding(encoding));
 }
 
-export function getDecoder(encoding = 'utf8'): Transform {
-  const enc = normalizeEncoding(encoding);
-  const decoder = new Transform({
-    decodeStrings: true,
-    encoding: 'utf8',
-    transform(chunk, _chunkEnc, callback) {
-      try {
-        const text = Buffer.isBuffer(chunk) ? chunk.toString(enc) : Buffer.from(chunk).toString(enc);
-        callback(null, text);
-      } catch (err) {
-        callback(err as Error);
-      }
+export interface SyncStreamDecoder {
+  write(chunk: Buffer | Uint8Array): string;
+  end(): string;
+}
+
+/**
+ * Implements the synchronous incremental decoder contract expected by `raw-body` / `body-parser`.
+ */
+export function getDecoder(encoding = 'utf8'): SyncStreamDecoder {
+  const decoder = new StringDecoder(normalizeEncoding(encoding));
+  return {
+    write(chunk: Buffer | Uint8Array): string {
+      return decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     },
-  });
-  return decoder;
+    end(): string {
+      return decoder.end();
+    },
+  };
 }
 
 export default {
