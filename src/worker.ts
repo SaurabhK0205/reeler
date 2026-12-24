@@ -114,10 +114,25 @@ export default {
       }
 
       // Mirror ReminderWorker.start() prerequisite guard: only claim/dispatch reminders when an outbound channel is configured
-      const hasOutboundChannel =
-        metaBot.isConfigured || (config.instagram.isConfigured && Boolean(config.instagram.adminUsername));
+      const hasLegacyChannel = config.instagram.isConfigured && Boolean(config.instagram.adminUsername);
+      const hasOutboundChannel = metaBot.isConfigured || hasLegacyChannel;
       if (!hasOutboundChannel) {
         return;
+      }
+
+      if (hasLegacyChannel) {
+        try {
+          await reminderWorker.pollInboundDMs();
+        } catch (err: any) {
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              component: 'cloudflare_cron',
+              event: 'legacy_poll_failed',
+              errorMessage: err?.message || String(err),
+            })
+          );
+        }
       }
 
       try {
