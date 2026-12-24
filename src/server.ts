@@ -29,6 +29,10 @@ export interface CreateAppOptions {
   onArchiveImportPreParse?: (req: express.Request) => void;
   /** Optional execution deadline in milliseconds for archive imports (defaults to 120000ms). */
   archiveImportExecutionTimeoutMs?: number;
+  /** Whether to serve ./public static files and SPA fallback from Express (set false on Cloudflare Workers). */
+  serveStatic?: boolean;
+  /** Whether to start periodic in-memory sweep intervals (set false in serverless isolates). */
+  enableCleanupIntervals?: boolean;
 }
 
 /**
@@ -91,11 +95,13 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     }
   }
 
-  // Periodic unref'd sweep to clean up expired rate-limit records without per-request overhead
-  const importCleanupInterval = setInterval(() => {
-    pruneExpiredImportKeys(Date.now());
-  }, importRateLimitWindowMs);
-  importCleanupInterval.unref();
+  if (options.enableCleanupIntervals !== false) {
+    // Periodic unref'd sweep to clean up expired rate-limit records without per-request overhead
+    const importCleanupInterval = setInterval(() => {
+      pruneExpiredImportKeys(Date.now());
+    }, importRateLimitWindowMs);
+    importCleanupInterval.unref();
+  }
 
   function drainExecutionQueue(): void {
     while (activeExecutions < MAX_CONCURRENT_EXECUTIONS && executionQueue.length > 0) {
@@ -392,30 +398,39 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     apiRouter(req, res, next);
   });
 
-  // Static Frontend files
-  const publicDir = path.join(__dirname, '../public');
-  app.use(express.static(publicDir));
+  if (options.serveStatic !== false) {
+    const staticPageLimiter = rateLimit({
+      windowMs: 60 * 1000,
+      max: 300,
+      standardHeaders: true,
+      legacyHeaders: false,
+    });
 
-  // Explicit compliance pages for Meta App Review and platform policies
-  app.get(['/privacy', '/privacy.html'], (_req, res) => {
-    res.sendFile(path.join(publicDir, 'privacy.html'));
-  });
-  app.get(['/terms', '/terms.html'], (_req, res) => {
-    res.sendFile(path.join(publicDir, 'terms.html'));
-  });
-  app.get(['/data-deletion', '/data-deletion.html'], (_req, res) => {
-    res.sendFile(path.join(publicDir, 'data-deletion.html'));
-  });
+    // Static Frontend files
+    const publicDir = path.join(__dirname, '../public');
+    app.use(express.static(publicDir));
 
-  // Avoid falling through to the 19 KB HTML SPA shell on browser favicon probes
-  app.get('/favicon.ico', (_req, res) => {
-    res.status(204).end();
-  });
+    // Explicit compliance pages for Meta App Review and platform policies
+    app.get(['/privacy', '/privacy.html'], staticPageLimiter, (_req, res) => {
+      res.sendFile(path.join(publicDir, 'privacy.html'));
+    });
+    app.get(['/terms', '/terms.html'], staticPageLimiter, (_req, res) => {
+      res.sendFile(path.join(publicDir, 'terms.html'));
+    });
+    app.get(['/data-deletion', '/data-deletion.html'], staticPageLimiter, (_req, res) => {
+      res.sendFile(path.join(publicDir, 'data-deletion.html'));
+    });
 
-  // Fallback to index.html for SPA-style routing
-  app.get('*', (_req, res) => {
-    res.sendFile(path.join(publicDir, 'index.html'));
-  });
+    // Avoid falling through to the 19 KB HTML SPA shell on browser favicon probes
+    app.get('/favicon.ico', (_req, res) => {
+      res.status(204).end();
+    });
+
+    // Fallback to index.html for SPA-style routing
+    app.get('*', staticPageLimiter, (_req, res) => {
+      res.sendFile(path.join(publicDir, 'index.html'));
+    });
+  }
 
   // Sanitized JSON error handler for malformed payloads, oversize bodies, and unexpected errors
   app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {

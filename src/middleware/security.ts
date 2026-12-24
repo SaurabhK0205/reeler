@@ -109,10 +109,8 @@ export function createRateLimiter(options: RateLimiterOptions): ManagedRateLimit
     }
   };
 
-  const cleanupInterval = setInterval(() => {
-    pruneExpired(Date.now());
-  }, Math.min(windowMs, 60_000));
-  cleanupInterval.unref();
+  let lastCleanupAt = 0;
+  const sweepIntervalMs = Math.min(windowMs, 60_000);
 
   const middleware = (req: Request, res: Response, next: NextFunction): void => {
     if (skip?.(req)) {
@@ -121,6 +119,10 @@ export function createRateLimiter(options: RateLimiterOptions): ManagedRateLimit
     }
 
     const now = Date.now();
+    if (now - lastCleanupAt >= sweepIntervalMs) {
+      lastCleanupAt = now;
+      pruneExpired(now);
+    }
     const key = keyGenerator(req);
     let bucket = buckets.get(key);
 

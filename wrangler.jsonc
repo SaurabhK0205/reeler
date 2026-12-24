@@ -1,0 +1,29 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "reeler",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "alias": {
+    "iconv-lite": "./src/utils/iconvLiteShim.ts"
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS"
+  },
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vars": {
+    "NODE_ENV": "production",
+    "META_GRAPH_API_VERSION": "v27.0",
+    "TRUST_PROXY": "1",
+    "ALLOW_INSECURE_WEBHOOK": "false"
+  }
+}

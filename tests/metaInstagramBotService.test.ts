@@ -3039,10 +3039,11 @@ test('MetaInstagramBotService - greeting and help queries return unified help me
   };
 
   try {
-    const { formatBotHelpMessage } = await import('../src/utils/reelMessages.ts');
+    const { formatBotGreetingMessage, formatBotHelpMessage } = await import('../src/utils/reelMessages.ts');
+    const expectedGreeting = formatBotGreetingMessage();
     const expectedHelp = formatBotHelpMessage();
 
-    // "hi"
+    // "hi" returns concise minimal greeting
     await service.handleWebhookPayload({
       object: 'instagram',
       entry: [
@@ -3054,9 +3055,9 @@ test('MetaInstagramBotService - greeting and help queries return unified help me
       ],
     });
     assert.strictEqual(sentMessages.length, 1);
-    assert.strictEqual(sentMessages[0], expectedHelp);
+    assert.strictEqual(sentMessages[0], expectedGreeting);
 
-    // "sup bro"
+    // "sup bro" returns concise minimal greeting
     sentMessages.length = 0;
     await service.handleWebhookPayload({
       object: 'instagram',
@@ -3065,6 +3066,21 @@ test('MetaInstagramBotService - greeting and help queries return unified help me
           id: 'page_123',
           time: Date.now(),
           messaging: [{ sender: { id: 'sender_greeting_1' }, recipient: { id: 'page_123' }, timestamp: Date.now(), message: { mid: 'm2', text: 'sup bro' } }],
+        },
+      ],
+    });
+    assert.strictEqual(sentMessages.length, 1);
+    assert.strictEqual(sentMessages[0], expectedGreeting);
+
+    // "help" returns full command reference
+    sentMessages.length = 0;
+    await service.handleWebhookPayload({
+      object: 'instagram',
+      entry: [
+        {
+          id: 'page_123',
+          time: Date.now(),
+          messaging: [{ sender: { id: 'sender_greeting_1' }, recipient: { id: 'page_123' }, timestamp: Date.now(), message: { mid: 'm3', text: 'help' } }],
         },
       ],
     });
@@ -4542,7 +4558,7 @@ test('MetaInstagramBotService distinguishes existing users from first-time users
   });
 
   assert.strictEqual(replies.length, 1);
-  assert.ok(replies[0].includes('Welcome to Reeler! Your Reels & Posts Vault.'), `Expected welcome, got: ${replies[0]}`);
+  assert.ok(replies[0].includes('Welcome to Reeler.') && replies[0].includes('Reply "help" anytime'), `Expected welcome, got: ${replies[0]}`);
   replies.length = 0;
 
   // 2. Active user with saved item sending unrecognized text gets concise command reminder

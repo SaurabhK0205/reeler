@@ -1361,6 +1361,14 @@ test('Milestone 6 - burn-on-read magic link (/vault/unlock), HttpOnly cookie ses
       consumeMagicTokenDurable(raceTok.token),
     ]);
     assert.equal([raceA.valid, raceB.valid].filter(Boolean).length, 1, 'Only one concurrent consumer may win');
+
+    // 6. Worker iconv-lite shim implements synchronous StringDecoder write/end contract for raw-body
+    const { getDecoder } = await import('../src/utils/iconvLiteShim.ts');
+    const dec = getDecoder('utf-8');
+    const fullUtf8 = Buffer.from('{"ok":true,"emoji":"🎬"}', 'utf8');
+    const splitAt = fullUtf8.length - 3; // split inside multi-byte emoji
+    const decoded = dec.write(fullUtf8.subarray(0, splitAt)) + dec.write(fullUtf8.subarray(splitAt)) + dec.end();
+    assert.equal(decoded, '{"ok":true,"emoji":"🎬"}');
   } finally {
     clearMagicAndPinsForTesting();
     await new Promise<void>((resolve) => server.close(() => resolve()));
