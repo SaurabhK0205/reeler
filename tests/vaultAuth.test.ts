@@ -1288,6 +1288,20 @@ test('Milestone 6 - burn-on-read magic link (/vault/unlock), HttpOnly cookie ses
   try {
     const port = (server.address() as { port: number }).port;
     const baseUrl = `http://127.0.0.1:${port}`;
+
+    // Link-preview crawlers and prefetchers must not burn the single-use token
+    const crawlerRes = await fetch(`${baseUrl}/vault/unlock?token=${encodeURIComponent(httpIssued.token)}`, {
+      headers: { 'User-Agent': 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)' },
+      redirect: 'manual',
+    });
+    assert.equal(crawlerRes.status, 200, 'Link-preview crawler should receive 200 metadata without burning token');
+
+    const prefetchRes = await fetch(`${baseUrl}/vault/unlock?token=${encodeURIComponent(httpIssued.token)}`, {
+      headers: { 'Sec-Purpose': 'prefetch' },
+      redirect: 'manual',
+    });
+    assert.equal(prefetchRes.status, 200, 'Browser prefetch should not burn token');
+
     const unlockRes = await fetch(`${baseUrl}/vault/unlock?token=${encodeURIComponent(httpIssued.token)}`, {
       redirect: 'manual',
     });
