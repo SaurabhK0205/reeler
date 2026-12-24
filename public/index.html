@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#070709">
   <meta name="mobile-web-app-capable" content="yes">
@@ -14,7 +14,7 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="apple-touch-icon" href="/icons/meta-app-icon-512.png">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="style.css?v=4.9">
+  <link rel="stylesheet" href="style.css?v=5.0">
 </head>
 <body>
   <div class="app-layout">
@@ -41,11 +41,13 @@
       </div>
 
       <div class="nav-right">
-        <div id="db-badge" class="nav-badge" aria-live="polite">
-          <span class="badge-dot" aria-hidden="true"></span>
-          <span class="badge-label badge-label-full">Checking DB...</span>
-          <span class="badge-label badge-label-short" aria-hidden="true">Checking</span>
-        </div>
+        <button type="button" id="cmd-palette-btn" class="nav-btn nav-btn-secondary nav-btn-cmd" aria-label="Open quick command palette" title="Quick Commands (Cmd+K or /)" hidden>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <span class="hide-narrow">Cmd+K</span>
+        </button>
 
         <button type="button" id="vault-pin-btn" class="nav-btn nav-btn-secondary nav-btn-pin" aria-label="Unlock or lock Zero-Knowledge Private Notes" title="Zero-Knowledge Note Passphrase (never sent to server)" hidden>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -264,6 +266,14 @@
                 <li><span>Privacy Policy</span><a href="/privacy" class="shortcuts-link" target="_blank" rel="noopener noreferrer">View Policy</a></li>
                 <li><span>Terms of Service</span><a href="/terms" class="shortcuts-link" target="_blank" rel="noopener noreferrer">View Terms</a></li>
                 <li><span>User Data Deletion</span><a href="/data-deletion" class="shortcuts-link" target="_blank" rel="noopener noreferrer">Instructions</a></li>
+                <li>
+                  <span>System Status</span>
+                  <div id="db-badge" class="nav-badge" aria-live="polite">
+                    <span class="badge-dot" aria-hidden="true"></span>
+                    <span class="badge-label badge-label-full">Checking DB...</span>
+                    <span class="badge-label badge-label-short" aria-hidden="true">Checking</span>
+                  </div>
+                </li>
               </ul>
             </div>
           </div>
@@ -315,7 +325,6 @@
             <span class="source-tab-count" id="source-count-bot">--</span>
           </button>
         </div>
-        <p class="collection-source-hint" id="collection-source-hint">Instagram Saved (re-import saved_posts.json to sync) &amp; items DMed to Reeler Bot.</p>
       </section>
 
       <!-- Filter & Search Toolbar -->
@@ -373,6 +382,10 @@
               <option value="oldest_published">Published: Oldest</option>
             </select>
           </div>
+
+          <button type="button" id="bulk-select-toggle" class="nav-btn nav-btn-secondary bulk-select-toggle" aria-pressed="false" title="Select multiple items for batch actions">
+            <span>Select</span>
+          </button>
 
           <!-- View Mode Toggle: Grid vs Table -->
           <div class="view-mode-toggle" role="group" aria-label="Catalog view mode">
@@ -512,6 +525,19 @@
           <div id="active-filter-chips" class="active-filter-chips" aria-label="Active filters" hidden></div>
         </div>
 
+        <!-- Client-side Decrypted Private Tag Filter Strip -->
+        <div id="private-tag-filter-bar" class="private-tag-filter-bar" aria-label="Filter by decrypted private tags" hidden></div>
+
+        <!-- Bulk Multi-Select Action Bar -->
+        <div id="bulk-action-bar" class="bulk-action-bar" role="region" aria-label="Batch actions" hidden>
+          <span id="bulk-selected-count" class="bulk-selected-count">0 selected</span>
+          <div class="bulk-action-buttons">
+            <button type="button" id="bulk-mark-later-btn" class="nav-btn nav-btn-secondary">Watch Later</button>
+            <button type="button" id="bulk-mark-watched-btn" class="nav-btn nav-btn-primary">Mark Watched</button>
+            <button type="button" id="bulk-cancel-btn" class="nav-btn nav-btn-secondary">Cancel</button>
+          </div>
+        </div>
+
         <!-- Visual Poster Grid Container -->
         <div class="reels-grid-canvas" id="reels-grid">
           <!-- Populated by app.js -->
@@ -643,10 +669,53 @@
         </form>
       </div>
     </div>
+    <!-- Masked Vault PIN / Zero-Knowledge Passphrase Modal -->
+    <div id="passphrase-modal" class="private-note-modal" role="dialog" aria-modal="true" aria-labelledby="passphrase-modal-title" hidden>
+      <div class="private-note-card">
+        <div class="private-note-header">
+          <div>
+            <h2 id="passphrase-modal-title" class="private-note-title">Unlock Zero-Knowledge Notes</h2>
+            <p id="passphrase-modal-subtitle" class="private-note-subtitle">Enter your client-only passphrase. It stays in browser memory and is never sent to the server.</p>
+          </div>
+          <button type="button" id="passphrase-close-btn" class="popover-close-btn" aria-label="Close passphrase dialog">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
+        <form id="passphrase-form" class="private-note-form">
+          <div class="private-note-field">
+            <label for="passphrase-input" id="passphrase-input-label" class="private-note-label">Passphrase</label>
+            <input type="password" id="passphrase-input" class="private-note-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Enter passphrase..." />
+          </div>
+          <div id="passphrase-status" class="private-note-status" aria-live="polite" hidden></div>
+          <div class="private-note-actions">
+            <span></span>
+            <div class="private-note-actions-right">
+              <button type="button" id="passphrase-cancel-btn" class="nav-btn nav-btn-secondary">Cancel</button>
+              <button type="submit" id="passphrase-submit-btn" class="nav-btn nav-btn-primary">Unlock</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Keyboard Command Palette (Cmd+K / /) -->
+    <div id="command-palette-modal" class="private-note-modal command-palette-modal" role="dialog" aria-modal="true" aria-labelledby="command-palette-title" hidden>
+      <div class="private-note-card command-palette-card">
+        <h2 id="command-palette-title" class="sr-only">Quick Command Palette</h2>
+        <div class="command-palette-search-wrap">
+          <label for="command-palette-input" class="sr-only">Type a command or filter</label>
+          <input type="text" id="command-palette-input" class="private-note-input command-palette-input" placeholder="Type a command (e.g. Watch Later, Lock Notes, Grid)..." autocomplete="off" />
+        </div>
+        <ul id="command-palette-list" class="command-palette-list" role="listbox" aria-label="Available commands"></ul>
+      </div>
+    </div>
   </div>
 
   <script src="playerGeometry.js?v=1.3"></script>
   <script src="vaultCrypto.js?v=1.0"></script>
-  <script src="app.js?v=4.9"></script>
+  <script src="app.js?v=5.0"></script>
 </body>
 </html>
