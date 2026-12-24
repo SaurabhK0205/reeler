@@ -3592,11 +3592,16 @@ export class MetaInstagramBotService {
           );
           return;
         }
-        await Repository.updateWatchStatus(latestReel.id, 'watch_later', isSenderAdmin ? undefined : senderId);
         const nextDate = customDuration.targetDate.toISOString();
-        await Repository.updateReminderSchedule(latestReel.id, nextDate, customDuration.seconds, {
-          expectedWatchStatus: 'watch_later',
+        const applied = await Repository.updateReminderSchedule(latestReel.id, nextDate, customDuration.seconds, {
+          expectedNextReminderAt: latestReel.next_reminder_at ?? null,
+          expectedIntervalSeconds: latestReel.reminder_interval_seconds ?? null,
+          expectedAwaitingReminderChoiceUntil: latestReel.awaiting_reminder_choice_until ?? null,
+          ...(latestReel.watch_status ? { expectedWatchStatus: latestReel.watch_status } : {}),
         });
+        if (!applied) {
+          return;
+        }
         if (delivery) {
           delivery.stateMutated = true;
           delivery.retryState.pinnedDurationTargetReel = latestReel;
