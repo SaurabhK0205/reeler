@@ -3240,7 +3240,7 @@ export class MetaInstagramBotService {
       } else {
         const reply =
           `❌ Could not recognize timezone "${rawInput}".\n\n` +
-          `Try replying with a major city or standard abbreviation, e.g.:\n• "tz New York"\n• "tz London"\n• "tz IST"\n• "tz Tokyo"\n• "tz +5:30"`;
+          `Try replying with a major city, country, or offset, e.g.:\n• "tz Mumbai" / "tz Delhi" / "tz IST"\n• "tz New York" / "tz London" / "tz Tokyo"\n• "tz +5:30"`;
         await this.deliverReply(senderId, reply, delivery);
       }
       return;

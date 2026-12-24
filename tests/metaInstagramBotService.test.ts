@@ -6023,6 +6023,32 @@ test('Explicit reschedule re-arms latest watched reel, status aliases queue, and
     assert.ok(updated?.next_reminder_at, 'Rescheduled watched reel must have next_reminder_at');
     assert.equal(sentDms.length, 1);
     assert.ok(sentDms[0].includes('Reminder updated'), 'Reply should confirm reminder was updated');
+
+    // 2-letter typo "ts" must not trigger creator search or leak another sender's creator handle
+    const otherCreator = await Repository.upsertCreator({
+      instagram_user_id: 'c_other',
+      username: 'swinnylifts',
+      display_name: 'Swinny',
+    });
+    await Repository.upsertSavedReel({
+      instagram_media_id: 'other_m1',
+      shortcode: 'OtherReel1',
+      creator_id: otherCreator.id,
+      watch_status: 'watch_later',
+      instagram_sender_id: 'different_sender_xyz',
+    });
+
+    await bot.handleWebhookPayload({
+      object: 'instagram',
+      entry: [{ messaging: [{ sender: { id: senderId }, message: { mid: 'mid_typo_ts', text: 'ts' } }] }],
+    });
+    assert.equal(sentDms.length, 2);
+    assert.ok(!sentDms[1].includes('swinnylifts'), 'Must never leak another sender creator handle');
+    assert.ok(sentDms[1].includes("didn't recognize"), '2-letter typo should return unrecognized command');
+
+    // Explicit "@swinnylifts" for a sender with 0 saved items for them must still not leak @swinnylifts display_name
+    const scopedLookup = await Repository.getReelsByCreatorUsername('swinnylifts', { instagramSenderId: senderId });
+    assert.equal(scopedLookup.creator, null);
   } finally {
     bot.clearTimersForTesting();
     globalThis.fetch = origFetch;
