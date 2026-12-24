@@ -5976,3 +5976,58 @@ test('Worker context bypasses deferred setTimeout debounce and delivers share re
     await Repository.resetMemoryStoreForTests();
   }
 });
+
+test('Explicit reschedule re-arms latest watched reel, status aliases queue, and Indian cities resolve to Asia/Kolkata', async () => {
+  await Repository.resetMemoryStoreForTests();
+  const { resolveTimeZone } = await import('../src/utils/timezone.ts');
+  const { parseQueueCommand } = await import('../src/utils/reelMessages.ts');
+
+  assert.equal(parseQueueCommand('status'), true);
+  assert.equal(resolveTimeZone('jodhpur'), 'Asia/Kolkata');
+  assert.equal(resolveTimeZone('New Delhi'), 'Asia/Kolkata');
+
+  const origToken = process.env.META_PAGE_ACCESS_TOKEN;
+  const origFetch = globalThis.fetch;
+  process.env.META_PAGE_ACCESS_TOKEN = 'test-reschedule-token';
+
+  const sentDms: string[] = [];
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body || '{}'));
+    if (body?.message?.text) sentDms.push(body.message.text);
+    return new Response(JSON.stringify({ message_id: `mid_resched_${sentDms.length}` }), { status: 200 });
+  }) as typeof fetch;
+
+  const bot = new MetaInstagramBotService();
+  try {
+    const senderId = 'sender_resched_watched';
+    const creator = await Repository.upsertCreator({
+      instagram_user_id: 'c_resched',
+      username: 'justvarun44',
+      display_name: 'Varun',
+    });
+    const reel = await Repository.upsertSavedReel({
+      instagram_media_id: 'resched_m1',
+      shortcode: 'DhKC5v8NswF',
+      creator_id: creator.id,
+      watch_status: 'watched',
+      instagram_sender_id: senderId,
+    });
+
+    await bot.handleWebhookPayload({
+      object: 'instagram',
+      entry: [{ messaging: [{ sender: { id: senderId }, message: { mid: 'mid_resched_cmd', text: 'reschedule 2 mins' } }] }],
+    });
+
+    const updated = await Repository.getSavedItemById(reel.id);
+    assert.equal(updated?.watch_status, 'watch_later');
+    assert.ok(updated?.next_reminder_at, 'Rescheduled watched reel must have next_reminder_at');
+    assert.equal(sentDms.length, 1);
+    assert.ok(sentDms[0].includes('Reminder updated'), 'Reply should confirm reminder was updated');
+  } finally {
+    bot.clearTimersForTesting();
+    globalThis.fetch = origFetch;
+    if (origToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = origToken;
+    else delete process.env.META_PAGE_ACCESS_TOKEN;
+    await Repository.resetMemoryStoreForTests();
+  }
+});

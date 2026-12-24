@@ -416,10 +416,10 @@ export function parseQueueCommand(text: string): boolean {
   if (lower.includes('@')) return false;
 
   return (
-    /^(?:(?:my|show|view|the|get|check|all|active)\s+)?(?:queue|reminders?|upcoming(?:\s+(?:reels?|posts?|reminders?|items?))?|list(?:\s+(?:reels?|posts?|reminders?|items?))?)$/i.test(
+    /^(?:(?:my|show|view|the|get|check|all|active)\s+)?(?:queue|status|reminders?|upcoming(?:\s+(?:reels?|posts?|reminders?|items?))?|list(?:\s+(?:reels?|posts?|reminders?|items?))?)$/i.test(
       lower
     ) ||
-    /^(?:what(?:'s|\s+is)?\s+(?:in\s+)?(?:my\s+)?(?:queue|reminders?)|what\s+reminders(?:\s+do\s+i\s+have)?)$/i.test(
+    /^(?:what(?:'s|\s+is)?\s+(?:in\s+)?(?:my\s+)?(?:queue|status|reminders?)|what\s+reminders(?:\s+do\s+i\s+have)?)$/i.test(
       lower
     )
   );

@@ -3576,6 +3576,48 @@ export class MetaInstagramBotService {
         if (isBeyond24) {
           await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
         }
+      } else if (/^(?:reschedule|snooze|update)\b/i.test(text.trim())) {
+        const isSenderAdmin = Boolean(this.adminUserId && senderId === this.adminUserId);
+        const latestRes = await Repository.getReels({
+          ...(isSenderAdmin ? {} : { instagramSenderId: senderId }),
+          limit: 1,
+          sortBy: 'newest_saved',
+        });
+        const latestReel = latestRes.reels[0];
+        if (!latestReel) {
+          await this.deliverReply(
+            senderId,
+            `ℹ️ You don't have any saved Reels or Posts to reschedule yet. Share one here first!`,
+            delivery
+          );
+          return;
+        }
+        await Repository.updateWatchStatus(latestReel.id, 'watch_later', isSenderAdmin ? undefined : senderId);
+        const nextDate = customDuration.targetDate.toISOString();
+        await Repository.updateReminderSchedule(latestReel.id, nextDate, customDuration.seconds, {
+          expectedWatchStatus: 'watch_later',
+        });
+        if (delivery) {
+          delivery.stateMutated = true;
+          delivery.retryState.pinnedDurationTargetReel = latestReel;
+          delivery.retryState.expectedNextReminderAt = nextDate;
+          delivery.retryState.pinnedDurationUpdatesReshare = true;
+        }
+        const isBeyond24 = isScheduleBeyond24Hours(customDuration.targetDate);
+        let reply = formatReminderSetMessage(
+          latestReel,
+          customDuration.label,
+          customDuration.formattedTarget,
+          true,
+          isBeyond24
+        );
+        if (senderTz === 'UTC') {
+          reply += `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`;
+        }
+        await this.deliverReply(senderId, reply, delivery);
+        if (isBeyond24) {
+          await this.maybeSendNotificationOptInPrompt(senderId, latestReel.id, senderTz, delivery);
+        }
       } else {
         this.recordRecentDurationHint(senderId, customDuration);
         if (delivery) delivery.stateMutated = true;
