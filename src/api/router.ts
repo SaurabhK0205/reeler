@@ -5,6 +5,7 @@ import { ArchiveImportTimeoutError, Repository, SenderDeletionBarrierError } fro
 import { isSupabaseConfigured } from '../db/client.ts';
 import { ArchiveImportService } from '../services/archiveImportService.ts';
 import { loadConfig } from '../config.ts';
+import { getWorkerWaitUntil } from '../utils/workerContext.ts';
 import { MetaInstagramBotService } from '../services/metaInstagramBotService.ts';
 import { getTimeZoneSummary, resolveTimeZone } from '../utils/timezone.ts';
 import { parseDurationOrDateInput } from '../utils/duration.ts';
@@ -201,11 +202,16 @@ apiRouter.post('/instagram/webhook', async (req: Request, res: Response) => {
     res.status(200).send('EVENT_RECEIVED');
 
     // Trigger asynchronous inbox drain immediately without blocking HTTP response
-    setImmediate(() => {
+    const runDrain = () =>
       metaBotService.drainWebhookInbox().catch((err: any) => {
         console.error('[MetaIG] Async webhook inbox drain failed:', err?.message || err);
       });
-    });
+    const waitUntil = getWorkerWaitUntil();
+    if (waitUntil) {
+      waitUntil(runDrain());
+    } else {
+      setImmediate(runDrain);
+    }
   } catch (err: any) {
     console.error('[MetaIG] Failed to durably persist webhook event:', err?.message || err);
     res.status(503).send('Webhook persistence unavailable');
