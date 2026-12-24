@@ -1289,20 +1289,24 @@ test('Milestone 6 - burn-on-read magic link (/vault/unlock), HttpOnly cookie ses
     const port = (server.address() as { port: number }).port;
     const baseUrl = `http://127.0.0.1:${port}`;
 
-    // Link-preview crawlers and prefetchers must not burn the single-use token
+    // GET /vault/unlock (including IG in-app browser & crawlers) must NOT burn the token
     const crawlerRes = await fetch(`${baseUrl}/vault/unlock?token=${encodeURIComponent(httpIssued.token)}`, {
       headers: { 'User-Agent': 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)' },
       redirect: 'manual',
     });
-    assert.equal(crawlerRes.status, 200, 'Link-preview crawler should receive 200 metadata without burning token');
+    assert.equal(crawlerRes.status, 200, 'Link-preview crawler should receive 200 HTML without burning token');
 
-    const prefetchRes = await fetch(`${baseUrl}/vault/unlock?token=${encodeURIComponent(httpIssued.token)}`, {
-      headers: { 'Sec-Purpose': 'prefetch' },
+    const getUnlockRes = await fetch(`${baseUrl}/vault/unlock?token=${encodeURIComponent(httpIssued.token)}`, {
       redirect: 'manual',
     });
-    assert.equal(prefetchRes.status, 200, 'Browser prefetch should not burn token');
+    assert.equal(getUnlockRes.status, 200, 'GET /vault/unlock renders 1-tap POST form so Open in Chrome preserves token');
+    const getHtml = await getUnlockRes.text();
+    assert.ok(getHtml.includes('action="/vault/unlock"'), 'Unlock page must submit via POST');
 
-    const unlockRes = await fetch(`${baseUrl}/vault/unlock?token=${encodeURIComponent(httpIssued.token)}`, {
+    const unlockRes = await fetch(`${baseUrl}/vault/unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `token=${encodeURIComponent(httpIssued.token)}`,
       redirect: 'manual',
     });
     assert.equal(unlockRes.status, 302);
@@ -1311,7 +1315,10 @@ test('Milestone 6 - burn-on-read magic link (/vault/unlock), HttpOnly cookie ses
     assert.ok(setCookie.includes('reeler_vault_session='), 'Must set HttpOnly session cookie');
     assert.ok(setCookie.toLowerCase().includes('httponly'), 'Session cookie must be HttpOnly');
 
-    const replayRes = await fetch(`${baseUrl}/vault/unlock?token=${encodeURIComponent(httpIssued.token)}`, {
+    const replayRes = await fetch(`${baseUrl}/vault/unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `token=${encodeURIComponent(httpIssued.token)}`,
       redirect: 'manual',
     });
     assert.equal(replayRes.status, 401, 'Replaying burned magic link must return 401');

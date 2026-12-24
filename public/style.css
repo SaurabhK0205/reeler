@@ -2749,24 +2749,34 @@ kbd {
 }
 
 /* Bottom-Left Overlay Details (9:16 Vertical Reel Mode) */
-.reel-overlay-content {
+.feed-reel-slide:not(.is-docked-meta):not(.is-side-dock) .reel-stage-wrapper::after {
+  content: '';
   position: absolute;
-  bottom: 0;
   left: 0;
   right: 0;
+  bottom: 0;
+  height: 120px;
+  background: linear-gradient(
+    to top,
+    var(--surface-scrim) 0%,
+    var(--surface-hover-veil) 55%,
+    var(--surface-scrim-clear) 100%
+  );
+  pointer-events: none;
+  z-index: 2;
+}
+
+.reel-overlay-content {
+  position: absolute;
+  bottom: 14px;
+  left: 14px;
+  right: 16px;
   z-index: 10;
   display: flex;
   flex-direction: column;
   gap: 5px;
-  padding: 40px 14px 12px;
-  background: linear-gradient(
-    to top,
-    var(--surface-scrim) 0%,
-    var(--surface-hover-veil) 58%,
-    var(--surface-scrim-clear) 100%
-  );
-  border-bottom-left-radius: inherit;
-  border-bottom-right-radius: inherit;
+  padding: 0;
+  background: transparent;
   pointer-events: none;
 }
 
