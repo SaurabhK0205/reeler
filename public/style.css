@@ -2751,13 +2751,22 @@ kbd {
 /* Bottom-Left Overlay Details (9:16 Vertical Reel Mode) */
 .reel-overlay-content {
   position: absolute;
-  bottom: 12px;
-  left: 12px;
-  right: 16px;
+  bottom: 0;
+  left: 0;
+  right: 0;
   z-index: 10;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 5px;
+  padding: 40px 14px 12px;
+  background: linear-gradient(
+    to top,
+    var(--surface-scrim) 0%,
+    var(--surface-hover-veil) 58%,
+    var(--surface-scrim-clear) 100%
+  );
+  border-bottom-left-radius: inherit;
+  border-bottom-right-radius: inherit;
   pointer-events: none;
 }
 
@@ -2775,12 +2784,12 @@ kbd {
 .feed-reel-slide:not(.is-docked-meta):not(.is-side-dock) .reel-overlay-creator {
   align-self: flex-start;
   max-width: 100%;
-  padding: 5px 10px 5px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--surface-scrim);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid var(--hairline-overlay);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: none;
 }
 
 .reel-creator-avatar {
@@ -2841,22 +2850,30 @@ kbd {
 
 .reel-caption-wrap {
   position: relative;
-  background: var(--surface-scrim);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid var(--hairline-overlay);
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: none;
   border-radius: var(--radius-sm);
-  padding: 8px 10px;
+  padding: 0;
   max-width: 100%;
-  box-shadow: var(--shadow-caption);
+  box-shadow: none;
+}
+
+.reel-caption-wrap.expanded {
+  background: var(--surface-scrim);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  padding: 8px 10px;
 }
 
 .reel-caption-text {
   margin: 0;
   max-width: 62ch;
   font-size: var(--text-sm);
-  line-height: 1.48;
+  line-height: 1.42;
   color: var(--ink-secondary);
+  text-shadow: var(--text-shadow-sub);
   overflow: hidden;
   display: -webkit-box;
   -webkit-line-clamp: 2;
