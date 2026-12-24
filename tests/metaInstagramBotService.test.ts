@@ -5908,3 +5908,71 @@ test('Milestone 3 - interactive quick-reply creator disambiguation and REEL_PICK
       Repository.resetMemoryStoreForTests();
     }
   });
+
+test('Worker context bypasses deferred setTimeout debounce and delivers share reply immediately', async () => {
+  await Repository.resetMemoryStoreForTests();
+  const { runWithWorkerWaitUntil } = await import('../src/utils/workerContext.ts');
+  const origToken = process.env.META_PAGE_ACCESS_TOKEN;
+  const origFetch = globalThis.fetch;
+  process.env.META_PAGE_ACCESS_TOKEN = 'test-worker-share-token';
+
+  const sentDms: Array<{ recipient: string; text: string }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url.includes('/me/messages')) {
+      const body = JSON.parse(String(init?.body || '{}'));
+      sentDms.push({
+        recipient: body?.recipient?.id || '',
+        text: body?.message?.text || '',
+      });
+      return new Response(JSON.stringify({ message_id: 'mid_worker_reply_1' }), { status: 200 });
+    }
+    return new Response('<html><title>Test Reel</title></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+    });
+  }) as typeof fetch;
+
+  const bot = new MetaInstagramBotService({ shareDebounceDelayMs: 1200 });
+  try {
+    await runWithWorkerWaitUntil(
+      () => {},
+      async () => {
+        await bot.handleWebhookPayload({
+          object: 'instagram',
+          entry: [
+            {
+              messaging: [
+                {
+                  sender: { id: 'sender_worker_debounce' },
+                  message: {
+                    mid: 'mid_worker_share_1',
+                    attachments: [
+                      {
+                        type: 'ig_reel',
+                        payload: {
+                          url: 'https://www.instagram.com/reel/WorkerShare1/',
+                          title: 'Test caption',
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }
+    );
+
+    assert.equal(sentDms.length, 1, 'Reply DM must be delivered immediately inside Worker context');
+    assert.equal(sentDms[0].recipient, 'sender_worker_debounce');
+    assert.ok(sentDms[0].text.includes('When should I remind you'), 'Reply should prompt for reminder duration');
+  } finally {
+    bot.clearTimersForTesting();
+    globalThis.fetch = origFetch;
+    if (origToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = origToken;
+    else delete process.env.META_PAGE_ACCESS_TOKEN;
+    await Repository.resetMemoryStoreForTests();
+  }
+});
