@@ -19,6 +19,15 @@ import {
   resetOtpAttempts,
   releaseOtpAttemptDurable,
   requestOtpForUsername,
+  setVaultSessionCookie,
+  clearVaultAuthCookies,
+  hasVaultPinDurable,
+  setVaultPinDurable,
+  verifyVaultPinDurable,
+  removeVaultPinDurable,
+  generatePinVerifiedToken,
+  setVaultPinVerifiedCookie,
+  isVaultPinSatisfiedForRequest,
 } from '../services/vaultAuthService.ts';
 import { createRateLimiter, getClientIp, setResponseHeader } from '../middleware/security.ts';
 import { idempotencyMiddleware } from '../middleware/idempotency.ts';
@@ -98,6 +107,40 @@ const metaBotService = new MetaInstagramBotService();
 
 apiRouter.use(apiRateLimiter.middleware);
 apiRouter.use(vaultAuthMiddleware);
+
+// Enforce optional user-defined Vault PIN on protected vault data endpoints
+apiRouter.use(async (req: Request, res: Response, next: NextFunction) => {
+  const reqPath = req.path || '';
+  if (
+    !req.vaultUser ||
+    reqPath === '/health' ||
+    reqPath === '/session' ||
+    reqPath === '/instagram/webhook' ||
+    reqPath.startsWith('/instagram/webhook/') ||
+    reqPath.startsWith('/auth/') ||
+    REEL_META_SEGMENT_RE.test(reqPath)
+  ) {
+    return next();
+  }
+  try {
+    const satisfied = await isVaultPinSatisfiedForRequest(req);
+    if (!satisfied) {
+      res.status(403).json({
+        error: 'VAULT_PIN_REQUIRED',
+        code: 'VAULT_PIN_REQUIRED',
+        message: 'Enter your Vault PIN to unlock your saved items.',
+      });
+      return;
+    }
+    next();
+  } catch (err: any) {
+    console.error('[VaultAuth] Failed to check Vault PIN state:', err?.message || err);
+    res.status(503).json({
+      error: 'AUTH_UNAVAILABLE',
+      message: 'Vault PIN verification temporarily unavailable.',
+    });
+  }
+});
 apiRouter.use(mutationRateLimiter.middleware);
 apiRouter.use(idempotencyMiddleware);
 
@@ -212,12 +255,29 @@ apiRouter.get('/webhook/inbox/stats', async (req: Request, res: Response) => {
 /**
  * Returns current authenticated session details.
  */
-apiRouter.get('/session', (req: Request, res: Response) => {
+apiRouter.get('/session', async (req: Request, res: Response) => {
   setResponseHeader(res, 'Cache-Control', 'no-store');
+  let pinEnabled = false;
+  let pinUnlocked = true;
+  if (req.vaultUser) {
+    try {
+      pinEnabled = await hasVaultPinDurable(req.vaultUser);
+      pinUnlocked = pinEnabled ? await isVaultPinSatisfiedForRequest(req) : true;
+    } catch (err: any) {
+      console.error('[VaultAuth] Failed to load session PIN state:', err?.message || err);
+      res.status(503).json({
+        error: 'AUTH_UNAVAILABLE',
+        message: 'Authentication verification temporarily unavailable.',
+      });
+      return;
+    }
+  }
   res.json({
     authenticated: Boolean(req.vaultUser),
     role: req.vaultUser?.role || 'anonymous',
     senderId: req.vaultUser?.senderId || null,
+    pinEnabled,
+    pinUnlocked,
   });
 });
 
@@ -234,6 +294,12 @@ const otpVerifyExpressLimiter = rateLimit({
       message: 'Too many failed code attempts. Please wait 15 minutes before trying again.',
     });
   },
+});
+
+apiRouter.post('/auth/logout', otpVerifyExpressLimiter, (req: Request, res: Response) => {
+  setResponseHeader(res, 'Cache-Control', 'no-store');
+  clearVaultAuthCookies(res, req);
+  res.json({ success: true });
 });
 
 /**
@@ -264,6 +330,7 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, re
     }
 
     resetOtpAttempts(ip);
+    setVaultSessionCookie(res, syncVerification.vaultKey, req);
     res.json({
       success: true,
       vaultKey: syncVerification.vaultKey,
@@ -309,12 +376,85 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, re
   } catch (err: any) {
     console.error('[Auth] Failed to release rate-limit attempt reservation:', err?.message || err);
   }
+  setVaultSessionCookie(res, verification.vaultKey, req);
   res.json({
     success: true,
     vaultKey: verification.vaultKey,
     role: verification.session?.role,
     senderId: verification.session?.senderId || null,
   });
+});
+
+apiRouter.post('/auth/pin/set', otpVerifyExpressLimiter, async (req: Request, res: Response) => {
+  setResponseHeader(res, 'Cache-Control', 'no-store');
+  if (!req.vaultUser) {
+    res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+    return;
+  }
+  try {
+    const pin = typeof req.body?.pin === 'string' ? req.body.pin : '';
+    const currentPin = typeof req.body?.currentPin === 'string' ? req.body.currentPin : undefined;
+    const result = await setVaultPinDurable(req.vaultUser, pin, currentPin);
+    if (!result.ok) {
+      res.status(400).json({ error: 'INVALID_PIN', message: result.reason || 'Invalid PIN.' });
+      return;
+    }
+    setVaultPinVerifiedCookie(res, generatePinVerifiedToken(req.vaultUser), req);
+    res.json({ success: true, pinEnabled: true, pinUnlocked: true });
+  } catch (err: any) {
+    console.error('[VaultAuth] Failed to set Vault PIN:', err?.message || err);
+    res.status(503).json({
+      error: 'AUTH_UNAVAILABLE',
+      message: 'Vault PIN service temporarily unavailable. Please try again.',
+    });
+  }
+});
+
+apiRouter.post('/auth/pin/verify', otpVerifyExpressLimiter, async (req: Request, res: Response) => {
+  setResponseHeader(res, 'Cache-Control', 'no-store');
+  if (!req.vaultUser) {
+    res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+    return;
+  }
+  try {
+    const pin = typeof req.body?.pin === 'string' ? req.body.pin : '';
+    const valid = await verifyVaultPinDurable(req.vaultUser, pin);
+    if (!valid) {
+      res.status(401).json({ error: 'INVALID_PIN', message: 'Incorrect Vault PIN.' });
+      return;
+    }
+    setVaultPinVerifiedCookie(res, generatePinVerifiedToken(req.vaultUser), req);
+    res.json({ success: true, pinEnabled: true, pinUnlocked: true });
+  } catch (err: any) {
+    console.error('[VaultAuth] Failed to verify Vault PIN:', err?.message || err);
+    res.status(503).json({
+      error: 'AUTH_UNAVAILABLE',
+      message: 'Vault PIN verification temporarily unavailable. Please try again.',
+    });
+  }
+});
+
+apiRouter.post('/auth/pin/remove', otpVerifyExpressLimiter, async (req: Request, res: Response) => {
+  setResponseHeader(res, 'Cache-Control', 'no-store');
+  if (!req.vaultUser) {
+    res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+    return;
+  }
+  try {
+    const currentPin = typeof req.body?.currentPin === 'string' ? req.body.currentPin : '';
+    const removed = await removeVaultPinDurable(req.vaultUser, currentPin);
+    if (!removed) {
+      res.status(401).json({ error: 'INVALID_PIN', message: 'Current Vault PIN is incorrect.' });
+      return;
+    }
+    res.json({ success: true, pinEnabled: false, pinUnlocked: true });
+  } catch (err: any) {
+    console.error('[VaultAuth] Failed to remove Vault PIN:', err?.message || err);
+    res.status(503).json({
+      error: 'AUTH_UNAVAILABLE',
+      message: 'Vault PIN service temporarily unavailable. Please try again.',
+    });
+  }
 });
 
 /**

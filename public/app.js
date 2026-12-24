@@ -34,6 +34,11 @@ const VAULT_LAST_ACTIVE_STORAGE = 'reeler_vault_last_active';
 const VAULT_INACTIVITY_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour inactivity threshold
 
 let lastActivityRecordTime = 0;
+let hasCookieVaultSession = false;
+
+function isVaultAuthenticated() {
+  return Boolean(getVaultAccessKey() || hasCookieVaultSession);
+}
 
 /**
  * Records user interaction timestamp to enforce 1-hour inactivity auto-logout.
@@ -49,7 +54,7 @@ function recordVaultActivity(force = false) {
   }
   lastActivityRecordTime = now;
   try {
-    if (localStorage.getItem(VAULT_KEY_STORAGE)) {
+    if (isVaultAuthenticated()) {
       localStorage.setItem(VAULT_LAST_ACTIVE_STORAGE, String(now));
     }
   } catch (_) {
@@ -65,8 +70,7 @@ function recordVaultActivity(force = false) {
  */
 function checkVaultInactivity(quiet = false) {
   try {
-    const key = localStorage.getItem(VAULT_KEY_STORAGE);
-    if (!key) {
+    if (!isVaultAuthenticated()) {
       if (vaultGateScreen && vaultGateScreen.classList.contains('is-hidden')) {
         if (typeof closeReelsFeed === 'function') closeReelsFeed();
         if (typeof resetVaultSessionState === 'function') resetVaultSessionState();
@@ -200,18 +204,26 @@ try {
  * @param {RequestInit} [options]
  * @returns {Promise<Response>}
  */
-function vaultFetch(url, options = {}) {
+async function vaultFetch(url, options = {}) {
   const key = getVaultAccessKey();
   const headers = new Headers(options.headers || {});
   if (key) {
     headers.set('X-Vault-Key', key);
+  }
+  if (isVaultAuthenticated()) {
     recordVaultActivity(false);
   }
   const method = String(options.method || 'GET').toUpperCase();
   if ((method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') && !headers.has('Idempotency-Key')) {
     headers.set('Idempotency-Key', generateIdempotencyKey());
   }
-  return fetch(url, { ...options, headers });
+  const res = await fetch(url, { ...options, headers });
+  if (res.status === 401 && !String(url).startsWith('/api/session')) {
+    hasCookieVaultSession = false;
+    setVaultAccessKey(null);
+    showVaultGateScreen(undefined, { preserveWorkspace: false });
+  }
+  return res;
 }
 
 const ASPECT_CACHE_STORAGE_KEY = 'reeler_aspect_cache_v1';
@@ -582,14 +594,14 @@ vaultOtpInput?.addEventListener('input', () => {
 function syncSwitchVaultButtonVisibility() {
   if (!switchVaultBtn) return;
   const gateOpen = Boolean(vaultGateScreen && !vaultGateScreen.classList.contains('is-hidden'));
-  switchVaultBtn.hidden = gateOpen || !getVaultAccessKey();
+  switchVaultBtn.hidden = gateOpen || !isVaultAuthenticated();
 }
 
 /**
  * Updates Vault Gate heading, helper copy, and cancel/sign-out controls for locked vs switch mode.
  */
 function syncVaultGateModeUI() {
-  const switchActive = isSwitchingVault && Boolean(getVaultAccessKey());
+  const switchActive = isSwitchingVault && isVaultAuthenticated();
   if (!switchActive) {
     isSwitchingVault = false;
   }
@@ -757,7 +769,7 @@ function handleSwitchVault() {
   if (vaultOtpInput) vaultOtpInput.value = '';
   if (vaultKeyInput) vaultKeyInput.value = '';
 
-  if (!getVaultAccessKey()) {
+  if (!isVaultAuthenticated()) {
     resetVaultSessionState();
     showVaultGateScreen();
     switchVaultGateTab('otp');
@@ -776,7 +788,7 @@ function handleSwitchVault() {
  * Cancels Switch Vault and immediately returns to the already-authenticated vault.
  */
 function cancelSwitchVault() {
-  if (!isSwitchingVault || !getVaultAccessKey()) return;
+  if (!isSwitchingVault || !isVaultAuthenticated()) return;
   invalidatePendingVaultAuth();
   clearPendingOtpAttempt();
   hideVaultGateScreen();
@@ -789,7 +801,7 @@ function cancelSwitchVault() {
 /**
  * Explicitly signs out of the current device, clears the stored vault key, and resets vault state.
  */
-function confirmSignOutVault() {
+async function confirmSignOutVault() {
   const options = arguments[0] || {};
   if (typeof closeReelsFeed === 'function') {
     closeReelsFeed();
@@ -797,14 +809,36 @@ function confirmSignOutVault() {
   invalidatePendingVaultAuth();
   clearPendingOtpAttempt();
   vaultSessionGeneration++;
-  isSwitchingVault = false;
-  setVaultAccessKey(null);
   closeShortcutsPopover(false);
   resetVaultSessionState();
   if (vaultOtpInput) vaultOtpInput.value = '';
   if (vaultKeyInput) vaultKeyInput.value = '';
+  // Lock workspace immediately while keeping Sign Out retryable until server confirms logout
+  isSwitchingVault = true;
   showVaultGateScreen(undefined, { preserveWorkspace: false });
   switchVaultGateTab('otp');
+
+  let serverLogoutOk = true;
+  try {
+    const logoutRes = await fetch('/api/auth/logout', { method: 'POST', keepalive: true });
+    if (!logoutRes.ok) serverLogoutOk = false;
+  } catch (_) {
+    serverLogoutOk = false;
+  }
+
+  if (!serverLogoutOk) {
+    const retryMsg = 'Server sign-out failed. Please click Sign Out to retry clearing your session.';
+    if (typeof announceStatus === 'function') announceStatus(retryMsg);
+    if (!options.quiet) showToast(retryMsg, 'error');
+    return;
+  }
+
+  isSwitchingVault = false;
+  hasCookieVaultSession = false;
+  setVaultAccessKey(null);
+  syncVaultGateModeUI();
+  syncSwitchVaultButtonVisibility();
+
   const message = options.message || 'Signed out of this device. Enter a fresh 6-digit code or vault key to sign back in.';
   if (typeof announceStatus === 'function') {
     announceStatus(message);
@@ -826,6 +860,23 @@ async function commitAuthenticatedVaultKey(newVaultKey) {
     resetVaultSessionState();
   }
   setVaultAccessKey(newVaultKey);
+  try {
+    const sRes = await vaultFetch('/api/session');
+    if (sessionGen !== vaultSessionGeneration) return;
+    if (sRes.ok) {
+      const sData = await sRes.json();
+      if (sData?.pinEnabled && !sData?.pinUnlocked) {
+        const unlocked = await promptAndVerifyVaultPin();
+        if (sessionGen !== vaultSessionGeneration) return;
+        if (!unlocked) {
+          showVaultGateScreen(undefined, { preserveWorkspace: false });
+          return;
+        }
+      }
+    }
+  } catch (_) {
+    /* non-fatal; API routes will still enforce PIN if enabled */
+  }
   hideVaultGateScreen();
   syncBrowserTimezone();
   await Promise.all([loadStats(), loadCreators(), fetchReels()]);
@@ -1510,12 +1561,95 @@ function renderInitialSkeletons() {
 /**
  * Initializes the vault application, restores URL state, binds events, and loads data in parallel.
  */
+async function promptAndVerifyVaultPin() {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const enteredPin = window.prompt('Enter your Vault PIN to unlock your saved items:');
+    if (enteredPin === null) {
+      showToast('Vault PIN is required to unlock your saved items.', 'info');
+      return false;
+    }
+    const trimmed = enteredPin.trim();
+    if (!trimmed) {
+      showToast('Please enter your Vault PIN.', 'error');
+      continue;
+    }
+    try {
+      const pRes = await vaultFetch('/api/auth/pin/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: trimmed }),
+      });
+      if (pRes.ok) {
+        return true;
+      }
+      showToast('Incorrect Vault PIN. Please try again.', 'error');
+    } catch (_) {
+      showToast('Could not verify Vault PIN. Please retry.', 'error');
+      return false;
+    }
+  }
+  return false;
+}
+
 async function init() {
-  checkVaultInactivity(true);
+  const initParams = new URLSearchParams(window.location.search);
+  const fromMagicLink = initParams.get('magic') === '1';
+  if (fromMagicLink) {
+    // Retire any conflicting legacy localStorage key when adopting a fresh magic-link cookie session
+    setVaultAccessKey(null);
+    initParams.delete('magic');
+    const cleanSearch = initParams.toString();
+    const cleanUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${window.location.hash}`;
+    window.history.replaceState({}, '', cleanUrl);
+  } else {
+    try {
+      const lastActive = Number(localStorage.getItem(VAULT_LAST_ACTIVE_STORAGE) || 0);
+      if (lastActive > 0 && Date.now() - lastActive > VAULT_INACTIVITY_TIMEOUT_MS) {
+        await confirmSignOutVault({ quiet: true, reason: 'inactivity' });
+      }
+    } catch (_) {
+      /* non-fatal */
+    }
+  }
+
+  let pinLocked = false;
+  try {
+    const sRes = await vaultFetch('/api/session');
+    if (sRes.ok) {
+      const sData = await sRes.json();
+      if (sData?.authenticated) {
+        if (!getVaultAccessKey()) {
+          hasCookieVaultSession = true;
+          try {
+            localStorage.setItem(VAULT_LAST_ACTIVE_STORAGE, String(Date.now()));
+          } catch (_) {
+            /* non-fatal */
+          }
+        }
+        if (sData.pinEnabled && !sData.pinUnlocked) {
+          const unlocked = await promptAndVerifyVaultPin();
+          if (unlocked) {
+            vaultGateScreen?.classList.add('is-hidden');
+          } else {
+            pinLocked = true;
+            showVaultGateScreen(undefined, { preserveWorkspace: false });
+          }
+        } else {
+          vaultGateScreen?.classList.add('is-hidden');
+        }
+        syncSwitchVaultButtonVisibility();
+      }
+    }
+  } catch (_) {
+    /* non-fatal */
+  }
   const { hasUrlView } = restoreFiltersFromUrl();
   applyViewMode(state.viewMode, false, !hasUrlView);
   renderActiveFilterChips();
   setupEventListeners();
+  if (pinLocked) {
+    return;
+  }
   renderInitialSkeletons();
   syncBrowserTimezone();
   await Promise.all([checkHealth(), loadStats(), loadCreators(), fetchReels()]);
@@ -1959,9 +2093,6 @@ async function fetchReels(options = {}) {
       showVaultGateScreen();
       return;
     }
-    if (!isSwitchingVault) {
-      hideVaultGateScreen();
-    }
     if (!res.ok) {
       let errMsg = `HTTP ${res.status}`;
       try {
@@ -1971,6 +2102,9 @@ async function fetchReels(options = {}) {
         /* ignore non-JSON error body */
       }
       throw new Error(errMsg);
+    }
+    if (!isSwitchingVault) {
+      hideVaultGateScreen();
     }
 
     const data = await res.json();

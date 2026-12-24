@@ -199,6 +199,23 @@ export type Result<T, E = Error> =
   | { success: true; data: T } 
   | { success: false; error: E };
 
+export type NotificationTokenType = 'notification_messages' | 'one_time_notif';
+export type NotificationTokenStatus = 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED';
+
+export interface SenderNotificationToken {
+  id: string;
+  instagram_sender_id: string;
+  token: string;
+  token_type: NotificationTokenType;
+  payload?: string | null;
+  frequency?: string | null;
+  status: NotificationTokenStatus;
+  expires_at?: string | null;
+  last_used_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export function ok<T>(data: T): Result<T, never> {
   return { success: true, data };
 }

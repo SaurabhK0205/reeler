@@ -1250,3 +1250,119 @@ test('VaultAuth Durable Hardening - issuance-scoped rollback, monotonic revocati
     resetSupabaseClientForTests();
   }
 });
+
+test('Milestone 6 - burn-on-read magic link (/vault/unlock), HttpOnly cookie session, and optional Vault PIN gate', async () => {
+  const {
+    createMagicTokenDurable,
+    consumeMagicTokenDurable,
+    setVaultPinDurable,
+    verifyVaultPinDurable,
+    hasVaultPinDurable,
+    removeVaultPinDurable,
+    clearMagicAndPinsForTesting,
+    generateUserVaultKey,
+  } = await import('../src/services/vaultAuthService.ts');
+  const { createApp } = await import('../src/server.ts');
+
+  clearMagicAndPinsForTesting();
+
+  // 1. Magic token is single-use burn-on-read and respects TTL
+  const issued = await createMagicTokenDurable({ role: 'user', senderId: 'm6_user_1' }, 120_000);
+  const firstUse = await consumeMagicTokenDurable(issued.token);
+  assert.equal(firstUse.valid, true);
+  assert.equal(firstUse.session?.senderId, 'm6_user_1');
+  const secondUse = await consumeMagicTokenDurable(issued.token);
+  assert.equal(secondUse.valid, false, 'Magic token must burn on first read');
+
+  const expired = await createMagicTokenDurable({ role: 'user', senderId: 'm6_user_1' }, 10);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal((await consumeMagicTokenDurable(expired.token)).valid, false, 'Expired magic token must fail');
+
+  // 2. HTTP /vault/unlock sets HttpOnly cookie, redirects to /, and second click returns 401
+  const httpIssued = await createMagicTokenDurable({ role: 'user', senderId: 'm6_http_user' }, 120_000);
+  const app = createApp();
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const port = (server.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const unlockRes = await fetch(`${baseUrl}/vault/unlock?token=${encodeURIComponent(httpIssued.token)}`, {
+      redirect: 'manual',
+    });
+    assert.equal(unlockRes.status, 302);
+    assert.equal(unlockRes.headers.get('location'), '/?magic=1');
+    const setCookie = unlockRes.headers.get('set-cookie') || '';
+    assert.ok(setCookie.includes('reeler_vault_session='), 'Must set HttpOnly session cookie');
+    assert.ok(setCookie.toLowerCase().includes('httponly'), 'Session cookie must be HttpOnly');
+
+    const replayRes = await fetch(`${baseUrl}/vault/unlock?token=${encodeURIComponent(httpIssued.token)}`, {
+      redirect: 'manual',
+    });
+    assert.equal(replayRes.status, 401, 'Replaying burned magic link must return 401');
+
+    // Cookie authenticates /api/session
+    const cookiePair = setCookie.split(';')[0];
+    const sessRes = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookiePair } });
+    const sessJson = (await sessRes.json()) as { authenticated: boolean; senderId: string; pinEnabled: boolean };
+    assert.equal(sessJson.authenticated, true);
+    assert.equal(sessJson.senderId, 'm6_http_user');
+    assert.equal(sessJson.pinEnabled, false);
+
+    // 3. Optional Vault PIN gates /api/reels until verified
+    const pinUserSession = { role: 'user' as const, senderId: 'm6_pin_user' };
+    const pinSetRes = await setVaultPinDurable(pinUserSession, '2580');
+    assert.equal(pinSetRes.ok, true);
+    assert.equal(await hasVaultPinDurable(pinUserSession), true);
+    assert.equal(await verifyVaultPinDurable(pinUserSession, '2580'), true);
+    assert.equal(await verifyVaultPinDurable(pinUserSession, '0000'), false);
+
+    const pinUserKey = generateUserVaultKey('m6_pin_user', Date.now());
+    const gatedRes = await fetch(`${baseUrl}/api/reels`, {
+      headers: { 'X-Vault-Key': pinUserKey },
+    });
+    assert.equal(gatedRes.status, 403, 'PIN-protected vault must return 403 before PIN verification');
+
+    const pinVerifyRes = await fetch(`${baseUrl}/api/auth/pin/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Vault-Key': pinUserKey },
+      body: JSON.stringify({ pin: '2580' }),
+    });
+    assert.equal(pinVerifyRes.status, 200);
+    const pinCookie = (pinVerifyRes.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(pinCookie.includes('reeler_pin_verified='));
+
+    const unlockedRes = await fetch(`${baseUrl}/api/reels`, {
+      headers: { 'X-Vault-Key': pinUserKey, Cookie: pinCookie },
+    });
+    assert.equal(unlockedRes.status, 200, 'Verified PIN cookie must unlock /api/reels');
+
+    assert.equal(await removeVaultPinDurable(pinUserSession, '2580'), true);
+    assert.equal(await hasVaultPinDurable(pinUserSession), false);
+
+    // 4. Logout succeeds even with expired/invalid session cookie and clears cookies
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: 'reeler_vault_session=invalid_expired_token' },
+    });
+    assert.equal(logoutRes.status, 200);
+    const logoutCookies = logoutRes.headers.getSetCookie
+      ? logoutRes.headers.getSetCookie()
+      : (logoutRes.headers.get('set-cookie') || '').split(/,(?=\s*[^;=]+=)/);
+    const sessionLogout = logoutCookies.find((c) => c.trim().startsWith('reeler_vault_session='));
+    const pinLogout = logoutCookies.find((c) => c.trim().startsWith('reeler_pin_verified='));
+    assert.ok(sessionLogout && sessionLogout.includes('Max-Age=0'), 'Logout must expire reeler_vault_session');
+    assert.ok(pinLogout && pinLogout.includes('Max-Age=0'), 'Logout must expire reeler_pin_verified');
+
+    // 5. Concurrent in-memory magic token consumption allows only 1 winner
+    const raceTok = await createMagicTokenDurable({ role: 'user', senderId: 'm6_race_user' }, 120_000);
+    const [raceA, raceB] = await Promise.all([
+      consumeMagicTokenDurable(raceTok.token),
+      consumeMagicTokenDurable(raceTok.token),
+    ]);
+    assert.equal([raceA.valid, raceB.valid].filter(Boolean).length, 1, 'Only one concurrent consumer may win');
+  } finally {
+    clearMagicAndPinsForTesting();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

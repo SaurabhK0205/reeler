@@ -860,3 +860,64 @@ test('playerGeometry and app embed contracts: landscape alignment, square grid r
   assert.notEqual(preProbeLowRatioPost.displayRatio, 0.5625, 'FEED post must not preserve sub-0.70 ratio without 4:5 bounds');
   assert.equal(preProbeLowRatioPost.displayRatio, 0.8, 'FEED post falls back to standard 4:5 feed envelope');
 });
+
+test('Milestone 3 - fetchReelMetadata oEmbed fallback supports App Token, author_url, and /p/ fallback', async () => {
+  const { fetchReelMetadata, resetOEmbedCooldownForTests } = await import('../src/services/reelMetadataResolver.ts');
+  resetOEmbedCooldownForTests();
+  const origFetch = globalThis.fetch;
+  const origOEmbedToken = process.env.META_OEMBED_ACCESS_TOKEN;
+  const origAppId = process.env.META_APP_ID;
+  const origAppSecret = process.env.META_APP_SECRET;
+  const origPageToken = process.env.META_PAGE_ACCESS_TOKEN;
+
+  try {
+    delete process.env.META_OEMBED_ACCESS_TOKEN;
+    process.env.META_APP_ID = 'app_123';
+    process.env.META_APP_SECRET = 'sec_456';
+    delete process.env.META_PAGE_ACCESS_TOKEN;
+
+    const seenUrls: string[] = [];
+    let seenAuthHeader = '';
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      seenUrls.push(url);
+      if (url.includes('instagram_oembed')) {
+        seenAuthHeader = init?.headers?.Authorization || '';
+        if (url.includes(encodeURIComponent('/reel/'))) {
+          return new Response(JSON.stringify({ error: { code: 100, message: 'Not found' } }), { status: 404 });
+        }
+        return new Response(
+          JSON.stringify({
+            author_name: 'Warner Bros India',
+            author_url: 'https://www.instagram.com/warnerbrosindia/',
+            title: 'Dune Part Two trailer',
+            thumbnail_url: 'https://cdn.example.com/thumb.jpg',
+          }),
+          { status: 200 }
+        );
+      }
+      // Simulate login wall on direct HTML fetch
+      return new Response('<html><title>Login • Instagram</title></html>', { status: 200 });
+    }) as any;
+
+    const meta = await fetchReelMetadata('C_M3_TEST_1');
+    assert.equal(seenAuthHeader, 'Bearer app_123|sec_456');
+    assert.ok(seenUrls.some((u) => u.includes('instagram_oembed') && u.includes(encodeURIComponent('/p/C_M3_TEST_1/'))));
+    assert.equal(meta.username, 'warnerbrosindia');
+    assert.equal(meta.displayName, 'Warner Bros India');
+    assert.equal(meta.caption, 'Dune Part Two trailer');
+    assert.equal(meta.thumbnailUrl, 'https://cdn.example.com/thumb.jpg');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origOEmbedToken !== undefined) process.env.META_OEMBED_ACCESS_TOKEN = origOEmbedToken;
+    else delete process.env.META_OEMBED_ACCESS_TOKEN;
+    if (origAppId !== undefined) process.env.META_APP_ID = origAppId;
+    else delete process.env.META_APP_ID;
+    if (origAppSecret !== undefined) process.env.META_APP_SECRET = origAppSecret;
+    else delete process.env.META_APP_SECRET;
+    if (origPageToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = origPageToken;
+    else delete process.env.META_PAGE_ACCESS_TOKEN;
+    resetOEmbedCooldownForTests();
+  }
+});

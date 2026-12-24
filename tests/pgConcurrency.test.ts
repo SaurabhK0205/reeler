@@ -585,6 +585,68 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
         );
       }
     }
+
+    // 17. Milestone 6: Burn-on-read magic tokens & Vault PIN cleanup on atomic deletion
+    await execFileAsync('psql', [
+      TEST_DB_URL,
+      '-X',
+      '-q',
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-f',
+      'supabase/migrations/021_vault_burn_tokens_and_pin.sql',
+    ]);
+    await runPsql(`SELECT public.issue_vault_magic_token('m6_tok_hash_${tag}', 'user', 'm6_pg_${tag}', 120);`);
+    const [m6A, m6B] = await Promise.all([
+      runPsql(`SELECT COALESCE((SELECT sender_id FROM public.consume_vault_magic_token('m6_tok_hash_${tag}')), '');`),
+      runPsql(`SELECT COALESCE((SELECT sender_id FROM public.consume_vault_magic_token('m6_tok_hash_${tag}')), '');`),
+    ]);
+    assert.strictEqual([m6A, m6B].filter((v) => v === `m6_pg_${tag}`).length, 1, 'Magic token must burn atomically on first consume');
+
+    await runPsql(`INSERT INTO public.vault_pins (principal_key, pin_hash) VALUES ('user:m6_pg_${tag}', 'scrypt$00$00');`);
+    await runPsql(`SELECT public.delete_sender_data_atomic('m6_pg_${tag}', NULL, NULL);`);
+    assert.strictEqual(
+      Number(await runPsql(`SELECT count(*) FROM public.vault_pins WHERE principal_key = 'user:m6_pg_${tag}';`)),
+      0,
+      'delete_sender_data_atomic must purge vault_pins'
+    );
+
+    // 10. Milestone 4: sender_notification_tokens migration, tombstone fencing & atomic sender deletion cleanup
+    await execFileAsync('psql', [
+      TEST_DB_URL,
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-f',
+      'supabase/migrations/022_notification_tokens.sql',
+    ]);
+    await runPsql(`
+      SELECT public.save_sender_notification_token('m4_pg_${tag}', 'notif_pg_${tag}', 'notification_messages', 'REMIND:1', 'DAILY', 'ACTIVE', NULL, now());
+    `);
+    await runPsql(`SELECT public.delete_sender_data_atomic('m4_pg_${tag}', NULL, NULL);`);
+    assert.strictEqual(
+      Number(
+        await runPsql(
+          `SELECT count(*) FROM public.sender_notification_tokens WHERE instagram_sender_id = 'm4_pg_${tag}';`
+        )
+      ),
+      0,
+      'delete_sender_data_atomic must purge sender_notification_tokens'
+    );
+    // Stale opt-in event older than deletion tombstone must be rejected atomically
+    await runPsql(`
+      SELECT public.save_sender_notification_token('m4_pg_${tag}', 'stale_notif_pg_${tag}', 'notification_messages', 'REMIND:1', 'DAILY', 'ACTIVE', NULL, now() - interval '5 minutes');
+    `);
+    assert.strictEqual(
+      Number(
+        await runPsql(
+          `SELECT count(*) FROM public.sender_notification_tokens WHERE instagram_sender_id = 'm4_pg_${tag}';`
+        )
+      ),
+      0,
+      'save_sender_notification_token must reject stale opt-in writes after deletion tombstone'
+    );
+    const pinAfterDel = await runPsql(`SELECT public.set_vault_pin_atomic('user:m4_pg_${tag}', 'scrypt$00$00');`);
+    assert.strictEqual(pinAfterDel, 'DELETED', 'set_vault_pin_atomic must reject PIN insert for deleted sender');
   } finally {
     await runPsql(`
       DELETE FROM public.saved_reels WHERE creator_id = '${creatorId}';

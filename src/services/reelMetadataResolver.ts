@@ -622,56 +622,89 @@ async function readBoundedText(res: Response, maxBytes: number = MAX_HTML_FETCH_
   }
 }
 
+function resolveMetaOEmbedToken(): string | undefined {
+  const explicit = process.env.META_OEMBED_ACCESS_TOKEN?.trim();
+  if (explicit) return explicit;
+  const appId = process.env.META_APP_ID?.trim();
+  const appSecret = process.env.META_APP_SECRET?.trim();
+  if (appId && appSecret) {
+    return `${appId}|${appSecret}`;
+  }
+  const pageToken = process.env.META_PAGE_ACCESS_TOKEN?.trim();
+  return pageToken || undefined;
+}
+
+export function resetOEmbedCooldownForTests(): void {
+  oEmbedBlockedUntil = 0;
+}
+
 /**
- * Resolves metadata via Meta's official Instagram oEmbed endpoint when a Page Access Token
+ * Resolves metadata via Meta's official Instagram oEmbed endpoint when an App/Client/Page Access Token
  * is configured and Meta oEmbed Read is approved. Applies a 1-hour cooldown if Meta returns
  * error code 10 (feature not yet approved) to avoid redundant upstream requests.
  */
 async function fetchViaMetaOEmbed(
   shortcode: string,
-  preferredPath: 'reel' | 'p',
+  pathsToTry: ('reel' | 'p')[],
   signal?: AbortSignal
 ): Promise<ExtractedReelMetadata | null> {
-  const token = process.env.META_PAGE_ACCESS_TOKEN?.trim();
-  if (!token || Date.now() < oEmbedBlockedUntil || signal?.aborted) {
+  const token = resolveMetaOEmbedToken();
+  // Numeric-only media IDs (15+ digits) are internal Graph IDs, not canonical /p/<shortcode>/ URLs.
+  if (!token || Date.now() < oEmbedBlockedUntil || signal?.aborted || /^\d{15,}$/.test(shortcode)) {
     return null;
   }
 
-  const targetUrl = `https://www.instagram.com/${preferredPath}/${encodeURIComponent(shortcode)}/`;
-  const oEmbedUrl = buildMetaGraphUrl(`instagram_oembed?url=${encodeURIComponent(targetUrl)}`);
-  try {
-    const res = await fetch(oEmbedUrl, {
-      signal: createCombinedSignal(6000, signal),
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    });
-    const data = (await res.json().catch(() => null)) as Record<string, any> | null;
-    if (!res.ok) {
-      if (data?.error?.code === 10) {
-        oEmbedBlockedUntil = Date.now() + OEMBED_UNAPPROVED_COOLDOWN_MS;
-        console.warn('[MetadataResolver] Meta oEmbed Read not approved yet (code 10); pausing oEmbed fallback for 1h.');
+  for (const preferredPath of pathsToTry) {
+    if (Date.now() < oEmbedBlockedUntil || signal?.aborted) {
+      return null;
+    }
+    const targetUrl = `https://www.instagram.com/${preferredPath}/${encodeURIComponent(shortcode)}/`;
+    const oEmbedUrl = buildMetaGraphUrl(`instagram_oembed?url=${encodeURIComponent(targetUrl)}`);
+    try {
+      const res = await fetch(oEmbedUrl, {
+        signal: createCombinedSignal(6000, signal),
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const data = (await res.json().catch(() => null)) as Record<string, any> | null;
+      if (!res.ok) {
+        if (data?.error?.code === 10) {
+          oEmbedBlockedUntil = Date.now() + OEMBED_UNAPPROVED_COOLDOWN_MS;
+          console.warn('[MetadataResolver] Meta oEmbed Read not approved yet (code 10); pausing oEmbed fallback for 1h.');
+          return null;
+        }
+        continue;
       }
-      return null;
+      const authorName = typeof data?.author_name === 'string' ? data.author_name.trim().replace(/^@/, '') : '';
+      const authorUrl = typeof data?.author_url === 'string' ? data.author_url.trim() : '';
+      const authorUrlMatch = authorUrl.match(/instagram\.com\/([a-zA-Z0-9._]+)\/?/i);
+      const urlHandle =
+        authorUrlMatch && !['reel', 'reels', 'p', 'tv', 'stories', 'explore'].includes(authorUrlMatch[1].toLowerCase())
+          ? authorUrlMatch[1].toLowerCase()
+          : undefined;
+      const cleanAuthorHandle =
+        urlHandle ||
+        (authorName && /^[a-zA-Z0-9._]+$/.test(authorName) ? authorName.toLowerCase() : undefined);
+      const thumbnailUrl = typeof data?.thumbnail_url === 'string' ? data.thumbnail_url.trim() : undefined;
+      const title = typeof data?.title === 'string' && data.title.trim() ? data.title.trim() : undefined;
+      if (!cleanAuthorHandle && !authorName && !thumbnailUrl && !title) {
+        continue;
+      }
+      const efgMeta = parseEfgMediaKind(thumbnailUrl);
+      return {
+        username: cleanAuthorHandle,
+        displayName: authorName || cleanAuthorHandle || undefined,
+        caption: title,
+        thumbnailUrl,
+        mediaKind: efgMeta.mediaKind,
+        isClips: efgMeta.isClips,
+      };
+    } catch {
+      continue;
     }
-    const authorName = typeof data?.author_name === 'string' ? data.author_name.trim().replace(/^@/, '') : '';
-    const thumbnailUrl = typeof data?.thumbnail_url === 'string' ? data.thumbnail_url.trim() : undefined;
-    const title = typeof data?.title === 'string' && data.title.trim() ? data.title.trim() : undefined;
-    if (!authorName && !thumbnailUrl && !title) {
-      return null;
-    }
-    const efgMeta = parseEfgMediaKind(thumbnailUrl);
-    return {
-      username: authorName ? authorName.toLowerCase() : undefined,
-      displayName: authorName || undefined,
-      caption: title,
-      thumbnailUrl,
-      mediaKind: efgMeta.mediaKind,
-      isClips: efgMeta.isClips,
-    };
-  } catch {
-    return null;
   }
+  return null;
 }
 
 /**
@@ -837,7 +870,7 @@ export async function fetchReelMetadata(
 
     if (!parsedFields) {
       // Fallback 1: Official Meta Instagram oEmbed API (works automatically once Meta oEmbed Read is approved)
-      const oEmbedResult = await fetchViaMetaOEmbed(shortcode, pathsToTry[0], signal);
+      const oEmbedResult = await fetchViaMetaOEmbed(shortcode, pathsToTry, signal);
       if (oEmbedResult) {
         return oEmbedResult;
       }

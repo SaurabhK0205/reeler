@@ -10,7 +10,10 @@ import type {
   BatchReelsResult,
   ReminderDeliveryStatus,
   WebhookEventRecord,
-  WebhookEventStatus
+  WebhookEventStatus,
+  SenderNotificationToken,
+  NotificationTokenType,
+  NotificationTokenStatus,
 } from '../types.ts';
 import { classifySavedMediaType } from '../utils/mediaType.ts';
 import { isPlaceholderCreator } from '../utils/reelMessages.ts';
@@ -21,6 +24,7 @@ import {
   revokeTokensForSender,
   revokeTokensForSenderDurable,
   clearOtpsForSender,
+  clearMagicAndPinForSender,
   clearTokenRevocationsForTesting,
 } from '../services/vaultAuthService.ts';
 
@@ -168,6 +172,7 @@ class InMemoryStore {
   webhookEvents: Map<string, WebhookEventRecord & { seq?: number }> = new Map();
   webhookOperationCheckpoints: Map<string, WebhookOperationCheckpointRecord> = new Map();
   senderDeletionTombstones: Map<string, { deleted_at: string; generation: number }> = new Map();
+  notificationTokens: Map<string, SenderNotificationToken> = new Map();
   webhookEventSeq = 0;
 
   async upsertCreator(data: {
@@ -4607,6 +4612,7 @@ export class Repository {
       memoryStore.webhookEvents.clear();
       memoryStore.webhookOperationCheckpoints.clear();
       memoryStore.senderDeletionTombstones.clear();
+      memoryStore.notificationTokens.clear();
       memoryStore.webhookEventSeq = 0;
     }
   }
@@ -5472,6 +5478,7 @@ export class Repository {
       const preserveToken = options?.preserveClaimToken?.trim();
 
       if (!isSupabaseConfigured()) {
+        clearMagicAndPinForSender(trimmed);
         const now = new Date().toISOString();
         const prevTombstone = memoryStore.senderDeletionTombstones.get(trimmed);
         memoryStore.senderDeletionTombstones.set(trimmed, {
@@ -5489,6 +5496,11 @@ export class Repository {
         for (const [opId, cp] of memoryStore.webhookOperationCheckpoints.entries()) {
           if (cp.sender_id === trimmed) {
             memoryStore.webhookOperationCheckpoints.delete(opId);
+          }
+        }
+        for (const [k, tok] of memoryStore.notificationTokens.entries()) {
+          if (tok.instagram_sender_id === trimmed) {
+            memoryStore.notificationTokens.delete(k);
           }
         }
         for (const [id, evt] of memoryStore.webhookEvents.entries()) {
@@ -6241,6 +6253,314 @@ export class Repository {
 
     if (error) {
       throw new Error(`Failed to clear pending webhook replies: ${error.message}`);
+    }
+  }
+
+  /**
+   * Returns active Watch Later items for a sender whose creator is still an unattributed
+   * placeholder (e.g. 'Instagram Creator') and are awaiting or unscheduled for a reminder choice.
+   */
+  static async getUnattributedAwaitingReelsForSender(
+    senderId: string,
+    limit = 5
+  ): Promise<SavedReel[]> {
+    const trimmed = String(senderId || '').trim();
+    if (!trimmed) return [];
+    const safeLimit = Math.max(1, Math.min(13, Math.floor(limit)));
+    const nowMs = Date.now();
+
+    const filterEligible = (items: SavedReel[]): SavedReel[] =>
+      items
+        .filter((r) => {
+          if (r.instagram_sender_id !== trimmed || r.watch_status !== 'watch_later') return false;
+          if (!isPlaceholderCreator(r.creator)) return false;
+          const awaitingUntil = r.awaiting_reminder_choice_until
+            ? new Date(r.awaiting_reminder_choice_until).getTime()
+            : NaN;
+          const isAwaiting = Number.isFinite(awaitingUntil) && awaitingUntil > nowMs;
+          const isUnscheduled = !r.next_reminder_at;
+          return isAwaiting || isUnscheduled;
+        })
+        .sort(
+          (a, b) =>
+            new Date(b.updated_at || b.created_at).getTime() -
+            new Date(a.updated_at || a.created_at).getTime()
+        )
+        .slice(0, safeLimit);
+
+    if (!isSupabaseConfigured()) {
+      const enriched = Array.from(memoryStore.reels.values()).map((r) => ({
+        ...r,
+        creator: memoryStore.creators.get(r.creator_id) || r.creator,
+      }));
+      return filterEligible(enriched);
+    }
+
+    const supabase = getSupabase();
+    const pageSize = 50;
+    const collected: SavedReel[] = [];
+    for (let offset = 0; collected.length < safeLimit; offset += pageSize) {
+      const { data, error } = await supabase
+        .from('saved_reels')
+        .select('*, creator:creators(*)')
+        .eq('instagram_sender_id', trimmed)
+        .eq('watch_status', 'watch_later')
+        .order('updated_at', { ascending: false })
+        .range(offset, offset + pageSize - 1);
+
+      if (error) {
+        throw new Error(`Failed to fetch unattributed awaiting reels: ${error.message}`);
+      }
+
+      const rows = (data as SavedReel[]) || [];
+      if (rows.length === 0) break;
+      const eligible = filterEligible(rows);
+      for (const item of eligible) {
+        collected.push(item);
+        if (collected.length >= safeLimit) break;
+      }
+      if (rows.length < pageSize) break;
+    }
+
+    return collected.slice(0, safeLimit);
+  }
+
+  /**
+   * Persists a Meta Notification Messages or One-Time Notification token received via opt-in webhook.
+   * Fenced against durable sender deletion tombstones.
+   */
+  static async saveSenderNotificationToken(input: {
+    senderId: string;
+    token: string;
+    tokenType?: NotificationTokenType;
+    payload?: string | null;
+    frequency?: string | null;
+    status?: NotificationTokenStatus;
+    expiresAt?: string | null;
+    eventCreatedAt?: string;
+  }): Promise<SenderNotificationToken | null> {
+    const senderId = String(input.senderId || '').trim();
+    const token = String(input.token || '').trim();
+    if (!senderId || !token) return null;
+
+    if (
+      Repository.isSenderDeletionActive(senderId) ||
+      Repository.isBlockedByMemoryTombstone(senderId, input.eventCreatedAt)
+    ) {
+      return null;
+    }
+
+    const now = new Date().toISOString();
+    const tokenType: NotificationTokenType = input.tokenType || 'notification_messages';
+    const status: NotificationTokenStatus = input.status || 'ACTIVE';
+
+    if (!isSupabaseConfigured()) {
+      const key = `${senderId}::${token}`;
+      const existing = memoryStore.notificationTokens.get(key);
+      const preservedStatus: NotificationTokenStatus =
+        existing?.status === 'USED' && existing?.token_type === 'one_time_notif'
+          ? 'USED'
+          : status;
+      const record: SenderNotificationToken = {
+        id: existing?.id || randomUUID(),
+        instagram_sender_id: senderId,
+        token,
+        token_type: tokenType,
+        payload: input.payload ?? null,
+        frequency: input.frequency ?? null,
+        status: preservedStatus,
+        expires_at: input.expiresAt ?? null,
+        last_used_at: existing?.last_used_at ?? null,
+        created_at: existing?.created_at || now,
+        updated_at: now,
+      };
+      memoryStore.notificationTokens.set(key, record);
+      return { ...record };
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase.rpc('save_sender_notification_token', {
+      p_sender_id: senderId,
+      p_token: token,
+      p_token_type: tokenType,
+      p_payload: input.payload ?? null,
+      p_frequency: input.frequency ?? null,
+      p_status: status,
+      p_expires_at: input.expiresAt ?? null,
+      p_event_created_at: input.eventCreatedAt ?? null,
+    });
+
+    if (error) {
+      throw new Error(`Failed to save sender notification token: ${error.message}`);
+    }
+
+    const rows = Array.isArray(data) ? (data as SenderNotificationToken[]) : [];
+    return rows[0] || null;
+  }
+
+  /**
+   * Returns the most relevant active Meta notification token for a sender (preferring a reel-specific
+   * payload match if present, otherwise the most recently updated active token).
+   */
+  static async getActiveNotificationTokenForSender(
+    senderId: string,
+    reelId?: string
+  ): Promise<SenderNotificationToken | null> {
+    const trimmed = String(senderId || '').trim();
+    if (!trimmed) return null;
+    const nowMs = Date.now();
+    const expectedPayload = reelId ? `REMIND:${reelId}` : null;
+
+    const pickBest = (rows: SenderNotificationToken[]): SenderNotificationToken | null => {
+      const active = rows.filter((row) => {
+        if (row.instagram_sender_id !== trimmed || row.status !== 'ACTIVE') return false;
+        if (row.expires_at) {
+          const expMs = new Date(row.expires_at).getTime();
+          if (Number.isFinite(expMs) && expMs <= nowMs) return false;
+        }
+        return true;
+      });
+      if (active.length === 0) return null;
+      active.sort((a, b) => {
+        const aMatch = expectedPayload && a.payload === expectedPayload ? 1 : 0;
+        const bMatch = expectedPayload && b.payload === expectedPayload ? 1 : 0;
+        if (aMatch !== bMatch) return bMatch - aMatch;
+        return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
+      });
+      return { ...active[0] };
+    };
+
+    if (!isSupabaseConfigured()) {
+      return pickBest(Array.from(memoryStore.notificationTokens.values()));
+    }
+
+    const supabase = getSupabase();
+    const nowIso = new Date(nowMs).toISOString();
+    if (expectedPayload) {
+      const { data: exactData, error: exactErr } = await supabase
+        .from('sender_notification_tokens')
+        .select('*')
+        .eq('instagram_sender_id', trimmed)
+        .eq('status', 'ACTIVE')
+        .eq('payload', expectedPayload)
+        .or(`expires_at.is.null,expires_at.gt.${nowIso}`)
+        .order('updated_at', { ascending: false })
+        .limit(1);
+      if (exactErr) {
+        throw new Error(`Failed to fetch reel-specific notification token: ${exactErr.message}`);
+      }
+      const exactBest = pickBest((exactData as SenderNotificationToken[]) || []);
+      if (exactBest) return exactBest;
+    }
+
+    const { data, error } = await supabase
+      .from('sender_notification_tokens')
+      .select('*')
+      .eq('instagram_sender_id', trimmed)
+      .eq('status', 'ACTIVE')
+      .or(`expires_at.is.null,expires_at.gt.${nowIso}`)
+      .order('updated_at', { ascending: false })
+      .limit(1);
+
+    if (error) {
+      throw new Error(`Failed to fetch active notification token: ${error.message}`);
+    }
+
+    return pickBest((data as SenderNotificationToken[]) || []);
+  }
+
+  /**
+   * Atomically claims an ACTIVE one-time notification token by transitioning it to USED before send.
+   * Returns true if claimed by this worker, false if already claimed/used/revoked.
+   */
+  static async claimOneTimeNotificationToken(tokenId: string): Promise<boolean> {
+    const id = String(tokenId || '').trim();
+    if (!id) return false;
+    const now = new Date().toISOString();
+
+    if (!isSupabaseConfigured()) {
+      for (const tok of memoryStore.notificationTokens.values()) {
+        if (tok.id === id) {
+          if (tok.status !== 'ACTIVE') return false;
+          tok.status = 'USED';
+          tok.last_used_at = now;
+          tok.updated_at = now;
+          return true;
+        }
+      }
+      return false;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('sender_notification_tokens')
+      .update({
+        status: 'USED',
+        last_used_at: now,
+        updated_at: now,
+      })
+      .eq('id', id)
+      .eq('status', 'ACTIVE')
+      .select('id');
+
+    if (error) {
+      throw new Error(`Failed to claim one-time notification token: ${error.message}`);
+    }
+    return Array.isArray(data) && data.length > 0;
+  }
+
+  /**
+   * Updates the status (e.g. USED, EXPIRED, REVOKED) and/or last_used_at of a notification token.
+   */
+  static async markNotificationTokenStatus(
+    tokenId: string,
+    status?: NotificationTokenStatus,
+    options?: { markUsedNow?: boolean; expectedStatus?: NotificationTokenStatus }
+  ): Promise<void> {
+    const id = String(tokenId || '').trim();
+    if (!id) return;
+    const now = new Date().toISOString();
+
+    if (!isSupabaseConfigured()) {
+      for (const tok of memoryStore.notificationTokens.values()) {
+        if (tok.id === id) {
+          if (options?.expectedStatus && tok.status !== options.expectedStatus) {
+            return;
+          }
+          if (status) {
+            tok.status = status;
+          }
+          tok.updated_at = now;
+          if (options?.markUsedNow) {
+            tok.last_used_at = now;
+          }
+          break;
+        }
+      }
+      return;
+    }
+
+    const supabase = getSupabase();
+    const updatePayload: Record<string, any> = {
+      updated_at: now,
+    };
+    if (status) {
+      updatePayload.status = status;
+    }
+    if (options?.markUsedNow) {
+      updatePayload.last_used_at = now;
+    }
+    let query = supabase
+      .from('sender_notification_tokens')
+      .update(updatePayload)
+      .eq('id', id);
+    if (options?.expectedStatus) {
+      query = query.eq('status', options.expectedStatus);
+    }
+    const { error } = await query;
+
+    if (error) {
+      throw new Error(`Failed to update notification token status: ${error.message}`);
     }
   }
 }
