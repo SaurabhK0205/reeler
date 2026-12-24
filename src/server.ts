@@ -372,6 +372,21 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   });
   app.get('/vault/unlock', magicUnlockLimiter, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    const ua = String(req.headers['user-agent'] || '');
+    const purpose = String(req.headers['sec-purpose'] || req.headers['purpose'] || req.headers['x-purpose'] || '');
+    const isPreviewOrPrefetch =
+      req.method === 'HEAD' ||
+      /\b(prefetch|preview|prerender)\b/i.test(purpose) ||
+      /facebookexternalhit|facebot|meta-externalagent|whatsapp|slackbot|discordbot|twitterbot|linkedinbot|telegrambot|googlebot|bingbot|applebot/i.test(
+        ua
+      );
+    if (isPreviewOrPrefetch) {
+      res
+        .status(200)
+        .type('html')
+        .send('<!doctype html><html><head><title>Reeler | Reels &amp; Posts Vault</title><meta name="robots" content="noindex,nofollow"></head><body></body></html>');
+      return;
+    }
     const rawToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
     if (!rawToken) {
       res.status(400).send('Missing magic link token. Message "vault" to @er_reel_er on Instagram for a fresh link.');

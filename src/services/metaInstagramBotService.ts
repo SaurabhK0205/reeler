@@ -3147,7 +3147,7 @@ export class MetaInstagramBotService {
       const isSenderAdmin = Boolean(this.adminUserId && senderId === this.adminUserId);
       const session = isSenderAdmin ? { role: 'admin' as const } : { role: 'user' as const, senderId };
       const { token } = await createMagicTokenDurable(session);
-      const baseUrl = process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || 'https://reeler-staging.onrender.com';
+      const baseUrl = process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || 'https://reeler.er-reeler.workers.dev';
       const vaultUrl = `${baseUrl.replace(/\/+$/, '')}/vault/unlock?token=${encodeURIComponent(token)}`;
 
       const reply =
