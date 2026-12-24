@@ -121,6 +121,7 @@ export interface SavedReel {
   reminder_last_error?: string | null;
   is_saved_on_instagram?: boolean;
   instagram_sender_id?: string | null;
+  encrypted_note?: string | null;
   is_unavailable: boolean;
   created_at: string;
   updated_at: string;

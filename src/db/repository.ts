@@ -755,6 +755,22 @@ class InMemoryStore {
     reel.updated_at = new Date().toISOString();
     return { ...reel, creator: this.creators.get(reel.creator_id) };
   }
+
+  async updateEncryptedNoteForReel(
+    id: string,
+    encryptedNote: string | null,
+    senderId?: string,
+  ): Promise<SavedReel | null> {
+    const reel = this.reels.get(id);
+    if (!reel) return null;
+    const trimmedSender = String(senderId || '').trim();
+    if (trimmedSender && trimmedSender !== 'admin' && reel.instagram_sender_id !== trimmedSender) {
+      return null;
+    }
+    reel.encrypted_note = encryptedNote;
+    reel.updated_at = new Date().toISOString();
+    return { ...reel, creator: this.creators.get(reel.creator_id) };
+  }
 }
 
 export interface MarkWatchedResult {
@@ -4648,6 +4664,43 @@ export class Repository {
 
     if (error) {
       throw new Error(`Failed to update watch status: ${error.message}`);
+    }
+
+    return (data as SavedReel) || null;
+  }
+
+  /**
+   * Stores or clears a client-encrypted Zero-Knowledge note envelope on a saved reel.
+   */
+  static async updateEncryptedNoteForReel(
+    id: string,
+    encryptedNote: string | null,
+    senderId?: string,
+  ): Promise<SavedReel | null> {
+    const trimmedSender = String(senderId || '').trim();
+    if (!isSupabaseConfigured()) {
+      return memoryStore.updateEncryptedNoteForReel(id, encryptedNote, trimmedSender || undefined);
+    }
+
+    const supabase = getSupabase();
+    let query = supabase
+      .from('saved_reels')
+      .update({
+        encrypted_note: encryptedNote,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id);
+
+    if (trimmedSender && trimmedSender !== 'admin') {
+      query = query.eq('instagram_sender_id', trimmedSender);
+    }
+
+    const { data, error } = await query
+      .select('*, creator:creators(*)')
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`Failed to update encrypted note: ${error.message}`);
     }
 
     return (data as SavedReel) || null;

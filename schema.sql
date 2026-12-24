@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS public.saved_reels (
   is_saved_on_instagram BOOLEAN NOT NULL DEFAULT true,
   telegram_chat_id TEXT,
   instagram_sender_id TEXT,
+  encrypted_note TEXT,
   created_at TIMESTAMPTZ DEFAULT now() NOT NULL,
   updated_at TIMESTAMPTZ DEFAULT now() NOT NULL
 );

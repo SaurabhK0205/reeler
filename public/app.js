@@ -588,6 +588,34 @@ vaultOtpInput?.addEventListener('input', () => {
   }
 });
 
+let activePrivateNoteReelId = null;
+let noteCryptoOperationGen = 0;
+let privateNoteOpenToken = 0;
+let privateNoteDecryptFailed = false;
+let lastPrivateNoteTriggerEl = null;
+const pendingNoteSaves = new Set();
+
+function createLockSvg(size = 13) {
+  return svgEl({ width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' }, [
+    ['rect', { x: '3', y: '11', width: '18', height: '11', rx: '2', ry: '2' }],
+    ['path', { d: 'M7 11V7a5 5 0 0 1 10 0v4' }],
+  ]);
+}
+
+function syncVaultPinButtonUI() {
+  const pinBtn = document.getElementById('vault-pin-btn');
+  const pinBtnLabel = document.getElementById('vault-pin-btn-label');
+  if (!pinBtn) return;
+  const gateOpen = Boolean(vaultGateScreen && !vaultGateScreen.classList.contains('is-hidden'));
+  const authenticated = isVaultAuthenticated();
+  pinBtn.hidden = gateOpen || !authenticated;
+  const unlocked = Boolean(window.ReelerCrypto?.isUnlocked?.());
+  pinBtn.classList.toggle('is-unlocked', unlocked);
+  if (pinBtnLabel) {
+    pinBtnLabel.textContent = unlocked ? 'Lock Notes' : 'Unlock Notes';
+  }
+}
+
 /**
  * Keeps the header Switch Vault button visible only while an active vault session is unlocked.
  */
@@ -595,6 +623,7 @@ function syncSwitchVaultButtonVisibility() {
   if (!switchVaultBtn) return;
   const gateOpen = Boolean(vaultGateScreen && !vaultGateScreen.classList.contains('is-hidden'));
   switchVaultBtn.hidden = gateOpen || !isVaultAuthenticated();
+  syncVaultPinButtonUI();
 }
 
 /**
@@ -809,6 +838,7 @@ async function confirmSignOutVault() {
   invalidatePendingVaultAuth();
   clearPendingOtpAttempt();
   vaultSessionGeneration++;
+  lockAllNoteCrypto();
   closeShortcutsPopover(false);
   resetVaultSessionState();
   if (vaultOtpInput) vaultOtpInput.value = '';
@@ -835,6 +865,7 @@ async function confirmSignOutVault() {
 
   isSwitchingVault = false;
   hasCookieVaultSession = false;
+  lockAllNoteCrypto();
   setVaultAccessKey(null);
   syncVaultGateModeUI();
   syncSwitchVaultButtonVisibility();
@@ -856,6 +887,7 @@ async function confirmSignOutVault() {
 async function commitAuthenticatedVaultKey(newVaultKey) {
   clearPendingOtpAttempt();
   const sessionGen = ++vaultSessionGeneration;
+  lockAllNoteCrypto();
   if (isSwitchingVault) {
     resetVaultSessionState();
   }
@@ -873,6 +905,7 @@ async function commitAuthenticatedVaultKey(newVaultKey) {
           return;
         }
       }
+      syncVaultPinButtonUI();
     }
   } catch (_) {
     /* non-fatal; API routes will still enforce PIN if enabled */
@@ -1589,6 +1622,290 @@ async function promptAndVerifyVaultPin() {
     }
   }
   return false;
+}
+
+function clearRenderedEncryptedNotesUI() {
+  document.querySelectorAll('.card-encrypted-note-chip').forEach((chip) => {
+    chip.hidden = true;
+    chip.textContent = '';
+  });
+  document.querySelectorAll('.btn-table-note').forEach((btn) => {
+    const hasNote = btn.classList.contains('has-encrypted-note');
+    btn.setAttribute('title', hasNote ? 'View or edit Zero-Knowledge Private Note' : 'Add Zero-Knowledge Private Note');
+  });
+  const noteInput = document.getElementById('private-note-textarea');
+  const tagsInput = document.getElementById('private-note-tags-input');
+  if (noteInput) noteInput.value = '';
+  if (tagsInput) tagsInput.value = '';
+  closePrivateNoteModal({ restoreFocus: false });
+}
+
+function lockAllNoteCrypto() {
+  noteCryptoOperationGen += 1;
+  privateNoteOpenToken += 1;
+  window.ReelerCrypto?.lock?.();
+  clearRenderedEncryptedNotesUI();
+  syncVaultPinButtonUI();
+}
+
+async function promptAndUnlockNotePassphrase() {
+  const entered = window.prompt('Enter your client-only Zero-Knowledge Note Passphrase (never sent to the server):');
+  if (entered === null) return false;
+  const trimmed = entered.trim();
+  if (trimmed.length < 4) {
+    showToast('Note Passphrase must be at least 4 characters.', 'error');
+    return false;
+  }
+  noteCryptoOperationGen += 1;
+  window.ReelerCrypto.unlockWithPin(trimmed);
+  syncVaultPinButtonUI();
+  hydrateEncryptedNotePreviews();
+  showToast('Zero-Knowledge notes unlocked in this browser.', 'success');
+  return true;
+}
+
+async function ensureCryptoUnlockedForNotes() {
+  if (!window.ReelerCrypto?.isSupported?.()) {
+    showToast('Web Crypto API is not supported in this browser.', 'error');
+    return false;
+  }
+  if (window.ReelerCrypto.isUnlocked()) {
+    return true;
+  }
+  return promptAndUnlockNotePassphrase();
+}
+
+async function handleVaultPinButtonClick() {
+  if (window.ReelerCrypto?.isUnlocked?.()) {
+    lockAllNoteCrypto();
+    showToast('Zero-Knowledge notes locked in memory.', 'info');
+    return;
+  }
+  await ensureCryptoUnlockedForNotes();
+}
+
+function syncReelEncryptedNoteUI(reelId, encryptedNote, decryptedPayload) {
+  const escapedId = CSS.escape(String(reelId));
+  const hasNote = Boolean(encryptedNote);
+  const previewText = decryptedPayload
+    ? [
+        decryptedPayload.note ? decryptedPayload.note : '',
+        Array.isArray(decryptedPayload.tags) && decryptedPayload.tags.length
+          ? decryptedPayload.tags.map((t) => `#${t}`).join(' ')
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : '';
+
+  const card = reelsGrid?.querySelector(`.vault-poster-card[data-id="${escapedId}"]`);
+  if (card) {
+    const btn = card.querySelector('.card-note-btn');
+    if (btn) {
+      btn.classList.toggle('has-encrypted-note', hasNote);
+      btn.setAttribute('title', hasNote ? 'View or edit Zero-Knowledge Private Note' : 'Add Zero-Knowledge Private Note');
+    }
+    const chip = card.querySelector('.card-encrypted-note-chip');
+    if (chip) {
+      if (previewText) {
+        chip.textContent = previewText;
+        chip.hidden = false;
+      } else {
+        chip.textContent = '';
+        chip.hidden = true;
+      }
+    }
+  }
+
+  const row = reelsTableBody?.querySelector(`.table-row[data-id="${escapedId}"]`);
+  if (row) {
+    const btn = row.querySelector('.btn-table-note');
+    if (btn) {
+      btn.classList.toggle('has-encrypted-note', hasNote);
+      btn.setAttribute('title', previewText || (hasNote ? 'View or edit Zero-Knowledge Private Note' : 'Add Zero-Knowledge Private Note'));
+    }
+  }
+}
+
+async function hydrateEncryptedNotePreviews() {
+  if (!window.ReelerCrypto?.isUnlocked?.()) return;
+  const opGen = noteCryptoOperationGen;
+  const sessionGen = vaultSessionGeneration;
+  for (const reel of state.reels) {
+    if (opGen !== noteCryptoOperationGen || sessionGen !== vaultSessionGeneration || !window.ReelerCrypto?.isUnlocked?.()) {
+      return;
+    }
+    if (!reel.encrypted_note) continue;
+    try {
+      const decrypted = await window.ReelerCrypto.decryptNote(reel.encrypted_note);
+      if (opGen !== noteCryptoOperationGen || sessionGen !== vaultSessionGeneration || !window.ReelerCrypto?.isUnlocked?.()) {
+        return;
+      }
+      syncReelEncryptedNoteUI(reel.id, reel.encrypted_note, decrypted);
+    } catch (_) {
+      /* Passphrase mismatch or locked; leave encrypted badge without plaintext */
+    }
+  }
+}
+
+function closePrivateNoteModal(options = {}) {
+  const modal = document.getElementById('private-note-modal');
+  privateNoteOpenToken += 1;
+  activePrivateNoteReelId = null;
+  privateNoteDecryptFailed = false;
+  if (modal) {
+    modal.hidden = true;
+  }
+  const noteInput = document.getElementById('private-note-textarea');
+  const tagsInput = document.getElementById('private-note-tags-input');
+  if (noteInput) noteInput.value = '';
+  if (tagsInput) tagsInput.value = '';
+  const saveBtn = document.getElementById('private-note-save-btn');
+  const clearBtn = document.getElementById('private-note-clear-btn');
+  if (saveBtn) saveBtn.disabled = false;
+  if (clearBtn) clearBtn.disabled = false;
+  const statusEl = document.getElementById('private-note-status');
+  if (statusEl) {
+    statusEl.hidden = true;
+    statusEl.textContent = '';
+  }
+  const shouldRestore = options.restoreFocus !== false;
+  const trigger = lastPrivateNoteTriggerEl;
+  lastPrivateNoteTriggerEl = null;
+  if (shouldRestore && trigger && typeof trigger.focus === 'function' && trigger.isConnected) {
+    trigger.focus();
+  }
+}
+
+async function openPrivateNoteModal(reelId, triggerEl) {
+  const unlocked = await ensureCryptoUnlockedForNotes();
+  if (!unlocked) return;
+
+  const reel = state.reels.find((r) => r.id === reelId);
+  if (!reel) return;
+
+  const modal = document.getElementById('private-note-modal');
+  const noteInput = document.getElementById('private-note-textarea');
+  const tagsInput = document.getElementById('private-note-tags-input');
+  const saveBtn = document.getElementById('private-note-save-btn');
+  const clearBtn = document.getElementById('private-note-clear-btn');
+  const statusEl = document.getElementById('private-note-status');
+  if (!modal || !noteInput || !tagsInput) return;
+
+  const openToken = ++privateNoteOpenToken;
+  const opGen = noteCryptoOperationGen;
+  lastPrivateNoteTriggerEl = triggerEl || document.activeElement;
+  activePrivateNoteReelId = reelId;
+  privateNoteDecryptFailed = false;
+  noteInput.value = '';
+  tagsInput.value = '';
+  const isPending = pendingNoteSaves.has(reelId);
+  if (saveBtn) saveBtn.disabled = isPending;
+  if (clearBtn) clearBtn.disabled = isPending;
+  if (statusEl) {
+    statusEl.hidden = true;
+    statusEl.textContent = '';
+  }
+
+  if (reel.encrypted_note) {
+    try {
+      const decrypted = await window.ReelerCrypto.decryptNote(reel.encrypted_note);
+      if (openToken !== privateNoteOpenToken || opGen !== noteCryptoOperationGen) return;
+      if (decrypted) {
+        noteInput.value = decrypted.note || '';
+        tagsInput.value = Array.isArray(decrypted.tags) ? decrypted.tags.join(', ') : '';
+      }
+    } catch (_) {
+      if (openToken !== privateNoteOpenToken || opGen !== noteCryptoOperationGen) return;
+      privateNoteDecryptFailed = true;
+      if (saveBtn) saveBtn.disabled = true;
+      if (statusEl) {
+        statusEl.textContent = 'Could not decrypt existing note with this passphrase. Lock & re-enter the original passphrase, or use Clear Note to erase.';
+        statusEl.hidden = false;
+      }
+    }
+  }
+
+  if (openToken !== privateNoteOpenToken || opGen !== noteCryptoOperationGen) return;
+  modal.hidden = false;
+  noteInput.focus();
+}
+
+async function savePrivateNote(clearExisting = false) {
+  if (!activePrivateNoteReelId) return;
+  const reelId = activePrivateNoteReelId;
+  if (pendingNoteSaves.has(reelId)) return;
+  if (!clearExisting && privateNoteDecryptFailed) return;
+
+  const openToken = privateNoteOpenToken;
+  const opGen = noteCryptoOperationGen;
+  const sessionGen = vaultSessionGeneration;
+
+  const noteInput = document.getElementById('private-note-textarea');
+  const tagsInput = document.getElementById('private-note-tags-input');
+  const saveBtn = document.getElementById('private-note-save-btn');
+  const clearBtn = document.getElementById('private-note-clear-btn');
+  const statusEl = document.getElementById('private-note-status');
+
+  const noteText = clearExisting ? '' : (noteInput?.value || '').trim();
+  const tagsList = clearExisting
+    ? []
+    : (tagsInput?.value || '')
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean);
+
+  pendingNoteSaves.add(reelId);
+  if (saveBtn) saveBtn.disabled = true;
+  if (clearBtn) clearBtn.disabled = true;
+  try {
+    let envelope = null;
+    let decryptedPreview = null;
+    if (noteText || tagsList.length > 0) {
+      envelope = await window.ReelerCrypto.encryptNote({ note: noteText, tags: tagsList });
+      decryptedPreview = { note: noteText, tags: tagsList };
+    }
+
+    if (opGen !== noteCryptoOperationGen || sessionGen !== vaultSessionGeneration) {
+      return;
+    }
+
+    const res = await vaultFetch(`/api/reels/${encodeURIComponent(reelId)}/encrypted-note`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ encryptedNote: envelope }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.message || data?.error || 'Failed to save encrypted note.');
+    }
+
+    if (sessionGen !== vaultSessionGeneration) return;
+    const target = state.reels.find((r) => r.id === reelId);
+    if (target) {
+      target.encrypted_note = data.encrypted_note ?? envelope;
+    }
+    if (opGen === noteCryptoOperationGen && window.ReelerCrypto?.isUnlocked?.()) {
+      syncReelEncryptedNoteUI(reelId, data.encrypted_note ?? envelope, decryptedPreview);
+    } else {
+      syncReelEncryptedNoteUI(reelId, data.encrypted_note ?? envelope, null);
+    }
+    if (openToken === privateNoteOpenToken) {
+      closePrivateNoteModal();
+    }
+    showToast(envelope ? 'Zero-Knowledge note encrypted and saved.' : 'Private note cleared.', 'success');
+  } catch (err) {
+    if (openToken === privateNoteOpenToken && statusEl) {
+      statusEl.textContent = err?.message || 'Failed to encrypt or save private note.';
+      statusEl.hidden = false;
+    }
+  } finally {
+    pendingNoteSaves.delete(reelId);
+    if (openToken === privateNoteOpenToken) {
+      if (saveBtn) saveBtn.disabled = privateNoteDecryptFailed;
+      if (clearBtn) clearBtn.disabled = false;
+    }
+  }
 }
 
 async function init() {
@@ -2485,6 +2802,7 @@ function createGridCard(reel, rankNum) {
         )
       ),
       el('div', { className: 'card-caption-line', text: rawCaption }),
+      el('div', { className: 'card-encrypted-note-chip', attrs: { hidden: true } }),
       el(
         'div',
         { className: 'card-footer-meta' },
@@ -2494,6 +2812,18 @@ function createGridCard(reel, rankNum) {
           el('span', { className: 'card-date-label', text: `${dateInfo.labelPrefix} ${dateFormatted}` }),
           isBotSent && el('span', { className: 'card-source-pill is-bot', text: 'Bot' }),
           el('span', { className: 'card-later-badge', text: 'Later', attrs: { hidden: isWatchLater ? undefined : true } })
+        ),
+        el(
+          'button',
+          {
+            className: `card-note-btn ${reel.encrypted_note ? 'has-encrypted-note' : ''}`,
+            attrs: {
+              type: 'button',
+              title: reel.encrypted_note ? 'View or edit Zero-Knowledge Private Note' : 'Add Zero-Knowledge Private Note',
+              'aria-label': 'Private encrypted note',
+            },
+          },
+          createLockSvg(12)
         ),
         el(
           'button',
@@ -2547,6 +2877,14 @@ function createGridCard(reel, rankNum) {
     const latestStatus = state.reels.find((r) => r.id === reel.id)?.watch_status || reel.watch_status;
     toggleWatchedStatus(reel.id, latestStatus);
   });
+
+  const cardNoteBtn = card.querySelector('.card-note-btn');
+  if (cardNoteBtn) {
+    cardNoteBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openPrivateNoteModal(reel.id, cardNoteBtn);
+    });
+  }
 
   const cardImg = card.querySelector('.poster-actual-img');
   if (cardImg) {
@@ -2780,6 +3118,18 @@ function createTableRow(reel, rankNum) {
           createBookmarkSvg(12, isWatchLater)
         ),
         el(
+          'button',
+          {
+            className: `table-action-icon-btn btn-table-note ${reel.encrypted_note ? 'has-encrypted-note' : ''}`,
+            attrs: {
+              type: 'button',
+              title: reel.encrypted_note ? 'View or edit Zero-Knowledge Private Note' : 'Add Zero-Knowledge Private Note',
+              'aria-label': 'Private encrypted note',
+            },
+          },
+          createLockSvg(12)
+        ),
+        el(
           'a',
           {
             className: 'table-action-icon-btn',
@@ -2833,6 +3183,14 @@ function createTableRow(reel, rankNum) {
     const latestStatus = state.reels.find((r) => r.id === reel.id)?.watch_status || reel.watch_status;
     toggleWatchedStatus(reel.id, latestStatus);
   });
+
+  const tableNoteBtn = row.querySelector('.btn-table-note');
+  if (tableNoteBtn) {
+    tableNoteBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openPrivateNoteModal(reel.id, tableNoteBtn);
+    });
+  }
 
   return row;
 }
@@ -3084,6 +3442,7 @@ function renderReels(options = {}) {
   if (state.viewMode === 'grid') {
     observeGridCardsForThumbnails();
   }
+  hydrateEncryptedNotePreviews();
 }
 
 /**
@@ -5632,6 +5991,43 @@ function setupEventListeners() {
   }, 30000);
   viewModeGridBtn.addEventListener('click', () => applyViewMode('grid'));
   viewModeListBtn.addEventListener('click', () => applyViewMode('list'));
+
+  document.getElementById('vault-pin-btn')?.addEventListener('click', handleVaultPinButtonClick);
+  document.getElementById('private-note-close-btn')?.addEventListener('click', closePrivateNoteModal);
+  document.getElementById('private-note-cancel-btn')?.addEventListener('click', closePrivateNoteModal);
+  document.getElementById('private-note-clear-btn')?.addEventListener('click', () => savePrivateNote(true));
+  document.getElementById('private-note-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    savePrivateNote(false);
+  });
+  const privateNoteModal = document.getElementById('private-note-modal');
+  privateNoteModal?.addEventListener('click', (e) => {
+    if (e.target && e.target.id === 'private-note-modal') {
+      closePrivateNoteModal();
+    }
+  });
+  privateNoteModal?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closePrivateNoteModal();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const focusable = Array.from(
+        privateNoteModal.querySelectorAll('button:not([disabled]), textarea:not([disabled]), input:not([disabled])')
+      );
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  });
 
   sourceTabsButtons.forEach((btn) => {
     btn.addEventListener('click', () => {

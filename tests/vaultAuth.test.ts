@@ -809,8 +809,9 @@ test('Frontend CSS tokens, locked workspace isolation, and optical craft invaria
   );
 
   // 4. HTML cache-busting query versions and PWA manifest stay aligned
-  assert.ok(html.includes('style.css?v=4.8'), 'index.html must reference style.css?v=4.8');
-  assert.ok(html.includes('app.js?v=4.8'), 'index.html must reference app.js?v=4.8');
+  assert.ok(html.includes('style.css?v=4.9'), 'index.html must reference style.css?v=4.9');
+  assert.ok(html.includes('vaultCrypto.js?v=1.0'), 'index.html must reference vaultCrypto.js?v=1.0');
+  assert.ok(html.includes('app.js?v=4.9'), 'index.html must reference app.js?v=4.9');
   assert.ok(html.includes('rel="manifest" href="/manifest.json"'), 'index.html must reference /manifest.json');
   assert.ok(html.includes('name="apple-mobile-web-app-capable"'), 'index.html must support standalone iOS web app mode');
 
@@ -1376,6 +1377,200 @@ test('Milestone 6 - burn-on-read magic link (/vault/unlock), HttpOnly cookie ses
     assert.equal(bomDecoded, '{"ok":true,"inner":"\uFEFF"}');
     assert.equal(decode(bomBytes, 'utf-8'), '{"ok":true,"inner":"\uFEFF"}');
   } finally {
+    clearMagicAndPinsForTesting();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Milestone 6 Phase 3: Client-side Web Crypto AES-GCM-256 note encryption & PUT /api/reels/:id/encrypted-note', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const vm = await import('node:vm');
+  const { webcrypto } = await import('node:crypto');
+
+  // 1. Load public/vaultCrypto.js in a browser-like sandbox with Web Crypto API
+  const cryptoScript = fs.readFileSync(path.join(process.cwd(), 'public', 'vaultCrypto.js'), 'utf8');
+  const sandbox: Record<string, any> = {
+    crypto: webcrypto,
+    TextEncoder,
+    TextDecoder,
+    btoa: (str: string) => Buffer.from(str, 'binary').toString('base64'),
+    atob: (b64: string) => Buffer.from(b64, 'base64').toString('binary'),
+    window: undefined as any,
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(cryptoScript, sandbox);
+
+  const ReelerCrypto = sandbox.ReelerCrypto;
+  assert.ok(ReelerCrypto && ReelerCrypto.isSupported(), 'ReelerCrypto should initialize with Web Crypto');
+  assert.equal(ReelerCrypto.isUnlocked(), false);
+
+  ReelerCrypto.unlockWithPin('2580');
+  assert.equal(ReelerCrypto.isUnlocked(), true);
+
+  const envelope = await ReelerCrypto.encryptNote({
+    note: 'Try this pasta recipe tonight',
+    tags: ['cooking', 'dinner'],
+  });
+  const parsedEnvelope = JSON.parse(envelope);
+  assert.equal(parsedEnvelope.v, 1);
+  assert.equal(parsedEnvelope.alg, 'AES-GCM');
+  assert.equal(parsedEnvelope.kdf, 'PBKDF2-SHA256');
+  assert.ok(!envelope.includes('pasta'), 'Ciphertext envelope must never contain plaintext');
+
+  const decrypted = await ReelerCrypto.decryptNote(envelope);
+  assert.equal(decrypted.note, 'Try this pasta recipe tonight');
+  assert.deepEqual(Array.from(decrypted.tags), ['cooking', 'dinner']);
+
+  // Wrong PIN must fail AES-GCM authentication tag verification
+  ReelerCrypto.unlockWithPin('9999');
+  await assert.rejects(() => ReelerCrypto.decryptNote(envelope), /DECRYPT_FAILED/);
+
+  ReelerCrypto.lock();
+  assert.equal(ReelerCrypto.isUnlocked(), false);
+  await assert.rejects(() => ReelerCrypto.decryptNote(envelope), /CRYPTO_LOCKED/);
+
+  // Race guard: lock() during in-flight encrypt/decrypt must reject with CRYPTO_LOCKED
+  ReelerCrypto.unlockWithPin('2580');
+  const inFlightDecrypt = ReelerCrypto.decryptNote(envelope);
+  ReelerCrypto.lock();
+  await assert.rejects(() => inFlightDecrypt, /CRYPTO_LOCKED/);
+
+  // Multi-byte UTF-8 4000-char note + tags envelope fits within server validation bounds
+  ReelerCrypto.unlockWithPin('2580');
+  const utf8Envelope = await ReelerCrypto.encryptNote({
+    note: '界'.repeat(4000),
+    tags: ['unicode', 'long'],
+  });
+  ReelerCrypto.lock();
+
+  // 2. Test API endpoint PUT /api/reels/:id/encrypted-note
+  const { clearMagicAndPinsForTesting, generateUserVaultKey } = await import('../src/services/vaultAuthService.ts');
+  const { createApp } = await import('../src/server.ts');
+  const origNodeEnv = process.env.NODE_ENV;
+  const origVaultAccessKey = process.env.VAULT_ACCESS_KEY;
+  const origVaultSecret = process.env.VAULT_SECRET;
+  process.env.NODE_ENV = 'production';
+  process.env.VAULT_ACCESS_KEY = 'test-e2e-admin-secret';
+  process.env.VAULT_SECRET = 'test-e2e-vault-secret';
+  await Repository.resetMemoryStoreForTests();
+  clearMagicAndPinsForTesting();
+
+  const reelA = await Repository.upsertSavedReel(
+    {
+      instagram_media_id: 'e2e_media_a',
+      shortcode: 'e2e_sc_a',
+      reel_url: 'https://www.instagram.com/reel/e2e_sc_a/',
+      creator_id: 'creator_a',
+      taken_at: new Date().toISOString(),
+      first_detected_at: new Date().toISOString(),
+      save_order_rank: 1,
+      instagram_sender_id: 'e2e_sender_a',
+    },
+    'creator_a_handle',
+    'Creator A'
+  );
+  const reelB = await Repository.upsertSavedReel(
+    {
+      instagram_media_id: 'e2e_media_b',
+      shortcode: 'e2e_sc_b',
+      reel_url: 'https://www.instagram.com/reel/e2e_sc_b/',
+      creator_id: 'creator_b',
+      taken_at: new Date().toISOString(),
+      first_detected_at: new Date().toISOString(),
+      save_order_rank: 2,
+      instagram_sender_id: 'e2e_sender_b',
+    },
+    'creator_b_handle',
+    'Creator B'
+  );
+
+  const keyA = generateUserVaultKey('e2e_sender_a');
+  const app = createApp();
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+
+  try {
+    // Unauthenticated request rejected
+    const unauthRes = await fetch(`${baseUrl}/reels/${reelA.id}/encrypted-note`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ encryptedNote: envelope }),
+    });
+    assert.equal(unauthRes.status, 401);
+
+    // Plaintext note rejected by envelope validator
+    const plaintextRes = await fetch(`${baseUrl}/reels/${reelA.id}/encrypted-note`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-vault-key': keyA,
+      },
+      body: JSON.stringify({ encryptedNote: 'not encrypted plaintext' }),
+    });
+    assert.equal(plaintextRes.status, 400);
+    const plaintextBody = await plaintextRes.json();
+    assert.equal(plaintextBody.error, 'INVALID_ENCRYPTED_NOTE');
+
+    // Cross-sender isolation enforced
+    const crossSenderRes = await fetch(`${baseUrl}/reels/${reelB.id}/encrypted-note`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-vault-key': keyA,
+      },
+      body: JSON.stringify({ encryptedNote: envelope }),
+    });
+    assert.equal(crossSenderRes.status, 404);
+
+    // Valid ciphertext envelope persisted and returned
+    const saveRes = await fetch(`${baseUrl}/reels/${reelA.id}/encrypted-note`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-vault-key': keyA,
+      },
+      body: JSON.stringify({ encryptedNote: envelope }),
+    });
+    assert.equal(saveRes.status, 200);
+    const savedBody = await saveRes.json();
+    assert.equal(savedBody.id, reelA.id);
+    assert.equal(savedBody.encrypted_note, envelope);
+
+    // 4000-char multi-byte UTF-8 note envelope is also accepted
+    const utf8SaveRes = await fetch(`${baseUrl}/reels/${reelA.id}/encrypted-note`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-vault-key': keyA,
+      },
+      body: JSON.stringify({ encryptedNote: utf8Envelope }),
+    });
+    assert.equal(utf8SaveRes.status, 200);
+
+    // Clearing with null succeeds
+    const clearRes = await fetch(`${baseUrl}/reels/${reelA.id}/encrypted-note`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-vault-key': keyA,
+      },
+      body: JSON.stringify({ encryptedNote: null }),
+    });
+    assert.equal(clearRes.status, 200);
+    const clearedBody = await clearRes.json();
+    assert.equal(clearedBody.encrypted_note, null);
+  } finally {
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+    if (origVaultAccessKey === undefined) delete process.env.VAULT_ACCESS_KEY;
+    else process.env.VAULT_ACCESS_KEY = origVaultAccessKey;
+    if (origVaultSecret === undefined) delete process.env.VAULT_SECRET;
+    else process.env.VAULT_SECRET = origVaultSecret;
+    await Repository.resetMemoryStoreForTests();
     clearMagicAndPinsForTesting();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
