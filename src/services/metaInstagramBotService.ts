@@ -3240,7 +3240,7 @@ export class MetaInstagramBotService {
       } else {
         const reply =
           `❌ Could not recognize timezone "${rawInput}".\n\n` +
-          `Try replying with a major city or standard abbreviation, e.g.:\n• "tz New York"\n• "tz London"\n• "tz IST"\n• "tz Tokyo"\n• "tz +5:30"`;
+          `Try replying with a major city, country, or offset, e.g.:\n• "tz Mumbai" / "tz Delhi" / "tz IST"\n• "tz New York" / "tz London" / "tz Tokyo"\n• "tz +5:30"`;
         await this.deliverReply(senderId, reply, delivery);
       }
       return;
@@ -3575,6 +3575,53 @@ export class MetaInstagramBotService {
         await this.deliverReply(senderId, reply, delivery);
         if (isBeyond24) {
           await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
+        }
+      } else if (/^(?:reschedule|snooze|update)\b/i.test(text.trim())) {
+        const isSenderAdmin = Boolean(this.adminUserId && senderId === this.adminUserId);
+        const latestRes = await Repository.getReels({
+          ...(isSenderAdmin ? {} : { instagramSenderId: senderId }),
+          limit: 1,
+          sortBy: 'newest_saved',
+        });
+        const latestReel = latestRes.reels[0];
+        if (!latestReel) {
+          await this.deliverReply(
+            senderId,
+            `ℹ️ You don't have any saved Reels or Posts to reschedule yet. Share one here first!`,
+            delivery
+          );
+          return;
+        }
+        const nextDate = customDuration.targetDate.toISOString();
+        const applied = await Repository.updateReminderSchedule(latestReel.id, nextDate, customDuration.seconds, {
+          expectedNextReminderAt: latestReel.next_reminder_at ?? null,
+          expectedIntervalSeconds: latestReel.reminder_interval_seconds ?? null,
+          expectedAwaitingReminderChoiceUntil: latestReel.awaiting_reminder_choice_until ?? null,
+          ...(latestReel.watch_status ? { expectedWatchStatus: latestReel.watch_status } : {}),
+        });
+        if (!applied) {
+          return;
+        }
+        if (delivery) {
+          delivery.stateMutated = true;
+          delivery.retryState.pinnedDurationTargetReel = latestReel;
+          delivery.retryState.expectedNextReminderAt = nextDate;
+          delivery.retryState.pinnedDurationUpdatesReshare = true;
+        }
+        const isBeyond24 = isScheduleBeyond24Hours(customDuration.targetDate);
+        let reply = formatReminderSetMessage(
+          latestReel,
+          customDuration.label,
+          customDuration.formattedTarget,
+          true,
+          isBeyond24
+        );
+        if (senderTz === 'UTC') {
+          reply += `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`;
+        }
+        await this.deliverReply(senderId, reply, delivery);
+        if (isBeyond24) {
+          await this.maybeSendNotificationOptInPrompt(senderId, latestReel.id, senderTz, delivery);
         }
       } else {
         this.recordRecentDurationHint(senderId, customDuration);

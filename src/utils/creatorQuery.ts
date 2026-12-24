@@ -151,8 +151,9 @@ export function extractCreatorQueryWithFilter(text: string): CreatorQueryResult 
     return null;
   }
 
-  // 3. Standalone bare username (2-30 chars, valid handle syntax, not starting with /)
-  if (/^[a-zA-Z0-9._]{2,30}$/.test(lower) && !lower.startsWith('/') && isPlausibleInstagramHandle(lower)) {
+  // 3. Standalone bare username (3-30 chars, valid handle syntax, not starting with /)
+  // Require >= 3 chars for unprefixed bare words so 2-letter typos like "ts" do not trigger creator search.
+  if (/^[a-zA-Z0-9._]{3,30}$/.test(lower) && !lower.startsWith('/') && isPlausibleInstagramHandle(lower)) {
     return { username: lower, mediaFilter: 'all' };
   }
 
