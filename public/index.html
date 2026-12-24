@@ -100,15 +100,73 @@
         </div>
 
         <nav class="guide-tabs" role="tablist" aria-label="Guide sections">
-          <button type="button" class="guide-tab-btn active" id="guide-tab-import" role="tab" aria-selected="true" aria-controls="guide-panel-import">Import Archive</button>
+          <button type="button" class="guide-tab-btn active" id="guide-tab-vault" role="tab" aria-selected="true" aria-controls="guide-panel-vault">Web Vault</button>
+          <button type="button" class="guide-tab-btn" id="guide-tab-import" role="tab" aria-selected="false" aria-controls="guide-panel-import">Import Archive</button>
           <button type="button" class="guide-tab-btn" id="guide-tab-commands" role="tab" aria-selected="false" aria-controls="guide-panel-commands">Bot Commands</button>
           <button type="button" class="guide-tab-btn" id="guide-tab-shortcuts" role="tab" aria-selected="false" aria-controls="guide-panel-shortcuts">Shortcuts</button>
           <button type="button" class="guide-tab-btn" id="guide-tab-legal" role="tab" aria-selected="false" aria-controls="guide-panel-legal">Legal</button>
         </nav>
 
         <div class="shortcuts-popover-body">
-          <!-- Panel 1: Import Archive Guide -->
-          <div id="guide-panel-import" class="guide-panel" role="tabpanel" aria-labelledby="guide-tab-import">
+          <!-- Panel 1: Web Vault Interface Guide -->
+          <div id="guide-panel-vault" class="guide-panel" role="tabpanel" aria-labelledby="guide-tab-vault">
+            <p class="guide-intro-text">
+              Welcome to your Reeler Web Vault. Everything you DM to <strong>@er_reel_er</strong> or import from Instagram lives here in one searchable, private workspace.
+            </p>
+
+            <ol class="guide-steps-list">
+              <li class="guide-step-item">
+                <span class="guide-step-badge">1</span>
+                <div class="guide-step-body">
+                  <div class="guide-step-headline">Unlock or Switch Your Vault</div>
+                  <p class="guide-step-desc">Message <code>code</code> to <strong>@er_reel_er</strong> for a 6-digit PIN (best on desktop), or <code>vault</code> for a single-use magic link. Use <strong>Switch Vault</strong> in the top bar anytime to change accounts or sign out.</p>
+                </div>
+              </li>
+              <li class="guide-step-item">
+                <span class="guide-step-badge">2</span>
+                <div class="guide-step-body">
+                  <div class="guide-step-headline">Filter, Search &amp; Browse</div>
+                  <p class="guide-step-desc">Click any metric card (<strong>All Items</strong>, <strong>Added This Week</strong>, <strong>Watch Later</strong>, <strong>Watched</strong>) to quick-filter. Switch between <strong>All</strong>, <strong>Saved on IG</strong>, and <strong>Bot Sent</strong>, filter by <strong>Reels / Posts</strong>, date, status, or creator handle, and toggle between <strong>Grid</strong> and <strong>List</strong> views.</p>
+                </div>
+              </li>
+              <li class="guide-step-item">
+                <span class="guide-step-badge">3</span>
+                <div class="guide-step-body">
+                  <div class="guide-step-headline">Watch in the Fullscreen Player</div>
+                  <p class="guide-step-desc">Tap any card to open the vertical swipe/scroll player. Use the right-side rail to mark <strong>Watched</strong>, save for <strong>Later</strong>, attach a <strong>Note</strong>, <strong>Copy</strong> the link, or <strong>Open</strong> directly on Instagram.</p>
+                </div>
+              </li>
+            </ol>
+
+            <div class="guide-command-group">
+              <div class="guide-command-card">
+                <div class="guide-command-header">
+                  <span class="guide-command-name">Zero-Knowledge Private Notes</span>
+                  <div class="guide-command-chips"><kbd>Unlock Notes</kbd></div>
+                </div>
+                <p class="guide-command-desc">Click <strong>Unlock Notes</strong> in the top bar (or <strong>Note</strong> on any item) to set a client-only passphrase. Notes and comma-separated <code>#tags</code> are encrypted in your browser (<code>AES-GCM-256</code>) before saving — Reeler's server never sees them. Unlocked <code>#tags</code> appear as filter chips above your catalog; click <strong>Lock Notes</strong> to clear the key from memory.</p>
+              </div>
+
+              <div class="guide-command-card">
+                <div class="guide-command-header">
+                  <span class="guide-command-name">Batch Actions</span>
+                  <div class="guide-command-chips"><kbd>Select</kbd></div>
+                </div>
+                <p class="guide-command-desc">Click <strong>Select</strong> in the toolbar to pick multiple cards at once and mark them <strong>Watch Later</strong> or <strong>Watched</strong> in one click.</p>
+              </div>
+
+              <div class="guide-command-card">
+                <div class="guide-command-header">
+                  <span class="guide-command-name">Quick Command Palette</span>
+                  <div class="guide-command-chips"><kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd></div>
+                </div>
+                <p class="guide-command-desc">Jump straight to filters, switch Grid/List view, lock or unlock notes, or start an archive import from anywhere with your keyboard.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Panel 2: Import Archive Guide -->
+          <div id="guide-panel-import" class="guide-panel is-hidden" role="tabpanel" aria-labelledby="guide-tab-import">
             <p class="guide-intro-text">
               Export your official Instagram saved posts and reels, then import them directly into your isolated Reeler Vault. Re-import anytime to sync new saves additively without overwriting notes, watch statuses, or bot reminders.
             </p>
@@ -178,10 +236,18 @@
 
               <div class="guide-command-card">
                 <div class="guide-command-header">
-                  <span class="guide-command-name">Set Reminder</span>
-                  <div class="guide-command-chips"><kbd>5m</kbd> <kbd>2h</kbd> <kbd>tomorrow</kbd> <kbd>sat 9pm</kbd></div>
+                  <span class="guide-command-name">Set or Reschedule Reminder</span>
+                  <div class="guide-command-chips"><kbd>5m</kbd> <kbd>2h</kbd> <kbd>tomorrow</kbd> <kbd>reschedule 9pm</kbd></div>
                 </div>
-                <p class="guide-command-desc">Reply with a relative time or day/time to schedule an Instagram DM reminder.</p>
+                <p class="guide-command-desc">Reply with a relative time or day/time to schedule an Instagram DM reminder, or reply <code>reschedule [time]</code> to move an existing one.</p>
+              </div>
+
+              <div class="guide-command-card">
+                <div class="guide-command-header">
+                  <span class="guide-command-name">View Queue</span>
+                  <div class="guide-command-chips"><kbd>list</kbd> <kbd>status</kbd></div>
+                </div>
+                <p class="guide-command-desc">See your upcoming scheduled reminders and Watch Later items directly in DMs.</p>
               </div>
 
               <div class="guide-command-card">
@@ -211,9 +277,9 @@
               <div class="guide-command-card">
                 <div class="guide-command-header">
                   <span class="guide-command-name">Local Timezone</span>
-                  <div class="guide-command-chips"><kbd>tz London</kbd> <kbd>tz Tokyo</kbd> <kbd>tz New York</kbd></div>
+                  <div class="guide-command-chips"><kbd>tz IST</kbd> <kbd>tz Mumbai</kbd> <kbd>tz +5:30</kbd> <kbd>tz London</kbd></div>
                 </div>
-                <p class="guide-command-desc">Calibrate your reminder schedule to your local city/timezone.</p>
+                <p class="guide-command-desc">Calibrate your reminder schedule to your local city, abbreviation, or UTC offset.</p>
               </div>
 
               <div class="guide-command-card">
@@ -231,12 +297,13 @@
             </a>
           </div>
 
-          <!-- Panel 3: Shortcuts -->
+          <!-- Panel 4: Shortcuts -->
           <div id="guide-panel-shortcuts" class="guide-panel is-hidden" role="tabpanel" aria-labelledby="guide-tab-shortcuts">
             <div class="shortcuts-section">
               <div class="shortcuts-section-title">Vault Catalog</div>
               <ul class="shortcuts-list">
-                <li><span>Focus Search</span><span class="shortcut-keys"><kbd>/</kbd> or <kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd></span></li>
+                <li><span>Quick Command Palette</span><span class="shortcut-keys"><kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd></span></li>
+                <li><span>Focus Search</span><span class="shortcut-keys"><kbd>/</kbd></span></li>
                 <li><span>Previous / Next Page</span><span class="shortcut-keys"><kbd>[</kbd> / <kbd>]</kbd></span></li>
                 <li><span>Toggle This Guide</span><span class="shortcut-keys"><kbd>?</kbd></span></li>
               </ul>
