@@ -1960,9 +1960,19 @@ async function applyBulkWatchStatus(nextStatus) {
     showToast('Select at least one item first.', 'info');
     return;
   }
-  await Promise.all(ids.map((id) => updateReelStatus(id, nextStatus)));
-  toggleBulkSelectMode(false);
-  showToast(`Updated ${ids.length} item(s).`, 'success');
+  try {
+    const results = await Promise.allSettled(ids.map((id) => updateReelStatus(id, nextStatus)));
+    const failedCount = results.filter((r) => r.status === 'rejected').length;
+    if (failedCount > 0) {
+      showToast(`Updated ${ids.length - failedCount} item(s); ${failedCount} failed.`, 'error');
+    } else {
+      showToast(`Updated ${ids.length} item(s).`, 'success');
+    }
+  } catch (_) {
+    showToast('Failed to update selected items.', 'error');
+  } finally {
+    toggleBulkSelectMode(false);
+  }
 }
 
 function getCommandPaletteCommands() {
