@@ -4465,6 +4465,10 @@ export class Repository {
         ? allItems
         : allItems.filter(r => r.media_type === mediaFilter);
 
+      if (isScoped && totalReelsCount + totalPostsCount === 0) {
+        return { creator: null, reels: [], totalReelsCount: 0, totalPostsCount: 0 };
+      }
+
       return { creator: primaryCreator, reels: filtered, totalReelsCount, totalPostsCount };
     }
 
@@ -4533,6 +4537,12 @@ export class Repository {
       };
     }
 
+    const totalReels = reelsCountRes.count || 0;
+    const totalPosts = postsCountRes.count || 0;
+    if (isScoped && totalReels + totalPosts === 0) {
+      return { creator: null, reels: [], totalReelsCount: 0, totalPostsCount: 0 };
+    }
+
     const combinedRows = [...(reelsRowsRes.data || []), ...(postsRowsRes.data || [])].map(r => ({
       ...r,
       media_type: classifySavedMediaType({ mediaType: r.media_type, reelUrl: r.reel_url }),
@@ -4542,8 +4552,8 @@ export class Repository {
     return {
       creator: primaryCreator as Creator,
       reels: sortCreatorItems(combinedRows),
-      totalReelsCount: reelsCountRes.count || 0,
-      totalPostsCount: postsCountRes.count || 0,
+      totalReelsCount: totalReels,
+      totalPostsCount: totalPosts,
     };
   }
 
