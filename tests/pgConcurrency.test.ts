@@ -645,6 +645,26 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
       0,
       'save_sender_notification_token must reject stale opt-in writes after deletion tombstone'
     );
+
+    // Migration 023: Zero-Knowledge encrypted_note column on saved_reels
+    await execFileAsync('psql', [
+      TEST_DB_URL,
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-f',
+      'supabase/migrations/023_e2e_encrypted_notes.sql',
+    ]);
+    assert.strictEqual(
+      await runPsql(`
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'saved_reels'
+          AND column_name = 'encrypted_note';
+      `),
+      'encrypted_note',
+      'Migration 023 must add encrypted_note column to saved_reels'
+    );
     const pinAfterDel = await runPsql(`SELECT public.set_vault_pin_atomic('user:m4_pg_${tag}', 'scrypt$00$00');`);
     assert.strictEqual(pinAfterDel, 'DELETED', 'set_vault_pin_atomic must reject PIN insert for deleted sender');
   } finally {

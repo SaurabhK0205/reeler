@@ -742,6 +742,96 @@ apiRouter.patch('/reels/:id/status', async (req: Request, res: Response) => {
   }
 });
 
+const MAX_ENCRYPTED_NOTE_LENGTH = 16384;
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function validateEncryptedNoteEnvelope(raw: unknown): { ok: true; value: string | null } | { ok: false; message: string } {
+  if (raw === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_ENCRYPTED_NOTE_LENGTH) {
+    return { ok: false, message: 'encryptedNote must be null or a valid ciphertext envelope string (<= 16 KB).' };
+  }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, message: 'encryptedNote must be valid JSON.' };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, message: 'encryptedNote envelope must be a JSON object.' };
+  }
+
+  if (parsed.v !== 1 || parsed.alg !== 'AES-GCM' || parsed.kdf !== 'PBKDF2-SHA256') {
+    return { ok: false, message: 'Unsupported Zero-Knowledge encryption envelope version or algorithm.' };
+  }
+
+  const iter = Number(parsed.iter);
+  if (!Number.isInteger(iter) || iter < 100_000 || iter > 1_000_000) {
+    return { ok: false, message: 'Invalid PBKDF2 iteration count in encryptedNote.' };
+  }
+
+  const salt = typeof parsed.salt === 'string' ? parsed.salt : '';
+  const iv = typeof parsed.iv === 'string' ? parsed.iv : '';
+  const ct = typeof parsed.ct === 'string' ? parsed.ct : '';
+
+  if (
+    salt.length < 16 || salt.length > 64 || !BASE64_PATTERN.test(salt) ||
+    iv.length < 12 || iv.length > 48 || !BASE64_PATTERN.test(iv) ||
+    ct.length < 16 || ct.length > 15_500 || !BASE64_PATTERN.test(ct)
+  ) {
+    return { ok: false, message: 'Invalid base64 ciphertext fields in encryptedNote.' };
+  }
+
+  return {
+    ok: true,
+    value: JSON.stringify({
+      v: 1,
+      alg: 'AES-GCM',
+      kdf: 'PBKDF2-SHA256',
+      iter,
+      salt,
+      iv,
+      ct,
+    }),
+  };
+}
+
+/**
+ * Persists or clears a client-side Zero-Knowledge encrypted note envelope on a saved reel.
+ * The server strictly validates the ciphertext envelope shape and never receives plaintext.
+ */
+apiRouter.put('/reels/:id/encrypted-note', async (req: Request, res: Response) => {
+  try {
+    setResponseHeader(res, 'Cache-Control', 'no-store');
+    const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    if (!id || !SAFE_REEL_ID_RE.test(id)) {
+      res.status(400).json({ error: 'Invalid reel identifier' });
+      return;
+    }
+
+    const validation = validateEncryptedNoteEnvelope(req.body?.encryptedNote);
+    if (!validation.ok) {
+      res.status(400).json({ error: 'INVALID_ENCRYPTED_NOTE', message: validation.message });
+      return;
+    }
+
+    const senderId = req.vaultUser?.role === 'admin' ? undefined : req.vaultUser?.senderId;
+    const updated = await Repository.updateEncryptedNoteForReel(id, validation.value, senderId);
+    if (!updated) {
+      res.status(404).json({ error: 'Reel not found' });
+      return;
+    }
+
+    res.json(updated);
+  } catch (error: any) {
+    console.error('[API] Error in PUT /reels/:id/encrypted-note:', error);
+    res.status(500).json({ error: 'Failed to update encrypted note.' });
+  }
+});
+
 /**
  * Imports an official Instagram `saved_posts.json` archive export into the authenticated user's vault
  * (or the unattributed admin vault for administrator sessions).
