@@ -95,6 +95,8 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     }
   }
 
+  let lastImportPruneAt = 0;
+
   if (options.enableCleanupIntervals !== false) {
     // Periodic unref'd sweep to clean up expired rate-limit records without per-request overhead
     const importCleanupInterval = setInterval(() => {
@@ -119,6 +121,10 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         ? `user:${req.vaultUser.senderId}`
         : `ip:${getClientIp(req)}`;
     const now = Date.now();
+    if (now - lastImportPruneAt >= importRateLimitWindowMs) {
+      lastImportPruneAt = now;
+      pruneExpiredImportKeys(now);
+    }
 
     const keyRecord = importPrincipalRequests.get(rateLimitKey);
     if (keyRecord && keyRecord.resetAt > now) {
