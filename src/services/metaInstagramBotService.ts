@@ -3118,9 +3118,11 @@ export class MetaInstagramBotService {
     const normalizedText = text.trim().toLowerCase();
     if (['delete my data', 'delete account', 'purge data', 'purge my data', 'erase my data', 'delete all my data'].includes(normalizedText)) {
       try {
+        const isSenderAdmin = Boolean(this.adminUserId && senderId === this.adminUserId);
         const deletedCount = await Repository.deleteUserDataForSender(senderId, {
           preserveActiveEventId: delivery?.activeWebhookEventId,
           preserveClaimToken: delivery?.activeClaimToken,
+          includeUnattributed: isSenderAdmin,
         });
         this.lastConfirmedAdditionReelId.delete(senderId);
         if (delivery) {

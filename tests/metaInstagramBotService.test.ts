@@ -6057,3 +6057,69 @@ test('Explicit reschedule re-arms latest watched reel, status aliases queue, and
     await Repository.resetMemoryStoreForTests();
   }
 });
+
+test('MetaInstagramBotService - delete my data purges unattributed rows only for admin sender', async () => {
+  await Repository.resetMemoryStoreForTests();
+  const adminId = 'admin_sender_purge';
+  const regularId = 'regular_sender_purge';
+  const origFetch = globalThis.fetch;
+  const origToken = process.env.META_PAGE_ACCESS_TOKEN;
+  process.env.META_PAGE_ACCESS_TOKEN = 'test_token_purge';
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ recipient_id: 'ok', message_id: 'm_ok' }), { status: 200 })) as typeof fetch;
+
+  const bot = new MetaInstagramBotService({ adminUserId: adminId });
+  try {
+    const creator = await Repository.upsertCreator({
+      instagram_user_id: 'c_purge_1',
+      username: 'purgecreator',
+      display_name: 'Purge Creator',
+    });
+
+    await Repository.upsertSavedReel({
+      instagram_media_id: 'unattributed_m1',
+      shortcode: 'Unattr1',
+      creator_id: creator.id,
+      watch_status: 'unwatched',
+      instagram_sender_id: null,
+    });
+    await Repository.upsertSavedReel({
+      instagram_media_id: 'regular_m1',
+      shortcode: 'Reg1',
+      creator_id: creator.id,
+      watch_status: 'unwatched',
+      instagram_sender_id: regularId,
+    });
+    await Repository.upsertSavedReel({
+      instagram_media_id: 'admin_m1',
+      shortcode: 'Adm1',
+      creator_id: creator.id,
+      watch_status: 'unwatched',
+      instagram_sender_id: adminId,
+    });
+
+    // Regular user deletion must NOT touch unattributed (NULL) rows
+    await bot.handleWebhookPayload({
+      object: 'instagram',
+      entry: [{ messaging: [{ sender: { id: regularId }, message: { mid: 'mid_del_reg', text: 'delete my data' } }] }],
+    });
+    const afterRegular = await Repository.getReels({ limit: 10 });
+    assert.equal(afterRegular.total, 2);
+    assert.ok(afterRegular.reels.some((r) => r.shortcode === 'Unattr1'));
+    assert.ok(afterRegular.reels.some((r) => r.shortcode === 'Adm1'));
+
+    // Admin user deletion must purge BOTH admin's own rows AND unattributed (NULL) rows
+    await bot.handleWebhookPayload({
+      object: 'instagram',
+      entry: [{ messaging: [{ sender: { id: adminId }, message: { mid: 'mid_del_adm', text: 'delete my data' } }] }],
+    });
+    const afterAdmin = await Repository.getReels({ limit: 10 });
+    assert.equal(afterAdmin.total, 0);
+  } finally {
+    bot.clearTimersForTesting();
+    globalThis.fetch = origFetch;
+    if (origToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = origToken;
+    else delete process.env.META_PAGE_ACCESS_TOKEN;
+    await Repository.resetMemoryStoreForTests();
+  }
+});

@@ -5512,7 +5512,7 @@ export class Repository {
 
   static async deleteUserDataForSender(
     senderId: string,
-    options?: { preserveActiveEventId?: string; preserveClaimToken?: string }
+    options?: { preserveActiveEventId?: string; preserveClaimToken?: string; includeUnattributed?: boolean }
   ): Promise<number> {
     const trimmed = String(senderId || '').trim();
     if (!trimmed) return 0;
@@ -5550,8 +5550,12 @@ export class Repository {
         });
         memoryStore.latestAdditionReelIdBySender.delete(trimmed);
         let count = 0;
+        const includeUnattributed = Boolean(options?.includeUnattributed);
         for (const [id, reel] of memoryStore.reels.entries()) {
-          if (reel.instagram_sender_id === trimmed) {
+          if (
+            reel.instagram_sender_id === trimmed ||
+            (includeUnattributed && (!reel.instagram_sender_id || !String(reel.instagram_sender_id).trim()))
+          ) {
             memoryStore.reels.delete(id);
             count++;
           }
@@ -5589,6 +5593,7 @@ export class Repository {
         p_sender_id: trimmed,
         p_preserve_event_id: preserveId && preserveToken ? preserveId : null,
         p_preserve_claim_token: preserveId && preserveToken ? preserveToken : null,
+        p_include_unattributed: Boolean(options?.includeUnattributed),
       });
       if (atomicDelErr) {
         throw new Error(`Failed to atomically delete user data for sender ${trimmed}: ${atomicDelErr.message}`);
