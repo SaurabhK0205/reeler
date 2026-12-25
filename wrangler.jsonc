@@ -23,6 +23,7 @@
   "vars": {
     "NODE_ENV": "production",
     "APP_URL": "https://reeler.er-reeler.workers.dev",
+    "APP_TIMEZONE": "Asia/Kolkata",
     "META_GRAPH_API_VERSION": "v27.0",
     "TRUST_PROXY": "1",
     "ALLOW_INSECURE_WEBHOOK": "false"
@@ -36,6 +37,7 @@
       "vars": {
         "NODE_ENV": "staging",
         "APP_URL": "https://reeler-staging.er-reeler.workers.dev",
+        "APP_TIMEZONE": "Asia/Kolkata",
         "META_GRAPH_API_VERSION": "v27.0",
         "TRUST_PROXY": "1",
         "ALLOW_INSECURE_WEBHOOK": "false"
