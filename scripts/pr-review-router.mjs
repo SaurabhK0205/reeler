@@ -130,12 +130,16 @@ export async function fetchPrDiff({ repo, prNumber, githubToken }) {
   return await diffRes.text();
 }
 
+function escapeAngleBrackets(value) {
+  return String(value).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 export function formatUntrustedDiffWithTag(diff) {
   const nonce = crypto.randomBytes(8).toString('hex');
   const tag = `untrusted_pr_diff_${nonce}`;
   const escaped = String(diff || '')
-    .replace(new RegExp(`</?${tag}>`, 'gi'), (m) => m.replace('<', '&lt;').replace('>', '&gt;'))
-    .replace(/<\/?untrusted_pr_diff_[a-f0-9]*>/gi, (m) => m.replace('<', '&lt;').replace('>', '&gt;'));
+    .replace(new RegExp(`</?${tag}>`, 'gi'), (m) => escapeAngleBrackets(m))
+    .replace(/<\/?untrusted_pr_diff_[a-z0-9_]*>/gi, (m) => escapeAngleBrackets(m));
   return { tag, text: `<${tag}>\n${escaped}\n</${tag}>` };
 }
 
