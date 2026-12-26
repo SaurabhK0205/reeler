@@ -555,3 +555,24 @@ test('Targeted Reminder Update Commands - parses creator handles and durations r
   assert.strictEqual(cNov.targetCreator, 'november');
   assert.strictEqual(cNov.duration?.seconds, 7200);
 });
+
+test('parseDuration handles compound decimal offsets from anchor times and noon/midnight', () => {
+  const ref = new Date('2026-12-25T11:46:00.000Z'); // 17:16 IST
+  const tomorrowNoon = parseDuration('tomorrow noon', ref, 'UTC');
+  assert.ok(tomorrowNoon);
+  assert.strictEqual(tomorrowNoon.targetDate.toISOString(), '2026-12-26T12:00:00.000Z');
+
+  const compound = parseDuration('23.9999999 hours from tomorrow noon', ref, 'UTC');
+  assert.ok(compound);
+  // Must NOT misparse "23" in "23.9999999" as 23:00 on tomorrow; should be ~2026-12-27T12:00:00Z
+  assert.strictEqual(compound.targetDate.getUTCFullYear(), 2026);
+  assert.strictEqual(compound.targetDate.getUTCMonth(), 11);
+  assert.strictEqual(compound.targetDate.getUTCDate(), 27);
+  assert.strictEqual(compound.targetDate.getUTCHours(), 12);
+  assert.strictEqual(compound.targetDate.getUTCMinutes(), 0);
+
+  const offsetAfter = parseDuration('2h after tomorrow at 5pm', ref, 'Asia/Kolkata');
+  assert.ok(offsetAfter);
+  // Tomorrow 5pm IST (11:30 UTC) + 2h = 7pm IST (13:30 UTC)
+  assert.strictEqual(offsetAfter.targetDate.toISOString(), '2026-12-26T13:30:00.000Z');
+});

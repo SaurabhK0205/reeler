@@ -6123,3 +6123,44 @@ test('MetaInstagramBotService - delete my data purges unattributed rows only for
     await Repository.resetMemoryStoreForTests();
   }
 });
+
+test('MetaInstagramBotService processes message_edit events and deduplicates same edit revision', async () => {
+  const origToken = process.env.META_PAGE_ACCESS_TOKEN;
+  const origFetch = globalThis.fetch;
+  process.env.META_PAGE_ACCESS_TOKEN = 'test-token';
+
+  const replies: string[] = [];
+  globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+    if (init?.body) {
+      const parsed = JSON.parse(String(init.body));
+      if (parsed?.message?.text) replies.push(parsed.message.text);
+    }
+    return new Response(JSON.stringify({ message_id: 'm_out' }), { status: 200 });
+  }) as typeof fetch;
+
+  const bot = new MetaInstagramBotService();
+  try {
+    await Repository.resetMemoryStoreForTests();
+    const senderId = 'sender_edit_test';
+
+    await bot.handleWebhookPayload({
+      object: 'instagram',
+      entry: [{ messaging: [{ sender: { id: senderId }, message_edit: { mid: 'mid_edit_1', text: 'tz London', num_edit: 1 } }] }],
+    });
+    assert.ok(replies.some((r) => r.includes('Europe/London')));
+    const countAfterFirstEdit = replies.length;
+
+    // Duplicate delivery of the exact same edit revision must be deduplicated
+    await bot.handleWebhookPayload({
+      object: 'instagram',
+      entry: [{ messaging: [{ sender: { id: senderId }, message_edit: { mid: 'mid_edit_1', text: 'tz London', num_edit: 1 } }] }],
+    });
+    assert.equal(replies.length, countAfterFirstEdit);
+  } finally {
+    bot.clearTimersForTesting();
+    globalThis.fetch = origFetch;
+    if (origToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = origToken;
+    else delete process.env.META_PAGE_ACCESS_TOKEN;
+    await Repository.resetMemoryStoreForTests();
+  }
+});

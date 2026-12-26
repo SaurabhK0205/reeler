@@ -102,9 +102,19 @@ export function formatTargetTime(target: Date, now: Date = new Date(), timeZone?
 }
 
 function parseTimePart(text: string): { hour: number; minute: number } | null {
-  // Matches e.g. "5pm", "5:30pm", "5:30 pm", "17:00", "5 am"
-  const m = text.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i);
+  if (/\bnoon\b/i.test(text)) return { hour: 12, minute: 0 };
+  if (/\bmidnight\b/i.test(text)) return { hour: 0, minute: 0 };
+
+  // Matches e.g. "5pm", "5:30pm", "5:30 pm", "17:00", "5 am", "at 5".
+  // Avoids matching decimal numbers (e.g. "23.9999999") or duration quantities (e.g. "5 hours").
+  const m = text.match(
+    /(?:^|\s|at\s+)(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?=\s|$|[.,!?])/i,
+  );
   if (!m) return null;
+  // Require either :mm, am/pm, or explicit "at <hour>" so bare numbers from durations don't match as hours.
+  if (!m[2] && !m[3] && !/\bat\s+\d{1,2}\b/i.test(m[0])) return null;
+  if (/\d\.\d/.test(text.slice(m.index ?? 0, (m.index ?? 0) + m[0].length + 2))) return null;
+
   let hour = parseInt(m[1], 10);
   const minute = m[2] ? parseInt(m[2], 10) : 0;
   const meridiem = m[3] ? m[3].toLowerCase() : null;
@@ -114,6 +124,42 @@ function parseTimePart(text: string): { hour: number; minute: number } | null {
   if (hour > 23 || minute > 59) return null;
 
   return { hour, minute };
+}
+
+function parseRelativeUnitMs(rawUnitExpr: string): { ms: number; label: string } | null {
+  const relMatch = rawUnitExpr
+    .trim()
+    .match(
+      /^(\d+(?:\.\d*)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months)?$/i,
+    );
+  if (!relMatch) return null;
+
+  const val = parseFloat(relMatch[1]);
+  if (isNaN(val) || val <= 0) return null;
+
+  const unit = (relMatch[2] || 'm').toLowerCase();
+  let ms = 0;
+  let label = '';
+  if (['s', 'sec', 'secs', 'second', 'seconds'].includes(unit)) {
+    ms = Math.round(val * 1000);
+    label = `${val} second${val === 1 ? '' : 's'}`;
+  } else if (['m', 'min', 'mins', 'minute', 'minutes'].includes(unit)) {
+    ms = Math.round(val * 60 * 1000);
+    label = `${val} minute${val === 1 ? '' : 's'}`;
+  } else if (['h', 'hr', 'hrs', 'hour', 'hours'].includes(unit)) {
+    ms = Math.round(val * 60 * 60 * 1000);
+    label = `${val} hour${val === 1 ? '' : 's'}`;
+  } else if (['d', 'day', 'days'].includes(unit)) {
+    ms = Math.round(val * 24 * 60 * 60 * 1000);
+    label = `${val} day${val === 1 ? '' : 's'}`;
+  } else if (['w', 'week', 'weeks'].includes(unit)) {
+    ms = Math.round(val * 7 * 24 * 60 * 60 * 1000);
+    label = `${val} week${val === 1 ? '' : 's'}`;
+  } else if (['mo', 'month', 'months'].includes(unit)) {
+    ms = Math.round(val * 30 * 24 * 60 * 60 * 1000);
+    label = `${val} month${val === 1 ? '' : 's'}`;
+  }
+  return ms > 0 ? { ms, label } : null;
 }
 
 /**
@@ -136,44 +182,39 @@ export function parseDuration(
     .replace(/^(?:remind\s+(?:me\s+)?(?:in\s+|at\s+|on\s+)?|snooze\s+(?:for\s+|in\s+)?|reschedule\s+(?:for\s+|in\s+|to\s+)?|set\s+reminder\s+(?:for\s+)?|in\s+|on\s+|at\s+)/i, '')
     .trim();
 
-  // 1. Relative units (e.g. 5s, 34 mins, 5. hours, 5 days, 2 weeks)
-  const relMatch = text.match(/^(\d+(?:\.\d*)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months)?$/i);
-  if (relMatch) {
-    const val = parseFloat(relMatch[1]);
-    if (!isNaN(val) && val > 0) {
-      const unit = (relMatch[2] || 'm').toLowerCase();
-      let ms = 0;
-      let label = '';
-      if (['s', 'sec', 'secs', 'second', 'seconds'].includes(unit)) {
-        ms = Math.round(val * 1000);
-        label = `${val} second${val === 1 ? '' : 's'}`;
-      } else if (['m', 'min', 'mins', 'minute', 'minutes'].includes(unit)) {
-        ms = Math.round(val * 60 * 1000);
-        label = `${val} minute${val === 1 ? '' : 's'}`;
-      } else if (['h', 'hr', 'hrs', 'hour', 'hours'].includes(unit)) {
-        ms = Math.round(val * 60 * 60 * 1000);
-        label = `${val} hour${val === 1 ? '' : 's'}`;
-      } else if (['d', 'day', 'days'].includes(unit)) {
-        ms = Math.round(val * 24 * 60 * 60 * 1000);
-        label = `${val} day${val === 1 ? '' : 's'}`;
-      } else if (['w', 'week', 'weeks'].includes(unit)) {
-        ms = Math.round(val * 7 * 24 * 60 * 60 * 1000);
-        label = `${val} week${val === 1 ? '' : 's'}`;
-      } else if (['mo', 'month', 'months'].includes(unit)) {
-        ms = Math.round(val * 30 * 24 * 60 * 60 * 1000);
-        label = `${val} month${val === 1 ? '' : 's'}`;
-      }
+  // 0. Compound relative offset from an anchor (e.g. "23.9999999 hours from tomorrow noon")
+  const compoundMatch = text.match(
+    /^(\d+(?:\.\d*)?\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months))\s+(?:from|after)\s+(.+)$/i,
+  );
+  if (compoundMatch && compoundMatch[2].trim() !== 'now') {
+    const offset = parseRelativeUnitMs(compoundMatch[1]);
+    const anchor = parseDuration(compoundMatch[2].trim(), now, safeZone);
+    if (offset && anchor?.targetDate) {
+      const targetDate = new Date(anchor.targetDate.getTime() + offset.ms);
+      const ms = targetDate.getTime() - now.getTime();
       if (ms > 0) {
-        const targetDate = new Date(now.getTime() + ms);
         return {
           ms,
           seconds: Math.round(ms / 1000),
-          label,
+          label: formatTargetTime(targetDate, now, safeZone),
           targetDate,
           formattedTarget: formatTargetTime(targetDate, now, safeZone),
         };
       }
     }
+  }
+
+  // 1. Relative units (e.g. 5s, 34 mins, 5. hours, 5 days, 2 weeks)
+  const relUnit = parseRelativeUnitMs(text);
+  if (relUnit) {
+    const targetDate = new Date(now.getTime() + relUnit.ms);
+    return {
+      ms: relUnit.ms,
+      seconds: Math.round(relUnit.ms / 1000),
+      label: relUnit.label,
+      targetDate,
+      formattedTarget: formatTargetTime(targetDate, now, safeZone),
+    };
   }
 
   const nowParts = getTimeInZone(now, safeZone);
@@ -365,9 +406,16 @@ export function parseDuration(
     }
   }
 
-  // 5. Standalone time today (e.g. "at 5pm", "5:30pm", "17:00")
+  // 5. Standalone time today (e.g. "at 5pm", "5:30pm", "17:00", "at noon")
   const standaloneTime = parseTimePart(text);
-  if (standaloneTime && (text.includes('pm') || text.includes('am') || text.includes(':') || text.startsWith('at '))) {
+  if (
+    standaloneTime &&
+    (text.includes('pm') ||
+      text.includes('am') ||
+      text.includes(':') ||
+      text.startsWith('at ') ||
+      /\b(?:noon|midnight)\b/i.test(text))
+  ) {
     let target = zonedDateTimeToUtc({
       year: nowParts.year,
       month: nowParts.month,
