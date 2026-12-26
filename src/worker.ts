@@ -34,7 +34,7 @@ function getNodeHandler(): WorkerExportedHandler {
       enableCleanupIntervals: false,
     });
     const server = createServer(app);
-    cachedNodeHandler = httpServerHandler(server) as unknown as WorkerExportedHandler;
+    cachedNodeHandler = httpServerHandler<ReelerWorkerEnv, WorkerExecutionContext>(server);
   }
   return cachedNodeHandler;
 }
@@ -60,7 +60,11 @@ function isDynamicBackendPath(pathname: string): boolean {
 }
 
 export default {
-  async fetch(request: Request, env: ReelerWorkerEnv, ctx: WorkerExecutionContext): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: ReelerWorkerEnv,
+    ctx: WorkerExecutionContext,
+  ): Promise<Response> {
     syncWorkerEnvToProcess(env);
     const url = new URL(request.url);
 
@@ -68,30 +72,49 @@ export default {
       const handler = getNodeHandler();
       return runWithWorkerWaitUntil(
         (promise) => ctx.waitUntil(promise),
-        () => handler.fetch(request, env, ctx)
+        () => handler.fetch(request, env, ctx),
       );
     }
 
     if (url.pathname === '/favicon.ico') {
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+      }
       return new Response(null, { status: 204 });
     }
 
+    // Only allow GET/HEAD for static assets, compliance pages, and SPA fallback
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return new Response(JSON.stringify({ error: 'Method Not Allowed' }), {
+        status: 405,
+        headers: { Allow: 'GET, HEAD', 'Content-Type': 'application/json' },
+      });
+    }
+
     // Serve static assets & clean compliance page aliases from Workers Static Assets CDN
-    if (url.pathname === '/privacy' || url.pathname === '/terms' || url.pathname === '/data-deletion') {
+    if (
+      url.pathname === '/privacy' ||
+      url.pathname === '/terms' ||
+      url.pathname === '/data-deletion'
+    ) {
       const assetUrl = new URL(`${url.pathname}.html`, url.origin);
       return env.ASSETS.fetch(new Request(assetUrl.toString(), request));
     }
 
     const assetRes = await env.ASSETS.fetch(request);
     if (assetRes.status === 404 && !url.pathname.includes('.')) {
-      // SPA fallback to index.html for extensionless frontend routes
+      // SPA fallback to index.html for extensionless GET/HEAD frontend routes
       const indexUrl = new URL('/index.html', url.origin);
       return env.ASSETS.fetch(new Request(indexUrl.toString(), request));
     }
     return assetRes;
   },
 
-  async scheduled(_controller: unknown, env: ReelerWorkerEnv, ctx: WorkerExecutionContext): Promise<void> {
+  async scheduled(
+    _controller: unknown,
+    env: ReelerWorkerEnv,
+    ctx: WorkerExecutionContext,
+  ): Promise<void> {
     syncWorkerEnvToProcess(env);
 
     const runScheduledTick = async () => {
@@ -100,7 +123,7 @@ export default {
       let config: ReturnType<typeof loadConfig>;
       try {
         ({ metaBot, reminderWorker } = getCronServices());
-        config = loadConfig();
+        config = loadConfig({ requireProductionDependencies: true });
       } catch (err: any) {
         console.error(
           JSON.stringify({
@@ -108,7 +131,7 @@ export default {
             component: 'cloudflare_cron',
             event: 'cron_init_failed',
             errorMessage: err?.message || String(err),
-          })
+          }),
         );
         return;
       }
@@ -122,12 +145,13 @@ export default {
             component: 'cloudflare_cron',
             event: 'inbox_drain_failed',
             errorMessage: err?.message || String(err),
-          })
+          }),
         );
       }
 
       // Mirror ReminderWorker.start() prerequisite guard: only claim/dispatch reminders when an outbound channel is configured
-      const hasLegacyChannel = config.instagram.isConfigured && Boolean(config.instagram.adminUsername);
+      const hasLegacyChannel =
+        config.instagram.isConfigured && Boolean(config.instagram.adminUsername);
       const hasOutboundChannel = metaBot.isConfigured || hasLegacyChannel;
       if (!hasOutboundChannel) {
         return;
@@ -143,7 +167,7 @@ export default {
               component: 'cloudflare_cron',
               event: 'legacy_poll_failed',
               errorMessage: err?.message || String(err),
-            })
+            }),
           );
         }
       }
@@ -157,7 +181,7 @@ export default {
             component: 'cloudflare_cron',
             event: 'due_reminders_failed',
             errorMessage: err?.message || String(err),
-          })
+          }),
         );
       }
 
@@ -170,7 +194,7 @@ export default {
             component: 'cloudflare_cron',
             event: 'awaiting_choices_failed',
             errorMessage: err?.message || String(err),
-          })
+          }),
         );
       }
     };

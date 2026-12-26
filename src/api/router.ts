@@ -1,7 +1,11 @@
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { rateLimit } from 'express-rate-limit';
-import { ArchiveImportTimeoutError, Repository, SenderDeletionBarrierError } from '../db/repository.ts';
+import {
+  ArchiveImportTimeoutError,
+  Repository,
+  SenderDeletionBarrierError,
+} from '../db/repository.ts';
 import { isSupabaseConfigured } from '../db/client.ts';
 import { ArchiveImportService } from '../services/archiveImportService.ts';
 import { loadConfig } from '../config.ts';
@@ -9,9 +13,14 @@ import { getWorkerWaitUntil } from '../utils/workerContext.ts';
 import { MetaInstagramBotService } from '../services/metaInstagramBotService.ts';
 import { getTimeZoneSummary, resolveTimeZone } from '../utils/timezone.ts';
 import { parseDurationOrDateInput } from '../utils/duration.ts';
-import { feedMetaCacheControl, isValidShortcode, resolveFeedMediaMetadata } from '../services/reelMetadataResolver.ts';
+import {
+  feedMetaCacheControl,
+  isValidShortcode,
+  resolveFeedMediaMetadata,
+} from '../services/reelMetadataResolver.ts';
 import {
   vaultAuthMiddleware,
+  verifyVaultKeyDurable,
   verifyOtp,
   verifyOtpDurable,
   otpVerifyRateLimiter,
@@ -26,13 +35,23 @@ import {
   setVaultPinDurable,
   verifyVaultPinDurable,
   removeVaultPinDurable,
+  pinVerifyRateLimiter,
+  releasePinReservationAttempts,
+  resetPinAttemptsForSessionDurable,
+  checkOtpCodeGuessAllowed,
   generatePinVerifiedToken,
   setVaultPinVerifiedCookie,
   isVaultPinSatisfiedForRequest,
 } from '../services/vaultAuthService.ts';
 import { createRateLimiter, getClientIp, setResponseHeader } from '../middleware/security.ts';
 import { idempotencyMiddleware } from '../middleware/idempotency.ts';
-import type { ReelQueryFilters, WatchStatus, DateFilterPreset, SavedMediaType, SavedCollectionSource } from '../types.ts';
+import type {
+  ReelQueryFilters,
+  WatchStatus,
+  DateFilterPreset,
+  SavedMediaType,
+  SavedCollectionSource,
+} from '../types.ts';
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const SAFE_REEL_ID_RE = /^[\x21-\x7E]{1,128}$/;
@@ -81,11 +100,12 @@ const mutationRateLimiter = createRateLimiter({
   errorCode: 'MUTATION_RATE_LIMITED',
   message: 'Too many write requests. Please wait a moment before trying again.',
   keyGenerator: (req) => {
-    const principal = req.vaultUser?.role === 'admin'
-      ? 'admin'
-      : req.vaultUser?.senderId
-        ? `user:${req.vaultUser.senderId}`
-        : `ip:${getClientIp(req)}`;
+    const principal =
+      req.vaultUser?.role === 'admin'
+        ? 'admin'
+        : req.vaultUser?.senderId
+          ? `user:${req.vaultUser.senderId}`
+          : `ip:${getClientIp(req)}`;
     return `${principal}:${getClientIp(req)}`;
   },
   skip: (req) =>
@@ -184,8 +204,11 @@ apiRouter.post('/instagram/webhook', async (req: Request, res: Response) => {
       metaBotService.ingestAndPersistWebhook(req.body),
       new Promise<never>((_, reject) => {
         deadlineTimer = setTimeout(
-          () => reject(new Error(`Webhook persistence exceeded ${WEBHOOK_PERSIST_DEADLINE_MS}ms deadline`)),
-          WEBHOOK_PERSIST_DEADLINE_MS
+          () =>
+            reject(
+              new Error(`Webhook persistence exceeded ${WEBHOOK_PERSIST_DEADLINE_MS}ms deadline`),
+            ),
+          WEBHOOK_PERSIST_DEADLINE_MS,
         );
       }),
     ]);
@@ -309,6 +332,121 @@ apiRouter.post('/auth/logout', otpVerifyExpressLimiter, (req: Request, res: Resp
 });
 
 /**
+ * Exchanges a valid vault access key for an HttpOnly session cookie so the frontend
+ * never needs to persist raw credentials in browser-readable storage.
+ */
+apiRouter.post(
+  '/auth/key/exchange',
+  otpVerifyExpressLimiter,
+  async (req: Request, res: Response) => {
+    setResponseHeader(res, 'Cache-Control', 'no-store');
+    const rawKey =
+      typeof req.body?.key === 'string'
+        ? req.body.key.trim()
+        : typeof req.headers['x-vault-key'] === 'string'
+          ? req.headers['x-vault-key'].trim()
+          : '';
+    if (!rawKey || rawKey.length > 512) {
+      res
+        .status(400)
+        .json({ error: 'INVALID_REQUEST', message: 'A valid vault access key is required.' });
+      return;
+    }
+
+    const commit = req.body?.commit !== false;
+    const suppliedPin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : undefined;
+
+    try {
+      const verification = await verifyVaultKeyDurable(rawKey);
+      if (!verification.valid || !verification.session) {
+        res.status(401).json({ error: 'UNAUTHORIZED', message: 'Invalid or expired access key.' });
+        return;
+      }
+
+      const pinEnabled = await hasVaultPinDurable(verification.session);
+      let pinUnlocked =
+        !pinEnabled || (await isVaultPinSatisfiedForRequest(req, verification.session));
+
+      if (!commit) {
+        res.json({
+          success: true,
+          authenticated: false,
+          pendingCommit: true,
+          role: verification.session.role,
+          senderId: verification.session.senderId || null,
+          pinEnabled,
+          pinUnlocked,
+        });
+        return;
+      }
+
+      if (pinEnabled && !pinUnlocked && suppliedPin !== undefined) {
+        req.vaultUser = verification.session;
+        let responseClosedBeforeAdmission = false;
+        const rateLimitPassed = await new Promise<boolean>((resolve) => {
+          let settled = false;
+          const onResponseEnd = () => {
+            responseClosedBeforeAdmission = true;
+            settle(false);
+          };
+          const settle = (passed: boolean) => {
+            if (settled) return;
+            settled = true;
+            res.removeListener('finish', onResponseEnd);
+            res.removeListener('close', onResponseEnd);
+            resolve(passed);
+          };
+          res.once('finish', onResponseEnd);
+          res.once('close', onResponseEnd);
+          pinVerifyRateLimiter(req, res, (err?: unknown) => {
+            if (err || responseClosedBeforeAdmission || res.headersSent || res.writableEnded) {
+              void releasePinReservationAttempts(req.pinRateLimitAttemptIds).catch(() => {});
+              settle(false);
+              return;
+            }
+            settle(true);
+          });
+          if (res.writableEnded) {
+            onResponseEnd();
+          }
+        });
+        if (!rateLimitPassed || res.headersSent) {
+          return;
+        }
+        const pinValid = await verifyVaultPinDurable(verification.session, suppliedPin);
+        if (!pinValid) {
+          res.status(401).json({ error: 'INVALID_PIN', message: 'Invalid Vault PIN.' });
+          return;
+        }
+        await resetPinAttemptsForSessionDurable(verification.session, req.pinRateLimitAttemptIds);
+        const pinToken = generatePinVerifiedToken(verification.session);
+        setVaultSessionCookie(res, rawKey, req);
+        setVaultPinVerifiedCookie(res, pinToken, req);
+        pinUnlocked = true;
+      } else {
+        setVaultSessionCookie(res, rawKey, req, { clearPinCookie: !pinEnabled || !pinUnlocked });
+      }
+
+      res.json({
+        success: true,
+        authenticated: true,
+        role: verification.session.role,
+        senderId: verification.session.senderId || null,
+        pinEnabled,
+        pinUnlocked,
+      });
+    } catch (err: any) {
+      await releasePinReservationAttempts(req.pinRateLimitAttemptIds).catch(() => {});
+      console.error('[VaultAuth] Key exchange failed:', err?.message || err);
+      res.status(503).json({
+        error: 'AUTH_UNAVAILABLE',
+        message: 'Authentication service temporarily unavailable. Please try again.',
+      });
+    }
+  },
+);
+
+/**
  * Verifies a 6-digit login code and returns the user's permanent vault access key.
  */
 apiRouter.use('/auth/otp/verify', otpVerifyExpressLimiter);
@@ -330,13 +468,16 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, re
       recordOtpFailure(ip);
       res.status(400).json({
         error: 'INVALID_OR_EXPIRED_CODE',
-        message: 'This 6-digit code is invalid, expired, or already used (codes are single-use). Send "code" to @er_reel_er on Instagram for a fresh code.',
+        message:
+          'This 6-digit code is invalid, expired, or already used (codes are single-use). Send "code" to @er_reel_er on Instagram for a fresh code.',
       });
       return;
     }
 
     resetOtpAttempts(ip);
-    setVaultSessionCookie(res, syncVerification.vaultKey, req);
+    if (req.body?.commit !== false) {
+      setVaultSessionCookie(res, syncVerification.vaultKey, req);
+    }
     res.json({
       success: true,
       vaultKey: syncVerification.vaultKey,
@@ -355,12 +496,49 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, re
     return;
   }
 
-  let verification: { valid: boolean; session?: { role: 'admin' | 'user'; senderId?: string }; vaultKey?: string };
+  let codeGuessAttemptId: string | undefined;
+  try {
+    const guessRes = await checkOtpCodeGuessAllowed(req.body.code);
+    if (!guessRes.allowed) {
+      await Promise.all([
+        releaseOtpAttemptDurable(req.otpRateLimitAttemptId).catch(() => {}),
+        releaseOtpAttemptDurable(req.otpSubnetRateLimitAttemptId).catch(() => {}),
+      ]);
+      setResponseHeader(res, 'Retry-After', String(guessRes.retryAfterSec));
+      res.status(429).json({
+        error: 'TOO_MANY_ATTEMPTS',
+        message: `Too many failed attempts for this code. Please wait ${guessRes.retryAfterSec} seconds before trying again.`,
+      });
+      return;
+    }
+    codeGuessAttemptId = guessRes.attemptId;
+  } catch (err: any) {
+    console.error('[Auth] OTP code-guess bucket check failed:', err?.message || err);
+    await Promise.all([
+      releaseOtpAttemptDurable(req.otpRateLimitAttemptId).catch(() => {}),
+      releaseOtpAttemptDurable(req.otpSubnetRateLimitAttemptId).catch(() => {}),
+    ]);
+    res.status(503).json({
+      error: 'AUTH_UNAVAILABLE',
+      message: 'Authentication service temporarily unavailable. Please try again.',
+    });
+    return;
+  }
+
+  let verification: {
+    valid: boolean;
+    session?: { role: 'admin' | 'user'; senderId?: string };
+    vaultKey?: string;
+  };
   try {
     verification = await verifyOtpDurable(req.body.code);
   } catch (err: any) {
     console.error('[Auth] Durable OTP verification failed:', err?.message || err);
-    await releaseOtpAttemptDurable(req.otpRateLimitAttemptId).catch(() => {});
+    await Promise.all([
+      releaseOtpAttemptDurable(req.otpRateLimitAttemptId).catch(() => {}),
+      releaseOtpAttemptDurable(req.otpSubnetRateLimitAttemptId).catch(() => {}),
+      releaseOtpAttemptDurable(codeGuessAttemptId).catch(() => {}),
+    ]);
     res.status(503).json({
       error: 'AUTH_UNAVAILABLE',
       message: 'Authentication service temporarily unavailable. Please try again.',
@@ -372,17 +550,24 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, re
     // Failed attempt remains recorded in vault_rate_limit_attempts
     res.status(400).json({
       error: 'INVALID_OR_EXPIRED_CODE',
-      message: 'This 6-digit code is invalid, expired, or already used (codes are single-use). Send "code" to @er_reel_er on Instagram for a fresh code.',
+      message:
+        'This 6-digit code is invalid, expired, or already used (codes are single-use). Send "code" to @er_reel_er on Instagram for a fresh code.',
     });
     return;
   }
 
   try {
-    await releaseOtpAttemptDurable(req.otpRateLimitAttemptId);
+    await Promise.all([
+      releaseOtpAttemptDurable(req.otpRateLimitAttemptId),
+      releaseOtpAttemptDurable(req.otpSubnetRateLimitAttemptId),
+      releaseOtpAttemptDurable(codeGuessAttemptId),
+    ]);
   } catch (err: any) {
     console.error('[Auth] Failed to release rate-limit attempt reservation:', err?.message || err);
   }
-  setVaultSessionCookie(res, verification.vaultKey, req);
+  if (req.body?.commit !== false) {
+    setVaultSessionCookie(res, verification.vaultKey, req);
+  }
   res.json({
     success: true,
     vaultKey: verification.vaultKey,
@@ -391,77 +576,104 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, re
   });
 });
 
-apiRouter.post('/auth/pin/set', otpVerifyExpressLimiter, async (req: Request, res: Response) => {
-  setResponseHeader(res, 'Cache-Control', 'no-store');
-  if (!req.vaultUser) {
-    res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
-    return;
-  }
-  try {
-    const pin = typeof req.body?.pin === 'string' ? req.body.pin : '';
-    const currentPin = typeof req.body?.currentPin === 'string' ? req.body.currentPin : undefined;
-    const result = await setVaultPinDurable(req.vaultUser, pin, currentPin);
-    if (!result.ok) {
-      res.status(400).json({ error: 'INVALID_PIN', message: result.reason || 'Invalid PIN.' });
+apiRouter.post(
+  '/auth/pin/set',
+  otpVerifyExpressLimiter,
+  pinVerifyRateLimiter,
+  async (req: Request, res: Response) => {
+    setResponseHeader(res, 'Cache-Control', 'no-store');
+    if (!req.vaultUser) {
+      res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
       return;
     }
-    setVaultPinVerifiedCookie(res, generatePinVerifiedToken(req.vaultUser), req);
-    res.json({ success: true, pinEnabled: true, pinUnlocked: true });
-  } catch (err: any) {
-    console.error('[VaultAuth] Failed to set Vault PIN:', err?.message || err);
-    res.status(503).json({
-      error: 'AUTH_UNAVAILABLE',
-      message: 'Vault PIN service temporarily unavailable. Please try again.',
-    });
-  }
-});
+    try {
+      const pin = typeof req.body?.pin === 'string' ? req.body.pin : '';
+      const currentPin = typeof req.body?.currentPin === 'string' ? req.body.currentPin : undefined;
+      const result = await setVaultPinDurable(req.vaultUser, pin, currentPin);
+      if (!result.ok) {
+        res.status(400).json({ error: 'INVALID_PIN', message: result.reason || 'Invalid PIN.' });
+        return;
+      }
+      await resetPinAttemptsForSessionDurable(req.vaultUser, req.pinRateLimitAttemptIds).catch(
+        () => {},
+      );
+      setVaultPinVerifiedCookie(res, generatePinVerifiedToken(req.vaultUser), req);
+      res.json({ success: true, pinEnabled: true, pinUnlocked: true });
+    } catch (err: any) {
+      await releasePinReservationAttempts(req.pinRateLimitAttemptIds).catch(() => {});
+      console.error('[VaultAuth] Failed to set Vault PIN:', err?.message || err);
+      res.status(503).json({
+        error: 'AUTH_UNAVAILABLE',
+        message: 'Vault PIN service temporarily unavailable. Please try again.',
+      });
+    }
+  },
+);
 
-apiRouter.post('/auth/pin/verify', otpVerifyExpressLimiter, async (req: Request, res: Response) => {
-  setResponseHeader(res, 'Cache-Control', 'no-store');
-  if (!req.vaultUser) {
-    res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
-    return;
-  }
-  try {
-    const pin = typeof req.body?.pin === 'string' ? req.body.pin : '';
-    const valid = await verifyVaultPinDurable(req.vaultUser, pin);
-    if (!valid) {
-      res.status(401).json({ error: 'INVALID_PIN', message: 'Incorrect Vault PIN.' });
+apiRouter.post(
+  '/auth/pin/verify',
+  otpVerifyExpressLimiter,
+  pinVerifyRateLimiter,
+  async (req: Request, res: Response) => {
+    setResponseHeader(res, 'Cache-Control', 'no-store');
+    if (!req.vaultUser) {
+      res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
       return;
     }
-    setVaultPinVerifiedCookie(res, generatePinVerifiedToken(req.vaultUser), req);
-    res.json({ success: true, pinEnabled: true, pinUnlocked: true });
-  } catch (err: any) {
-    console.error('[VaultAuth] Failed to verify Vault PIN:', err?.message || err);
-    res.status(503).json({
-      error: 'AUTH_UNAVAILABLE',
-      message: 'Vault PIN verification temporarily unavailable. Please try again.',
-    });
-  }
-});
+    try {
+      const pin = typeof req.body?.pin === 'string' ? req.body.pin : '';
+      const valid = await verifyVaultPinDurable(req.vaultUser, pin);
+      if (!valid) {
+        res.status(401).json({ error: 'INVALID_PIN', message: 'Incorrect Vault PIN.' });
+        return;
+      }
+      await resetPinAttemptsForSessionDurable(req.vaultUser, req.pinRateLimitAttemptIds).catch(
+        () => {},
+      );
+      setVaultPinVerifiedCookie(res, generatePinVerifiedToken(req.vaultUser), req);
+      res.json({ success: true, pinEnabled: true, pinUnlocked: true });
+    } catch (err: any) {
+      await releasePinReservationAttempts(req.pinRateLimitAttemptIds).catch(() => {});
+      console.error('[VaultAuth] Failed to verify Vault PIN:', err?.message || err);
+      res.status(503).json({
+        error: 'AUTH_UNAVAILABLE',
+        message: 'Vault PIN verification temporarily unavailable. Please try again.',
+      });
+    }
+  },
+);
 
-apiRouter.post('/auth/pin/remove', otpVerifyExpressLimiter, async (req: Request, res: Response) => {
-  setResponseHeader(res, 'Cache-Control', 'no-store');
-  if (!req.vaultUser) {
-    res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
-    return;
-  }
-  try {
-    const currentPin = typeof req.body?.currentPin === 'string' ? req.body.currentPin : '';
-    const removed = await removeVaultPinDurable(req.vaultUser, currentPin);
-    if (!removed) {
-      res.status(401).json({ error: 'INVALID_PIN', message: 'Current Vault PIN is incorrect.' });
+apiRouter.post(
+  '/auth/pin/remove',
+  otpVerifyExpressLimiter,
+  pinVerifyRateLimiter,
+  async (req: Request, res: Response) => {
+    setResponseHeader(res, 'Cache-Control', 'no-store');
+    if (!req.vaultUser) {
+      res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
       return;
     }
-    res.json({ success: true, pinEnabled: false, pinUnlocked: true });
-  } catch (err: any) {
-    console.error('[VaultAuth] Failed to remove Vault PIN:', err?.message || err);
-    res.status(503).json({
-      error: 'AUTH_UNAVAILABLE',
-      message: 'Vault PIN service temporarily unavailable. Please try again.',
-    });
-  }
-});
+    try {
+      const currentPin = typeof req.body?.currentPin === 'string' ? req.body.currentPin : '';
+      const removed = await removeVaultPinDurable(req.vaultUser, currentPin);
+      if (!removed) {
+        res.status(401).json({ error: 'INVALID_PIN', message: 'Current Vault PIN is incorrect.' });
+        return;
+      }
+      await resetPinAttemptsForSessionDurable(req.vaultUser, req.pinRateLimitAttemptIds).catch(
+        () => {},
+      );
+      res.json({ success: true, pinEnabled: false, pinUnlocked: true });
+    } catch (err: any) {
+      await releasePinReservationAttempts(req.pinRateLimitAttemptIds).catch(() => {});
+      console.error('[VaultAuth] Failed to remove Vault PIN:', err?.message || err);
+      res.status(503).json({
+        error: 'AUTH_UNAVAILABLE',
+        message: 'Vault PIN service temporarily unavailable. Please try again.',
+      });
+    }
+  },
+);
 
 /**
  * Dispatches a 6-digit login code to the user's Instagram DM if their handle is mapped.
@@ -480,7 +692,7 @@ apiRouter.post('/auth/otp/request', otpRequestRateLimiter, async (req: Request, 
     const result = await requestOtpForUsername(
       req.body.username,
       (recipientId, text) => metaBotService.sendDirectMessage(recipientId, text),
-      metaBotService.adminUserId
+      metaBotService.adminUserId,
     );
 
     const httpStatus = result.success
@@ -525,12 +737,14 @@ apiRouter.get('/creators', async (req: Request, res: Response) => {
     const senderId = req.vaultUser?.role === 'admin' ? undefined : req.vaultUser?.senderId;
     const q = typeof req.query.q === 'string' ? req.query.q.slice(0, 100) : undefined;
     const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
-    const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit > 0
-      ? Math.min(100, Math.floor(rawLimit))
-      : undefined;
-    const includeId = typeof req.query.includeId === 'string' && req.query.includeId.trim()
-      ? req.query.includeId.trim().slice(0, 128)
-      : undefined;
+    const limit =
+      typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit > 0
+        ? Math.min(100, Math.floor(rawLimit))
+        : undefined;
+    const includeId =
+      typeof req.query.includeId === 'string' && req.query.includeId.trim()
+        ? req.query.includeId.trim().slice(0, 128)
+        : undefined;
 
     if (q !== undefined || limit !== undefined || includeId !== undefined) {
       const { creators, totalCount, matchCount } = await Repository.queryCreators({
@@ -562,13 +776,20 @@ apiRouter.get('/reels', async (req: Request, res: Response) => {
   try {
     setResponseHeader(res, 'Cache-Control', 'no-store');
     const senderId = req.vaultUser?.role === 'admin' ? undefined : req.vaultUser?.senderId;
-    const rawMediaType = typeof req.query.mediaType === 'string' ? req.query.mediaType.trim().toLowerCase() : '';
-    if (rawMediaType && rawMediaType !== 'all' && rawMediaType !== 'reel' && rawMediaType !== 'post') {
+    const rawMediaType =
+      typeof req.query.mediaType === 'string' ? req.query.mediaType.trim().toLowerCase() : '';
+    if (
+      rawMediaType &&
+      rawMediaType !== 'all' &&
+      rawMediaType !== 'reel' &&
+      rawMediaType !== 'post'
+    ) {
       res.status(400).json({ error: 'Invalid mediaType filter' });
       return;
     }
 
-    const rawSource = typeof req.query.source === 'string' ? req.query.source.trim().toLowerCase() : '';
+    const rawSource =
+      typeof req.query.source === 'string' ? req.query.source.trim().toLowerCase() : '';
     if (rawSource && rawSource !== 'all' && rawSource !== 'instagram' && rawSource !== 'bot') {
       res.status(400).json({ error: 'Invalid source filter' });
       return;
@@ -576,33 +797,57 @@ apiRouter.get('/reels', async (req: Request, res: Response) => {
 
     const parsedPage = Number(req.query.page);
     const parsedLimit = Number(req.query.limit);
-    const safePage = Number.isFinite(parsedPage) && parsedPage >= 1 ? Math.min(10000, Math.floor(parsedPage)) : 1;
-    const safeLimit = Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.min(100, Math.floor(parsedLimit)) : 24;
-    const safeSearch = typeof req.query.search === 'string' && req.query.search.trim()
-      ? req.query.search.trim().slice(0, 200)
-      : undefined;
-    const safeCreatorId = typeof req.query.creatorId === 'string' && req.query.creatorId.trim()
-      ? req.query.creatorId.trim().slice(0, 128)
-      : undefined;
+    const safePage =
+      Number.isFinite(parsedPage) && parsedPage >= 1 ? Math.min(10000, Math.floor(parsedPage)) : 1;
+    const safeLimit =
+      Number.isFinite(parsedLimit) && parsedLimit >= 1
+        ? Math.min(100, Math.floor(parsedLimit))
+        : 24;
+    const safeSearch =
+      typeof req.query.search === 'string' && req.query.search.trim()
+        ? req.query.search.trim().slice(0, 200)
+        : undefined;
+    const safeCreatorId =
+      typeof req.query.creatorId === 'string' && req.query.creatorId.trim()
+        ? req.query.creatorId.trim().slice(0, 128)
+        : undefined;
 
     if (req.query.startDate !== undefined && typeof req.query.startDate !== 'string') {
-      res.status(400).json({ error: 'INVALID_DATE_FORMAT', message: 'startDate must be a string timestamp.' });
+      res
+        .status(400)
+        .json({ error: 'INVALID_DATE_FORMAT', message: 'startDate must be a string timestamp.' });
       return;
     }
     if (req.query.endDate !== undefined && typeof req.query.endDate !== 'string') {
-      res.status(400).json({ error: 'INVALID_DATE_FORMAT', message: 'endDate must be a string timestamp.' });
+      res
+        .status(400)
+        .json({ error: 'INVALID_DATE_FORMAT', message: 'endDate must be a string timestamp.' });
       return;
     }
 
-    const trimmedStartDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
-    const trimmedEndDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
+    const trimmedStartDate =
+      typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
+    const trimmedEndDate =
+      typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
 
-    if (trimmedStartDate && (trimmedStartDate.length > 40 || !parseDurationOrDateInput(trimmedStartDate))) {
-      res.status(400).json({ error: 'INVALID_DATE_FORMAT', message: 'startDate must be a valid date or timestamp.' });
+    if (
+      trimmedStartDate &&
+      (trimmedStartDate.length > 40 || !parseDurationOrDateInput(trimmedStartDate))
+    ) {
+      res.status(400).json({
+        error: 'INVALID_DATE_FORMAT',
+        message: 'startDate must be a valid date or timestamp.',
+      });
       return;
     }
-    if (trimmedEndDate && (trimmedEndDate.length > 40 || !parseDurationOrDateInput(trimmedEndDate))) {
-      res.status(400).json({ error: 'INVALID_DATE_FORMAT', message: 'endDate must be a valid date or timestamp.' });
+    if (
+      trimmedEndDate &&
+      (trimmedEndDate.length > 40 || !parseDurationOrDateInput(trimmedEndDate))
+    ) {
+      res.status(400).json({
+        error: 'INVALID_DATE_FORMAT',
+        message: 'endDate must be a valid date or timestamp.',
+      });
       return;
     }
 
@@ -636,79 +881,84 @@ apiRouter.get('/reels', async (req: Request, res: Response) => {
  * Resolves live media kind and cover aspect ratio for an Instagram shortcode with disconnect cancellation
  * and bounded upstream concurrency.
  */
-apiRouter.get('/reels/:shortcode/meta', metaRateLimiter.middleware, async (req: Request, res: Response) => {
-  const controller = new AbortController();
-  res.on('close', () => {
-    if (!res.writableEnded) {
-      controller.abort();
-    }
-  });
+apiRouter.get(
+  '/reels/:shortcode/meta',
+  metaRateLimiter.middleware,
+  async (req: Request, res: Response) => {
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    });
 
-  try {
-    const shortcode = String(req.params.shortcode || '');
-    if (!isValidShortcode(shortcode)) {
-      res.status(400).json({ error: 'Invalid shortcode format' });
-      return;
-    }
+    try {
+      const shortcode = String(req.params.shortcode || '');
+      if (!isValidShortcode(shortcode)) {
+        res.status(400).json({ error: 'Invalid shortcode format' });
+        return;
+      }
 
-    const rawTypeHint = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : '';
-    const preferredPath =
-      rawTypeHint === 'p' || rawTypeHint === 'post'
-        ? 'p'
-        : rawTypeHint === 'reel'
-          ? 'reel'
-          : undefined;
-    const rawRefresh = req.query.refresh;
-    if (rawRefresh !== undefined && typeof rawRefresh !== 'string') {
-      res.status(400).json({ error: 'Invalid refresh query parameter' });
-      return;
-    }
-    const rawThumb = req.query.thumb;
-    if (rawThumb !== undefined && typeof rawThumb !== 'string') {
-      res.status(400).json({ error: 'Invalid thumb query parameter' });
-      return;
-    }
-    const bypassCache = rawRefresh === '1';
-    const requireThumbnail = rawThumb === '1';
+      const rawTypeHint =
+        typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : '';
+      const preferredPath =
+        rawTypeHint === 'p' || rawTypeHint === 'post'
+          ? 'p'
+          : rawTypeHint === 'reel'
+            ? 'reel'
+            : undefined;
+      const rawRefresh = req.query.refresh;
+      if (rawRefresh !== undefined && typeof rawRefresh !== 'string') {
+        res.status(400).json({ error: 'Invalid refresh query parameter' });
+        return;
+      }
+      const rawThumb = req.query.thumb;
+      if (rawThumb !== undefined && typeof rawThumb !== 'string') {
+        res.status(400).json({ error: 'Invalid thumb query parameter' });
+        return;
+      }
+      const bypassCache = rawRefresh === '1';
+      const requireThumbnail = rawThumb === '1';
 
-    const meta = await resolveFeedMediaMetadata(
-      shortcode,
-      controller.signal,
-      preferredPath,
-      bypassCache,
-      requireThumbnail
-    );
-    if (controller.signal.aborted || res.writableEnded) {
-      return;
+      const meta = await resolveFeedMediaMetadata(
+        shortcode,
+        controller.signal,
+        preferredPath,
+        bypassCache,
+        requireThumbnail,
+      );
+      if (controller.signal.aborted || res.writableEnded) {
+        return;
+      }
+      const cacheControl =
+        bypassCache || (requireThumbnail && !meta.thumbnailUrl)
+          ? 'no-store'
+          : feedMetaCacheControl(meta);
+      res.setHeader('Cache-Control', cacheControl);
+      res.json(meta);
+    } catch (error: any) {
+      if (controller.signal.aborted || res.writableEnded) {
+        return;
+      }
+      if (error?.name === 'AbortError') {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(503).json({ error: 'Metadata lookup canceled, please retry' });
+        return;
+      }
+      if (error?.code === 'RATE_LIMITED') {
+        const retryAfterSec =
+          typeof error?.retryAfterMs === 'number' && Number.isFinite(error.retryAfterMs)
+            ? Math.max(1, Math.ceil(error.retryAfterMs / 1000))
+            : 5;
+        res.setHeader('Retry-After', String(retryAfterSec));
+        res.status(429).json({ error: 'Too many metadata requests, please retry shortly' });
+        return;
+      }
+      console.error('[API] Error in GET /reels/:shortcode/meta:', error);
+      res.status(500).json({ error: 'Failed to resolve media metadata.' });
     }
-    const cacheControl =
-      bypassCache || (requireThumbnail && !meta.thumbnailUrl)
-        ? 'no-store'
-        : feedMetaCacheControl(meta);
-    res.setHeader('Cache-Control', cacheControl);
-    res.json(meta);
-  } catch (error: any) {
-    if (controller.signal.aborted || res.writableEnded) {
-      return;
-    }
-    if (error?.name === 'AbortError') {
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(503).json({ error: 'Metadata lookup canceled, please retry' });
-      return;
-    }
-    if (error?.code === 'RATE_LIMITED') {
-      const retryAfterSec =
-        typeof error?.retryAfterMs === 'number' && Number.isFinite(error.retryAfterMs)
-          ? Math.max(1, Math.ceil(error.retryAfterMs / 1000))
-          : 5;
-      res.setHeader('Retry-After', String(retryAfterSec));
-      res.status(429).json({ error: 'Too many metadata requests, please retry shortly' });
-      return;
-    }
-    console.error('[API] Error in GET /reels/:shortcode/meta:', error);
-    res.status(500).json({ error: 'Failed to resolve media metadata.' });
-  }
-});
+  },
+);
 
 /**
  * Updates the watch status (`unwatched`, `watch_later`, `watched`) of a saved reel.
@@ -745,12 +995,17 @@ apiRouter.patch('/reels/:id/status', async (req: Request, res: Response) => {
 const MAX_ENCRYPTED_NOTE_LENGTH = 24576;
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
-function validateEncryptedNoteEnvelope(raw: unknown): { ok: true; value: string | null } | { ok: false; message: string } {
+function validateEncryptedNoteEnvelope(
+  raw: unknown,
+): { ok: true; value: string | null } | { ok: false; message: string } {
   if (raw === null) {
     return { ok: true, value: null };
   }
   if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_ENCRYPTED_NOTE_LENGTH) {
-    return { ok: false, message: 'encryptedNote must be null or a valid ciphertext envelope string (<= 24 KB).' };
+    return {
+      ok: false,
+      message: 'encryptedNote must be null or a valid ciphertext envelope string (<= 24 KB).',
+    };
   }
 
   let parsed: any;
@@ -765,7 +1020,10 @@ function validateEncryptedNoteEnvelope(raw: unknown): { ok: true; value: string 
   }
 
   if (parsed.v !== 1 || parsed.alg !== 'AES-GCM' || parsed.kdf !== 'PBKDF2-SHA256') {
-    return { ok: false, message: 'Unsupported Zero-Knowledge encryption envelope version or algorithm.' };
+    return {
+      ok: false,
+      message: 'Unsupported Zero-Knowledge encryption envelope version or algorithm.',
+    };
   }
 
   const iter = Number(parsed.iter);
@@ -778,9 +1036,15 @@ function validateEncryptedNoteEnvelope(raw: unknown): { ok: true; value: string 
   const ct = typeof parsed.ct === 'string' ? parsed.ct : '';
 
   if (
-    salt.length < 16 || salt.length > 64 || !BASE64_PATTERN.test(salt) ||
-    iv.length < 12 || iv.length > 48 || !BASE64_PATTERN.test(iv) ||
-    ct.length < 16 || ct.length > 24_000 || !BASE64_PATTERN.test(ct)
+    salt.length < 16 ||
+    salt.length > 64 ||
+    !BASE64_PATTERN.test(salt) ||
+    iv.length < 12 ||
+    iv.length > 48 ||
+    !BASE64_PATTERN.test(iv) ||
+    ct.length < 16 ||
+    ct.length > 24_000 ||
+    !BASE64_PATTERN.test(ct)
   ) {
     return { ok: false, message: 'Invalid base64 ciphertext fields in encryptedNote.' };
   }
@@ -841,7 +1105,10 @@ apiRouter.post('/archive/import', async (req: Request, res: Response) => {
   const vaultUser = req.vaultUser;
   if (!vaultUser || (vaultUser.role !== 'admin' && !vaultUser.senderId)) {
     (req as any).releaseImportSlot?.();
-    res.status(403).json({ success: false, error: 'An authenticated vault session is required to import archive files.' });
+    res.status(403).json({
+      success: false,
+      error: 'An authenticated vault session is required to import archive files.',
+    });
     return;
   }
   const targetSenderId = vaultUser.role === 'admin' ? undefined : vaultUser.senderId;
@@ -881,7 +1148,7 @@ apiRouter.post('/archive/import', async (req: Request, res: Response) => {
       rawData,
       targetSenderId,
       admissionDeletionGeneration,
-      executionSignal
+      executionSignal,
     );
     if (res.writableEnded) {
       return;
@@ -917,14 +1184,18 @@ apiRouter.post('/archive/import', async (req: Request, res: Response) => {
       if (!res.writableEnded) {
         res.status(409).json({
           success: false,
-          error: 'Account data deletion is currently in progress. Please try importing again shortly.',
+          error:
+            'Account data deletion is currently in progress. Please try importing again shortly.',
         });
       }
       return;
     }
     console.error('[ArchiveImport] Unexpected error in /archive/import endpoint:', error);
     if (!res.writableEnded) {
-      res.status(500).json({ success: false, error: 'An unexpected internal error occurred during archive import.' });
+      res.status(500).json({
+        success: false,
+        error: 'An unexpected internal error occurred during archive import.',
+      });
     }
   } finally {
     if (executionSignal) {
@@ -940,7 +1211,8 @@ apiRouter.post('/archive/import', async (req: Request, res: Response) => {
  */
 apiRouter.get('/user/timezone', async (req: Request, res: Response) => {
   setResponseHeader(res, 'Cache-Control', 'no-store');
-  const preferenceKey = req.vaultUser?.senderId || (req.vaultUser?.role === 'admin' ? 'admin' : null);
+  const preferenceKey =
+    req.vaultUser?.senderId || (req.vaultUser?.role === 'admin' ? 'admin' : null);
   const timezone = preferenceKey
     ? await Repository.getSenderTimezone(preferenceKey)
     : process.env.APP_TIMEZONE || process.env.TZ || 'UTC';
@@ -955,7 +1227,8 @@ apiRouter.get('/user/timezone', async (req: Request, res: Response) => {
  */
 apiRouter.patch('/user/timezone', async (req: Request, res: Response, next: NextFunction) => {
   setResponseHeader(res, 'Cache-Control', 'no-store');
-  const preferenceKey = req.vaultUser?.senderId || (req.vaultUser?.role === 'admin' ? 'admin' : null);
+  const preferenceKey =
+    req.vaultUser?.senderId || (req.vaultUser?.role === 'admin' ? 'admin' : null);
   const rawTz = typeof req.body?.timezone === 'string' ? req.body.timezone.trim() : '';
 
   if (!rawTz) {
@@ -965,12 +1238,17 @@ apiRouter.patch('/user/timezone', async (req: Request, res: Response, next: Next
 
   const resolved = resolveTimeZone(rawTz);
   if (!resolved) {
-    res.status(400).json({ error: 'INVALID_TIMEZONE', message: `Unrecognized timezone "${rawTz}".` });
+    res
+      .status(400)
+      .json({ error: 'INVALID_TIMEZONE', message: `Unrecognized timezone "${rawTz}".` });
     return;
   }
 
   if (!preferenceKey) {
-    res.status(400).json({ error: 'SENDER_ID_REQUIRED', message: 'No sender ID or admin session associated with this request.' });
+    res.status(400).json({
+      error: 'SENDER_ID_REQUIRED',
+      message: 'No sender ID or admin session associated with this request.',
+    });
     return;
   }
 
@@ -1005,4 +1283,3 @@ apiRouter.all('*', (req: Request, res: Response) => {
     message: `API endpoint ${req.method} ${req.path} not found.`,
   });
 });
-

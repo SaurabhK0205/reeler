@@ -5,7 +5,6 @@
  * and free-tier provider failover.
  */
 
-import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 
 export function stripThinkBlocks(text) {
@@ -88,19 +87,21 @@ export function extractVerdict(text) {
   return { verdict: single, reason: null };
 }
 
-export async function fetchChangedFiles({ repo, prNumber, baseRef, githubToken }) {
-  try {
-    const out = execFileSync('git', ['diff', '--name-only', `origin/${baseRef}...HEAD`], {
-      encoding: 'utf-8',
-      maxBuffer: 2 * 1024 * 1024,
-    });
-    const files = out.split('\n').map((s) => s.trim()).filter(Boolean);
-    if (files.length > 0) return files;
-  } catch {
-    // Fall back to paginated GitHub API below
+export async function fetchChangedFiles({ repo, prNumber, githubToken, baseSha, headSha }) {
+  const allFiles = [];
+  if (baseSha && headSha) {
+    const diffText = await fetchPrDiff({ repo, prNumber, githubToken, baseSha, headSha });
+    const seen = new Set();
+    for (const line of diffText.split('\n')) {
+      const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      if (m && !seen.has(m[2])) {
+        seen.add(m[2]);
+        allFiles.push(m[2]);
+      }
+    }
+    return allFiles;
   }
 
-  const allFiles = [];
   let nextUrl = `https://api.github.com/repos/${repo}/pulls/${prNumber}/files?per_page=100`;
   while (nextUrl) {
     const res = await fetch(nextUrl, {
@@ -127,52 +128,62 @@ export async function fetchChangedFiles({ repo, prNumber, baseRef, githubToken }
   return allFiles;
 }
 
-export async function fetchPrDiff({ repo, prNumber, baseRef, githubToken, maxDiffChars = 300000 }) {
-  let diff = '';
-
-  try {
-    execFileSync('git', ['fetch', 'origin', `${baseRef}`, '--depth=100'], { stdio: 'inherit' });
-    for (const ctxLines of [20, 10, 3]) {
-      const candidate = execFileSync('git', ['diff', `-U${ctxLines}`, `origin/${baseRef}...HEAD`], {
-        encoding: 'utf-8',
-        maxBuffer: 10 * 1024 * 1024,
-      });
-      diff = candidate;
-      if (candidate.length <= maxDiffChars) {
-        console.log(`Using local git diff with -U${ctxLines} context (${candidate.length} bytes)`);
-        break;
-      }
-      console.warn(`git diff -U${ctxLines} (${candidate.length} chars) exceeds ${maxDiffChars}; narrowing context.`);
-    }
-  } catch (gitErr) {
-    console.warn('Local git diff failed, falling back to GitHub API diff:', gitErr.message || gitErr);
-    diff = '';
-  }
-
-  if (!diff.trim()) {
-    const diffRes = await fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}`, {
-      headers: {
-        Authorization: `Bearer ${githubToken}`,
-        Accept: 'application/vnd.github.v3.diff',
-        'User-Agent': 'Reeler-CI',
-      },
-      signal: AbortSignal.timeout(15000),
+export async function fetchPrDiff({ repo, prNumber, githubToken, baseSha, headSha }) {
+  if (headSha) {
+    const currentBefore = await isPrHeadCurrent({
+      repo,
+      prNumber,
+      expectedHeadSha: headSha,
+      githubToken,
     });
-    if (!diffRes.ok) {
-      throw new Error(`GitHub API diff returned HTTP ${diffRes.status}`);
+    if (!currentBefore) {
+      throw new Error(`PR #${prNumber} head changed before diff fetch (expected ${headSha})`);
     }
-    diff = await diffRes.text();
   }
 
-  return diff;
+  const diffUrl =
+    baseSha && headSha
+      ? `https://api.github.com/repos/${repo}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`
+      : `https://api.github.com/repos/${repo}/pulls/${prNumber}`;
+
+  const diffRes = await fetch(diffUrl, {
+    headers: {
+      Authorization: `Bearer ${githubToken}`,
+      Accept: 'application/vnd.github.v3.diff',
+      'User-Agent': 'Reeler-CI',
+    },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!diffRes.ok) {
+    throw new Error(`GitHub API diff returned HTTP ${diffRes.status}`);
+  }
+  const diffText = await diffRes.text();
+
+  if (headSha) {
+    const currentAfter = await isPrHeadCurrent({
+      repo,
+      prNumber,
+      expectedHeadSha: headSha,
+      githubToken,
+    });
+    if (!currentAfter) {
+      throw new Error(`PR #${prNumber} head changed during diff fetch (expected ${headSha})`);
+    }
+  }
+
+  return diffText;
+}
+
+function escapeAngleBrackets(value) {
+  return String(value).replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 export function formatUntrustedDiffWithTag(diff) {
   const nonce = crypto.randomBytes(8).toString('hex');
   const tag = `untrusted_pr_diff_${nonce}`;
-  const escaped = String(diff || '').replace(new RegExp(`</?${tag}>`, 'gi'), (m) =>
-    m.replace('<', '&lt;').replace('>', '&gt;')
-  );
+  const escaped = String(diff || '')
+    .replace(new RegExp(`</?${tag}>`, 'gi'), (m) => escapeAngleBrackets(m))
+    .replace(/<\/?untrusted_pr_diff_[a-z0-9_]*>/gi, (m) => escapeAngleBrackets(m));
   return { tag, text: `<${tag}>\n${escaped}\n</${tag}>` };
 }
 
@@ -256,8 +267,8 @@ export function splitDiffIntoChunks(diff, maxChars = 150000) {
   return chunks;
 }
 
-export async function fetchPrDiffChunks({ repo, prNumber, baseRef, githubToken, maxDiffChars = 150000 }) {
-  const diff = await fetchPrDiff({ repo, prNumber, baseRef, githubToken, maxDiffChars });
+export async function fetchPrDiffChunks({ repo, prNumber, githubToken, baseSha, headSha, maxDiffChars = 150000 }) {
+  const diff = await fetchPrDiff({ repo, prNumber, githubToken, baseSha, headSha });
   return splitDiffIntoChunks(diff, maxDiffChars);
 }
 
@@ -267,7 +278,7 @@ export function formatChunkPrompt({ prNumber, index, total, framedDiff }) {
 }
 
 export async function isPrHeadCurrent({ repo, prNumber, expectedHeadSha, githubToken }) {
-  if (!expectedHeadSha) return true;
+  if (!expectedHeadSha) return false;
   const res = await fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}`, {
     headers: {
       Authorization: `Bearer ${githubToken}`,
@@ -281,8 +292,8 @@ export async function isPrHeadCurrent({ repo, prNumber, expectedHeadSha, githubT
   }
   const data = await res.json();
   const currentSha = data?.head?.sha;
-  if (currentSha && currentSha !== expectedHeadSha) {
-    console.warn(`PR #${prNumber} head moved (${expectedHeadSha.slice(0, 7)} -> ${currentSha.slice(0, 7)}); discarding stale review.`);
+  if (!currentSha || currentSha !== expectedHeadSha) {
+    console.warn(`PR #${prNumber} head moved or missing (${expectedHeadSha.slice(0, 7)} -> ${String(currentSha || 'none').slice(0, 7)}); discarding stale review.`);
     return false;
   }
   return true;

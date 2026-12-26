@@ -59,6 +59,19 @@ export class SenderDeletionBarrierError extends Error {
   }
 }
 
+function isCreatorForeignKeyViolation(
+  err: { code?: string; message?: string; details?: string } | null | undefined,
+): boolean {
+  return Boolean(
+    err &&
+    err.code === '23503' &&
+    (err.message?.includes('saved_reels_creator_id_fkey') ||
+      err.message?.includes('creator_id') ||
+      err.details?.includes('creator_id') ||
+      err.details?.includes('creators')),
+  );
+}
+
 /**
  * Error thrown when an archive import exceeds its bounded execution deadline so the single
  * import execution slot cannot be held indefinitely by a stalled upstream database call.
@@ -100,7 +113,7 @@ function quotePostgrestLiteral(value: string): string {
  */
 function isConflictingActiveSenderReminder(
   existing: Pick<SavedReel, 'watch_status' | 'instagram_sender_id'>,
-  incomingSenderId?: string | null
+  incomingSenderId?: string | null,
 ): boolean {
   const incoming = String(incomingSenderId || '').trim();
   const owner = String(existing.instagram_sender_id || '').trim();
@@ -128,7 +141,7 @@ export function resolveEffectiveSavedAt(reel: {
  */
 export function shouldBackfillSavedAt(
   existing: { instagram_media_id?: string | null; saved_at?: string | null },
-  incomingSavedAt?: string | null
+  incomingSavedAt?: string | null,
 ): boolean {
   if (!incomingSavedAt) return false;
   const incomingMs = Date.parse(incomingSavedAt);
@@ -167,6 +180,7 @@ export interface WebhookOperationCheckpointRecord {
 
 class InMemoryStore {
   creators: Map<string, Creator> = new Map();
+  deletedCreatorIds: Set<string> = new Set();
   reels: Map<string, SavedReel> = new Map();
   latestAdditionReelIdBySender: Map<string, string> = new Map();
   webhookEvents: Map<string, WebhookEventRecord & { seq?: number }> = new Map();
@@ -214,27 +228,62 @@ class InMemoryStore {
   /**
    * Inserts or updates a saved reel/post in the in-memory store, preserving existing `saved_at` when appropriate.
    */
-  async upsertSavedReel(data: {
-    instagram_media_id: string;
-    shortcode: string;
-    reel_url: string;
-    media_type?: SavedMediaType;
-    creator_id: string;
-    caption?: string | null;
-    thumbnail_url?: string | null;
-    taken_at: string;
-    saved_at?: string | null;
-    first_detected_at: string;
-    save_order_rank: number;
-    watch_status?: WatchStatus;
-    duration_seconds?: number | null;
-    reminder_interval_hours?: number | null;
-    reminder_interval_seconds?: number | null;
-    next_reminder_at?: string | null;
-    is_saved_on_instagram?: boolean;
-    instagram_sender_id?: string | null;
-    awaiting_reminder_choice_until?: string | null;
-  }, options?: { ignoreDuplicates?: boolean; skipReturn?: boolean; onInsertResult?: (inserted: boolean) => void }): Promise<SavedReel | null> {
+  async upsertSavedReel(
+    data: {
+      instagram_media_id: string;
+      shortcode: string;
+      reel_url: string;
+      media_type?: SavedMediaType;
+      creator_id: string;
+      caption?: string | null;
+      thumbnail_url?: string | null;
+      taken_at: string;
+      saved_at?: string | null;
+      first_detected_at: string;
+      save_order_rank: number;
+      watch_status?: WatchStatus;
+      duration_seconds?: number | null;
+      reminder_interval_hours?: number | null;
+      reminder_interval_seconds?: number | null;
+      next_reminder_at?: string | null;
+      is_saved_on_instagram?: boolean;
+      instagram_sender_id?: string | null;
+      awaiting_reminder_choice_until?: string | null;
+    },
+    options?: {
+      ignoreDuplicates?: boolean;
+      skipReturn?: boolean;
+      preserveExistingSchedule?: boolean;
+      resolveCreator?: () => Promise<string>;
+      onInsertResult?: (inserted: boolean) => void;
+    },
+  ): Promise<SavedReel | null> {
+    const hasCreatorId = (creatorId: string): boolean => {
+      if (!creatorId) return false;
+      if (this.creators.has(creatorId)) return true;
+      for (const c of this.creators.values()) {
+        if (c.id === creatorId) return true;
+      }
+      return false;
+    };
+
+    const MAX_CREATOR_FK_RETRIES = 3;
+    let currentCreatorId = data.creator_id;
+    const ensureValidCreatorId = async (_requireNonEmpty: boolean): Promise<void> => {
+      if (!currentCreatorId) return;
+      const shouldEnforce =
+        Boolean(options?.resolveCreator) || this.deletedCreatorIds.has(currentCreatorId);
+      if (!shouldEnforce) return;
+      for (let attempt = 0; attempt <= MAX_CREATOR_FK_RETRIES; attempt++) {
+        if (hasCreatorId(currentCreatorId)) return;
+        if (!options?.resolveCreator || attempt >= MAX_CREATOR_FK_RETRIES) {
+          throw new Error(
+            `insert or update on table "saved_reels" violates foreign key constraint "saved_reels_creator_id_fkey"`,
+          );
+        }
+        currentCreatorId = await options.resolveCreator();
+      }
+    };
     let existing: SavedReel | undefined;
     for (const r of this.reels.values()) {
       if (r.instagram_media_id === data.instagram_media_id) {
@@ -243,9 +292,13 @@ class InMemoryStore {
       }
     }
     if (!existing) {
-      const incomingSender = data.instagram_sender_id ? String(data.instagram_sender_id).trim() || null : null;
+      const incomingSender = data.instagram_sender_id
+        ? String(data.instagram_sender_id).trim() || null
+        : null;
       for (const r of this.reels.values()) {
-        const rowSender = r.instagram_sender_id ? String(r.instagram_sender_id).trim() || null : null;
+        const rowSender = r.instagram_sender_id
+          ? String(r.instagram_sender_id).trim() || null
+          : null;
         if (r.shortcode === data.shortcode && rowSender === incomingSender) {
           existing = r;
           break;
@@ -263,17 +316,18 @@ class InMemoryStore {
       if (isConflictingActiveSenderReminder(existing, data.instagram_sender_id)) {
         throw new SenderReminderConflictError(data.shortcode);
       }
+      await ensureValidCreatorId(false);
       if (data.reel_url) existing.reel_url = data.reel_url;
       existing.media_type = classifySavedMediaType({
         mediaType: data.media_type ?? existing.media_type,
         reelUrl: data.reel_url || existing.reel_url,
       });
-      existing.creator_id = data.creator_id || existing.creator_id;
+      existing.creator_id = currentCreatorId || existing.creator_id;
       existing.caption = data.caption ?? existing.caption;
       existing.thumbnail_url = data.thumbnail_url ?? existing.thumbnail_url;
       existing.save_order_rank = data.save_order_rank;
       const shouldPreserveSchedule = Boolean(
-        options?.preserveExistingSchedule && existing.watch_status === 'watch_later'
+        options?.preserveExistingSchedule && existing.watch_status === 'watch_later',
       );
       if (data.watch_status) existing.watch_status = data.watch_status;
       if (!shouldPreserveSchedule) {
@@ -287,11 +341,15 @@ class InMemoryStore {
           existing.reminder_last_error_category = null;
           existing.reminder_last_error = null;
         }
-        if (data.awaiting_reminder_choice_until !== undefined) existing.awaiting_reminder_choice_until = data.awaiting_reminder_choice_until;
+        if (data.awaiting_reminder_choice_until !== undefined)
+          existing.awaiting_reminder_choice_until = data.awaiting_reminder_choice_until;
         if (data.reminder_interval_hours !== undefined && data.reminder_interval_hours !== null) {
           existing.reminder_interval_hours = data.reminder_interval_hours;
         }
-        if (data.reminder_interval_seconds !== undefined && data.reminder_interval_seconds !== null) {
+        if (
+          data.reminder_interval_seconds !== undefined &&
+          data.reminder_interval_seconds !== null
+        ) {
           existing.reminder_interval_seconds = data.reminder_interval_seconds;
           existing.reminder_interval_hours = Math.round(data.reminder_interval_seconds / 3600);
         }
@@ -309,17 +367,62 @@ class InMemoryStore {
         existing.is_saved_on_instagram = true;
       }
       existing.effective_saved_at = resolveEffectiveSavedAt(existing);
-      if (data.instagram_sender_id !== undefined) existing.instagram_sender_id = data.instagram_sender_id;
+      if (data.instagram_sender_id !== undefined)
+        existing.instagram_sender_id = data.instagram_sender_id;
       existing.updated_at = now;
       if (existing.watch_status === 'watch_later') {
         if (existing.instagram_sender_id) {
-          this.latestAdditionReelIdBySender.set(String(existing.instagram_sender_id).trim(), existing.id);
+          this.latestAdditionReelIdBySender.set(
+            String(existing.instagram_sender_id).trim(),
+            existing.id,
+          );
         } else {
           this.latestAdditionReelIdBySender.set('__unattributed__', existing.id);
         }
       }
       options?.onInsertResult?.(false);
-      return options?.skipReturn ? null : { ...existing, creator: this.creators.get(existing.creator_id) };
+      return options?.skipReturn
+        ? null
+        : { ...existing, creator: this.creators.get(existing.creator_id) };
+    }
+
+    await ensureValidCreatorId(true);
+    // Re-check duplicates after async creator validation to preserve single-row-per-media-id parity
+    let postResolveExisting: SavedReel | undefined;
+    for (const r of this.reels.values()) {
+      if (r.instagram_media_id === data.instagram_media_id) {
+        postResolveExisting = r;
+        break;
+      }
+    }
+    if (!postResolveExisting) {
+      const incomingSender = data.instagram_sender_id
+        ? String(data.instagram_sender_id).trim() || null
+        : null;
+      for (const r of this.reels.values()) {
+        const rowSender = r.instagram_sender_id
+          ? String(r.instagram_sender_id).trim() || null
+          : null;
+        if (r.shortcode === data.shortcode && rowSender === incomingSender) {
+          postResolveExisting = r;
+          break;
+        }
+      }
+    }
+    if (postResolveExisting) {
+      if (options?.ignoreDuplicates) {
+        options.onInsertResult?.(false);
+        return options.skipReturn ? null : postResolveExisting;
+      }
+      if (isConflictingActiveSenderReminder(postResolveExisting, data.instagram_sender_id)) {
+        throw new SenderReminderConflictError(data.shortcode);
+      }
+      postResolveExisting.creator_id = currentCreatorId || postResolveExisting.creator_id;
+      postResolveExisting.updated_at = new Date().toISOString();
+      options?.onInsertResult?.(false);
+      return options?.skipReturn
+        ? null
+        : { ...postResolveExisting, creator: this.creators.get(postResolveExisting.creator_id) };
     }
 
     const resolvedMediaType = classifySavedMediaType({
@@ -333,7 +436,7 @@ class InMemoryStore {
       shortcode: data.shortcode,
       reel_url: data.reel_url,
       media_type: resolvedMediaType,
-      creator_id: data.creator_id,
+      creator_id: currentCreatorId,
       caption: data.caption,
       thumbnail_url: data.thumbnail_url,
       taken_at: data.taken_at,
@@ -355,13 +458,16 @@ class InMemoryStore {
       is_unavailable: false,
       created_at: now,
       updated_at: now,
-      creator: this.creators.get(data.creator_id),
+      creator: this.creators.get(currentCreatorId),
     };
 
     this.reels.set(newReel.id, newReel);
     if (newReel.watch_status === 'watch_later') {
       if (newReel.instagram_sender_id) {
-        this.latestAdditionReelIdBySender.set(String(newReel.instagram_sender_id).trim(), newReel.id);
+        this.latestAdditionReelIdBySender.set(
+          String(newReel.instagram_sender_id).trim(),
+          newReel.id,
+        );
       } else {
         this.latestAdditionReelIdBySender.set('__unattributed__', newReel.id);
       }
@@ -370,12 +476,15 @@ class InMemoryStore {
     return options?.skipReturn ? null : newReel;
   }
 
-  async upsertCreatorsBatch(creators: Array<{
-    instagram_user_id: string;
-    username: string;
-    display_name?: string | null;
-    profile_picture_url?: string | null;
-  }>, options?: { preserveExisting?: boolean }): Promise<Map<string, Creator>> {
+  async upsertCreatorsBatch(
+    creators: Array<{
+      instagram_user_id: string;
+      username: string;
+      display_name?: string | null;
+      profile_picture_url?: string | null;
+    }>,
+    options?: { preserveExisting?: boolean },
+  ): Promise<Map<string, Creator>> {
     const result = new Map<string, Creator>();
     for (const c of creators) {
       if (options?.preserveExisting) {
@@ -401,32 +510,36 @@ class InMemoryStore {
    * Batch-upserts saved items into the in-memory store with duplicate-skipping,
    * bot-to-IG promotion, and missing `saved_at` backfill.
    */
-  async upsertSavedReelsBatch(reels: Array<{
-    instagram_media_id: string;
-    shortcode: string;
-    reel_url: string;
-    media_type?: SavedMediaType;
-    creator_id: string;
-    caption?: string | null;
-    thumbnail_url?: string | null;
-    taken_at: string;
-    saved_at?: string | null;
-    first_detected_at: string;
-    save_order_rank: number;
-    watch_status?: WatchStatus;
-    duration_seconds?: number | null;
-    reminder_interval_hours?: number | null;
-    reminder_interval_seconds?: number | null;
-    next_reminder_at?: string | null;
-    awaiting_reminder_choice_until?: string | null;
-    is_saved_on_instagram?: boolean;
-    instagram_sender_id?: string | null;
-  }>, options?: {
-    ignoreDuplicates?: boolean;
-    backfillMissingSavedAt?: boolean;
-    signal?: AbortSignal;
-    onBeforeMemoryWriteForTesting?: (signal?: AbortSignal) => Promise<void>;
-  }): Promise<BatchReelsResult> {
+  async upsertSavedReelsBatch(
+    reels: Array<{
+      instagram_media_id: string;
+      shortcode: string;
+      reel_url: string;
+      media_type?: SavedMediaType;
+      creator_id: string;
+      caption?: string | null;
+      thumbnail_url?: string | null;
+      taken_at: string;
+      saved_at?: string | null;
+      first_detected_at: string;
+      save_order_rank: number;
+      watch_status?: WatchStatus;
+      duration_seconds?: number | null;
+      reminder_interval_hours?: number | null;
+      reminder_interval_seconds?: number | null;
+      next_reminder_at?: string | null;
+      awaiting_reminder_choice_until?: string | null;
+      is_saved_on_instagram?: boolean;
+      instagram_sender_id?: string | null;
+    }>,
+    options?: {
+      ignoreDuplicates?: boolean;
+      backfillMissingSavedAt?: boolean;
+      signal?: AbortSignal;
+      resolveMissingCreators?: (missingCreatorIds: string[]) => Promise<Map<string, string>>;
+      onBeforeMemoryWriteForTesting?: (signal?: AbortSignal) => Promise<void>;
+    },
+  ): Promise<BatchReelsResult> {
     let newlyImported = 0;
     let alreadyPresent = 0;
     let savedAtBackfilled = 0;
@@ -442,7 +555,9 @@ class InMemoryStore {
           assertImportNotAborted(options?.signal);
         }
         let existing: SavedReel | undefined;
-        const incomingSender = r.instagram_sender_id ? String(r.instagram_sender_id).trim() || null : null;
+        const incomingSender = r.instagram_sender_id
+          ? String(r.instagram_sender_id).trim() || null
+          : null;
         if (incomingSender && Repository.isSenderInRecentDeletion(incomingSender)) {
           throw new SenderDeletionBarrierError(incomingSender);
         }
@@ -450,7 +565,10 @@ class InMemoryStore {
           const rowSender = existingReel.instagram_sender_id
             ? String(existingReel.instagram_sender_id).trim() || null
             : null;
-          if (existingReel.instagram_media_id === r.instagram_media_id && rowSender === incomingSender) {
+          if (
+            existingReel.instagram_media_id === r.instagram_media_id &&
+            rowSender === incomingSender
+          ) {
             existing = existingReel;
             break;
           }
@@ -469,9 +587,12 @@ class InMemoryStore {
 
         if (existing && options?.ignoreDuplicates) {
           alreadyPresent++;
-          const shouldPromote = r.is_saved_on_instagram !== false && existing.is_saved_on_instagram === false;
+          const shouldPromote =
+            r.is_saved_on_instagram !== false && existing.is_saved_on_instagram === false;
           const shouldBackfill = Boolean(
-            options.backfillMissingSavedAt && r.saved_at && shouldBackfillSavedAt(existing, r.saved_at)
+            options.backfillMissingSavedAt &&
+            r.saved_at &&
+            shouldBackfillSavedAt(existing, r.saved_at),
           );
           if (shouldPromote || shouldBackfill) {
             if (shouldPromote) {
@@ -496,7 +617,10 @@ class InMemoryStore {
             const rowSender = existingReel.instagram_sender_id
               ? String(existingReel.instagram_sender_id).trim() || null
               : null;
-            if (existingReel.instagram_media_id === r.instagram_media_id && rowSender !== incomingSender) {
+            if (
+              existingReel.instagram_media_id === r.instagram_media_id &&
+              rowSender !== incomingSender
+            ) {
               foreignOwnerCollision = true;
               break;
             }
@@ -512,6 +636,14 @@ class InMemoryStore {
         await this.upsertSavedReel(r, {
           ignoreDuplicates: options?.ignoreDuplicates,
           skipReturn: true,
+          resolveCreator: options?.resolveMissingCreators
+            ? async () => {
+                const remapped = await options.resolveMissingCreators!([r.creator_id]);
+                const nextId = remapped.get(r.creator_id) || r.creator_id;
+                r.creator_id = nextId;
+                return nextId;
+              }
+            : undefined,
           onInsertResult: (inserted) => {
             itemInserted = inserted;
           },
@@ -531,69 +663,82 @@ class InMemoryStore {
       }
     }
 
-    return { newlyImported, alreadyPresent, savedAtBackfilled, promotedToSaved, failedCount, failedShortcodes };
+    return {
+      newlyImported,
+      alreadyPresent,
+      savedAtBackfilled,
+      promotedToSaved,
+      failedCount,
+      failedShortcodes,
+    };
   }
 
   /**
    * Filters and sorts in-memory saved reels across collection source, media type, creator handles, captions, and shortcodes.
    */
   async getReels(filters: ReelQueryFilters) {
-    let list = Array.from(this.reels.values()).map(r => ({
+    let list = Array.from(this.reels.values()).map((r) => ({
       ...r,
       media_type: classifySavedMediaType({ mediaType: r.media_type, reelUrl: r.reel_url }),
-      creator: this.creators.get(r.creator_id)
+      creator: this.creators.get(r.creator_id),
     }));
 
     // Filter by Instagram Sender ID (for non-admin scoped vaults)
     if (filters.instagramSenderId && filters.instagramSenderId !== 'admin') {
-      list = list.filter(r => r.instagram_sender_id === filters.instagramSenderId);
+      list = list.filter((r) => r.instagram_sender_id === filters.instagramSenderId);
     }
 
     // Filter by Creator
     if (filters.creatorId) {
-      list = list.filter(r => r.creator_id === filters.creatorId);
+      list = list.filter((r) => r.creator_id === filters.creatorId);
     }
 
     // Filter by Collection Source (Instagram Saved vs Bot-Sent)
     if (filters.source === 'instagram') {
-      list = list.filter(r => r.is_saved_on_instagram !== false);
+      list = list.filter((r) => r.is_saved_on_instagram !== false);
     } else if (filters.source === 'bot') {
-      list = list.filter(r => r.is_saved_on_instagram === false);
+      list = list.filter((r) => r.is_saved_on_instagram === false);
     }
 
     // Filter by Watch Status
     if (filters.watchStatus && filters.watchStatus !== 'all') {
-      list = list.filter(r => r.watch_status === filters.watchStatus);
+      list = list.filter((r) => r.watch_status === filters.watchStatus);
     }
 
     // Filter by Media Type (Reel vs Post)
     if (filters.mediaType && filters.mediaType !== 'all') {
-      list = list.filter(r => r.media_type === filters.mediaType);
+      list = list.filter((r) => r.media_type === filters.mediaType);
     }
 
     // Filter by Date Preset or Range (uses effective save timestamp)
-    const { startDate, endDate } = resolveDateRange(filters.datePreset, filters.startDate, filters.endDate);
+    const { startDate, endDate } = resolveDateRange(
+      filters.datePreset,
+      filters.startDate,
+      filters.endDate,
+    );
     if (startDate) {
       const startMs = parseTimestampMs(startDate);
-      list = list.filter(r => parseTimestampMs(resolveEffectiveSavedAt(r)) >= startMs);
+      list = list.filter((r) => parseTimestampMs(resolveEffectiveSavedAt(r)) >= startMs);
     }
     if (endDate) {
       const endMs = parseTimestampMs(endDate);
-      list = list.filter(r => parseTimestampMs(resolveEffectiveSavedAt(r)) <= endMs);
+      list = list.filter((r) => parseTimestampMs(resolveEffectiveSavedAt(r)) <= endMs);
     }
 
     // Search query (captions, creator handles, creator display names, and shortcodes)
     if (filters.search?.trim()) {
       const q = filters.search.toLowerCase().trim();
       const handleQ = q.replace(/^@+/, '');
-      list = list.filter(r => {
+      list = list.filter((r) => {
         const captionMatch = r.caption?.toLowerCase().includes(q) ?? false;
         const shortcodeMatch = r.shortcode?.toLowerCase().includes(q) ?? false;
         const usernameMatch = r.creator?.username.toLowerCase().includes(handleQ) ?? false;
-        const nameMatch = (
-          r.creator?.display_name?.toLowerCase().includes(q) ||
-          (handleQ !== q && Boolean(handleQ) && r.creator?.display_name?.toLowerCase().includes(handleQ))
-        ) ?? false;
+        const nameMatch =
+          (r.creator?.display_name?.toLowerCase().includes(q) ||
+            (handleQ !== q &&
+              Boolean(handleQ) &&
+              r.creator?.display_name?.toLowerCase().includes(handleQ))) ??
+          false;
         return captionMatch || shortcodeMatch || usernameMatch || nameMatch;
       });
     }
@@ -630,7 +775,8 @@ class InMemoryStore {
           parseTimestampMs(resolveEffectiveSavedAt(a));
         if (savedDiff !== 0) return savedDiff;
       }
-      const detectedDiff = parseTimestampMs(b.first_detected_at) - parseTimestampMs(a.first_detected_at);
+      const detectedDiff =
+        parseTimestampMs(b.first_detected_at) - parseTimestampMs(a.first_detected_at);
       if (detectedDiff !== 0) return detectedDiff;
       return String(a.id).localeCompare(String(b.id));
     });
@@ -646,9 +792,10 @@ class InMemoryStore {
 
   async getCreators(senderId?: string): Promise<Creator[]> {
     const trimmedSender = String(senderId || '').trim();
-    const activeReels = trimmedSender && trimmedSender !== 'admin'
-      ? Array.from(this.reels.values()).filter(r => r.instagram_sender_id === trimmedSender)
-      : Array.from(this.reels.values());
+    const activeReels =
+      trimmedSender && trimmedSender !== 'admin'
+        ? Array.from(this.reels.values()).filter((r) => r.instagram_sender_id === trimmedSender)
+        : Array.from(this.reels.values());
 
     const counts = new Map<string, number>();
     for (const r of activeReels) {
@@ -656,13 +803,15 @@ class InMemoryStore {
     }
 
     const list = Array.from(this.creators.values())
-      .filter(c => counts.has(c.id))
-      .map(c => ({
+      .filter((c) => counts.has(c.id))
+      .map((c) => ({
         ...c,
-        saved_count: counts.get(c.id) || 0
+        saved_count: counts.get(c.id) || 0,
       }));
 
-    list.sort((a, b) => (b.saved_count || 0) - (a.saved_count || 0) || a.username.localeCompare(b.username));
+    list.sort(
+      (a, b) => (b.saved_count || 0) - (a.saved_count || 0) || a.username.localeCompare(b.username),
+    );
     return list;
   }
 
@@ -671,9 +820,10 @@ class InMemoryStore {
    */
   async getStats(senderId?: string): Promise<LibraryStats> {
     const trimmedSender = String(senderId || '').trim();
-    const allReels = trimmedSender && trimmedSender !== 'admin'
-      ? Array.from(this.reels.values()).filter(r => r.instagram_sender_id === trimmedSender)
-      : Array.from(this.reels.values());
+    const allReels =
+      trimmedSender && trimmedSender !== 'admin'
+        ? Array.from(this.reels.values()).filter((r) => r.instagram_sender_id === trimmedSender)
+        : Array.from(this.reels.values());
 
     const now = Date.now();
     const sevenDaysAgo = now - 7 * 24 * 60 * 60 * 1000;
@@ -712,12 +862,12 @@ class InMemoryStore {
     }
 
     const creators = await this.getCreators(senderId);
-    const topCreators = creators.slice(0, 5).map(c => ({
+    const topCreators = creators.slice(0, 5).map((c) => ({
       id: c.id,
       username: c.username,
       display_name: c.display_name,
       profile_picture_url: c.profile_picture_url,
-      count: c.saved_count || 0
+      count: c.saved_count || 0,
     }));
 
     return {
@@ -732,11 +882,15 @@ class InMemoryStore {
       unwatchedCount,
       watchedCount,
       watchLaterCount,
-      topCreators
+      topCreators,
     };
   }
 
-  async updateWatchStatus(id: string, status: WatchStatus, senderId?: string): Promise<SavedReel | null> {
+  async updateWatchStatus(
+    id: string,
+    status: WatchStatus,
+    senderId?: string,
+  ): Promise<SavedReel | null> {
     const reel = this.reels.get(id);
     if (!reel) return null;
     const trimmedSender = String(senderId || '').trim();
@@ -798,8 +952,14 @@ function parseTimestampMs(iso?: string | null): number {
  */
 export function sortWatchLaterReelsMostRecentFirst(reels: SavedReel[]): SavedReel[] {
   return [...reels].sort((a, b) => {
-    const bInteraction = Math.max(parseTimestampMs(b.last_reminded_at), parseTimestampMs(b.updated_at));
-    const aInteraction = Math.max(parseTimestampMs(a.last_reminded_at), parseTimestampMs(a.updated_at));
+    const bInteraction = Math.max(
+      parseTimestampMs(b.last_reminded_at),
+      parseTimestampMs(b.updated_at),
+    );
+    const aInteraction = Math.max(
+      parseTimestampMs(a.last_reminded_at),
+      parseTimestampMs(a.updated_at),
+    );
     if (bInteraction !== aInteraction) return bInteraction - aInteraction;
 
     const bReminded = parseTimestampMs(b.last_reminded_at);
@@ -838,12 +998,12 @@ export function sortWatchLaterQueueReels(reels: SavedReel[]): SavedReel[] {
     const createdB = Math.max(
       parseTimestampMs(b.created_at),
       parseTimestampMs(b.taken_at),
-      parseTimestampMs(b.updated_at)
+      parseTimestampMs(b.updated_at),
     );
     const createdA = Math.max(
       parseTimestampMs(a.created_at),
       parseTimestampMs(a.taken_at),
-      parseTimestampMs(a.updated_at)
+      parseTimestampMs(a.updated_at),
     );
     if (createdB !== createdA) return createdB - createdA;
 
@@ -938,7 +1098,7 @@ function applyReelQueryFilters(
     startDate?: string;
     endDate?: string;
     searchClauses: string[];
-  }
+  },
 ): any {
   let next = query;
   if (params.instagramSenderId && params.instagramSenderId !== 'admin') {
@@ -974,6 +1134,7 @@ export interface CreatorQueryOptions {
   q?: string;
   limit?: number;
   includeId?: string;
+  instagramSenderId?: string;
 }
 
 export interface CreatorQueryResult {
@@ -1000,12 +1161,15 @@ export class Repository {
     Repository.creatorsInFlight = null;
   }
 
-  static async upsertCreator(data: {
-    instagram_user_id: string;
-    username: string;
-    display_name?: string | null;
-    profile_picture_url?: string | null;
-  }, options?: { signal?: AbortSignal }): Promise<Creator> {
+  static async upsertCreator(
+    data: {
+      instagram_user_id: string;
+      username: string;
+      display_name?: string | null;
+      profile_picture_url?: string | null;
+    },
+    options?: { signal?: AbortSignal },
+  ): Promise<Creator> {
     assertImportNotAborted(options?.signal);
     Repository.invalidateCreatorsCache();
     if (!isSupabaseConfigured()) {
@@ -1025,11 +1189,11 @@ export class Repository {
               profile_picture_url: data.profile_picture_url,
               updated_at: new Date().toISOString(),
             },
-            { onConflict: 'instagram_user_id' }
+            { onConflict: 'instagram_user_id' },
           )
           .select()
           .single(),
-        options?.signal
+        options?.signal,
       );
       assertImportNotAborted(options?.signal);
 
@@ -1047,279 +1211,361 @@ export class Repository {
    * Inserts a new saved reel/post or updates an existing row in Supabase while preserving monotonic
    * `is_saved_on_instagram` provenance, `saved_at` timestamps, and active sender reminder ownership.
    */
-  static async upsertSavedReel(data: {
-    instagram_media_id: string;
-    shortcode: string;
-    reel_url: string;
-    media_type?: SavedMediaType;
-    creator_id: string;
-    caption?: string | null;
-    thumbnail_url?: string | null;
-    taken_at: string;
-    saved_at?: string | null;
-    first_detected_at: string;
-    save_order_rank: number;
-    watch_status?: WatchStatus;
-    duration_seconds?: number | null;
-    reminder_interval_hours?: number | null;
-    reminder_interval_seconds?: number | null;
-    next_reminder_at?: string | null;
-    awaiting_reminder_choice_until?: string | null;
-    is_saved_on_instagram?: boolean;
-    instagram_sender_id?: string | null;
-  }, options?: { ignoreDuplicates?: boolean; skipReturn?: boolean; preserveExistingSchedule?: boolean }): Promise<SavedReel | null> {
+  static async upsertSavedReel(
+    data: {
+      instagram_media_id: string;
+      shortcode: string;
+      reel_url: string;
+      media_type?: SavedMediaType;
+      creator_id: string;
+      caption?: string | null;
+      thumbnail_url?: string | null;
+      taken_at: string;
+      saved_at?: string | null;
+      first_detected_at: string;
+      save_order_rank: number;
+      watch_status?: WatchStatus;
+      duration_seconds?: number | null;
+      reminder_interval_hours?: number | null;
+      reminder_interval_seconds?: number | null;
+      next_reminder_at?: string | null;
+      awaiting_reminder_choice_until?: string | null;
+      is_saved_on_instagram?: boolean;
+      instagram_sender_id?: string | null;
+    },
+    options?: {
+      ignoreDuplicates?: boolean;
+      skipReturn?: boolean;
+      preserveExistingSchedule?: boolean;
+      resolveCreator?: () => Promise<string>;
+    },
+  ): Promise<SavedReel | null> {
     const sender = String(data.instagram_sender_id || '').trim();
-    if (sender && Repository.isSenderInRecentDeletion(sender)) {
-      console.warn(`[Repository] Rejecting reel upsert for sender ${sender} due to active deletion window`);
-      throw new SenderDeletionBarrierError(sender);
+    const barrierKey = sender || '__unattributed_admin__';
+    if (Repository.isSenderInRecentDeletion(barrierKey)) {
+      console.warn(
+        `[Repository] Rejecting reel upsert for ${sender ? `sender ${sender}` : 'unattributed admin vault'} due to active deletion window`,
+      );
+      throw new SenderDeletionBarrierError(barrierKey);
     }
 
-    Repository.invalidateCreatorsCache();
-    if (!isSupabaseConfigured()) {
-      return memoryStore.upsertSavedReel(data, options);
-    }
+    let resolveInFlight!: () => void;
+    const inFlightPromise = new Promise<void>((res) => {
+      resolveInFlight = res;
+    });
+    Repository.trackInFlightReelWrite(barrierKey, inFlightPromise);
 
-    const supabase = getSupabase();
     try {
-      const intervalSeconds = data.reminder_interval_seconds ?? (data.reminder_interval_hours ? data.reminder_interval_hours * 3600 : 36000);
-      const mediaType = classifySavedMediaType({
-        mediaType: data.media_type,
-        reelUrl: data.reel_url,
-      });
-      const resolvedSavedOnIg = data.is_saved_on_instagram ?? true;
-      const nowIso = new Date().toISOString();
-      const insertPayload = {
-        instagram_media_id: data.instagram_media_id,
-        shortcode: data.shortcode,
-        reel_url: data.reel_url,
-        media_type: mediaType,
-        creator_id: data.creator_id,
-        caption: data.caption,
-        thumbnail_url: data.thumbnail_url,
-        taken_at: data.taken_at,
-        saved_at: data.saved_at ?? null,
-        first_detected_at: data.first_detected_at,
-        save_order_rank: data.save_order_rank,
-        watch_status: data.watch_status || 'unwatched',
-        duration_seconds: data.duration_seconds,
-        reminder_interval_hours: Math.round(intervalSeconds / 3600),
-        reminder_interval_seconds: intervalSeconds,
-        next_reminder_at: data.next_reminder_at,
-        awaiting_reminder_choice_until: data.awaiting_reminder_choice_until ?? null,
-        is_saved_on_instagram: resolvedSavedOnIg,
-        instagram_sender_id: data.instagram_sender_id,
-        updated_at: nowIso,
-      };
-
-      const isConflictError = (err: { code?: string; message?: string } | null | undefined) =>
-        Boolean(
-          err &&
-            (err.code === '23505' ||
-              err.message?.includes('duplicate key') ||
-              err.message?.includes('shortcode') ||
-              err.message?.includes('instagram_media_id'))
-        );
-
-      // Atomic insert-if-absent so stale bot writes never demote a concurrently promoted IG row via ON CONFLICT DO UPDATE
-      const insertQuery = supabase
-        .from('saved_reels')
-        .upsert(insertPayload, { onConflict: 'instagram_media_id', ignoreDuplicates: true });
-
-      const { data: insertedReel, error } = options?.skipReturn
-        ? await insertQuery.select('id').maybeSingle()
-        : await insertQuery.select('*, creator:creators(*)').maybeSingle();
-
-      if (error && !isConflictError(error)) {
-        throw new Error(`Supabase upsertSavedReel failed: ${error.message}`);
+      Repository.invalidateCreatorsCache();
+      if (!isSupabaseConfigured()) {
+        return await memoryStore.upsertSavedReel(data, options);
       }
 
-      if (insertedReel) {
-        return options?.skipReturn ? null : (insertedReel as SavedReel);
-      }
+      const supabase = getSupabase();
+      const isCreatorFkViolation = isCreatorForeignKeyViolation;
 
-      if (options?.ignoreDuplicates && options.skipReturn) {
-        return null;
-      }
+      const MAX_CREATOR_FK_RETRIES = 3;
+      const retryDelaysMs = [15, 45, 90];
+      let currentCreatorId = data.creator_id;
 
-      const incomingSender = String(data.instagram_sender_id || '').trim();
-      const fetchExisting = async () => {
-        const byMedia = await supabase
-          .from('saved_reels')
-          .select('*, creator:creators(*)')
-          .eq('instagram_media_id', data.instagram_media_id)
-          .maybeSingle();
-        if (byMedia.error) {
-          throw new Error(`Supabase fetch conflicting reel failed: ${byMedia.error.message}`);
-        }
-        if (byMedia.data) return byMedia.data as SavedReel;
-
-        let byShortcodeQuery = supabase
-          .from('saved_reels')
-          .select('*, creator:creators(*)')
-          .eq('shortcode', data.shortcode);
-        byShortcodeQuery = incomingSender
-          ? byShortcodeQuery.eq('instagram_sender_id', incomingSender)
-          : byShortcodeQuery.is('instagram_sender_id', null);
-
-        const byShortcode = await byShortcodeQuery.maybeSingle();
-        if (byShortcode.error) {
-          throw new Error(`Supabase fetch existing reel failed: ${byShortcode.error.message}`);
-        }
-        return (byShortcode.data as SavedReel | null) ?? null;
-      };
-
-      const existing = await fetchExisting();
-      if (!existing) {
-        throw new Error('Supabase upsertSavedReel could not locate existing record');
-      }
-
-      if (options?.ignoreDuplicates) {
-        return existing;
-      }
-
-      if (isConflictingActiveSenderReminder(existing, incomingSender)) {
-        throw new SenderReminderConflictError(data.shortcode);
-      }
-
-      const updatePayload: Record<string, any> = {
-        reel_url: data.reel_url,
-        media_type: mediaType,
-        creator_id: data.creator_id || existing.creator_id,
-        caption: data.caption ?? existing.caption,
-        thumbnail_url: data.thumbnail_url ?? existing.thumbnail_url,
-        save_order_rank: data.save_order_rank,
-        duration_seconds: data.duration_seconds,
-        updated_at: nowIso,
-      };
-      const shouldPreserveSchedule = Boolean(
-        options?.preserveExistingSchedule && existing.watch_status === 'watch_later'
-      );
-      if (!shouldPreserveSchedule) {
-        updatePayload.reminder_interval_hours = Math.round(intervalSeconds / 3600);
-        updatePayload.reminder_interval_seconds = intervalSeconds;
-        updatePayload.next_reminder_at = data.next_reminder_at;
-        updatePayload.awaiting_reminder_choice_until = data.awaiting_reminder_choice_until ?? null;
-        updatePayload.reminder_delivery_status = data.next_reminder_at ? 'scheduled' : 'idle';
-        updatePayload.reminder_claim_token = null;
-        updatePayload.reminder_claimed_at = null;
-        updatePayload.reminder_claim_expires_at = null;
-        updatePayload.reminder_attempt_count = 0;
-        updatePayload.reminder_last_error_category = null;
-        updatePayload.reminder_last_error = null;
-      }
-      if (data.watch_status) {
-        updatePayload.watch_status = data.watch_status;
-      }
-      if (data.instagram_sender_id !== undefined) {
-        updatePayload.instagram_sender_id = data.instagram_sender_id;
-      }
-      // Monotonic transition only (false -> true): never overwrite true -> false or wipe saved_at with null
-      if (resolvedSavedOnIg && existing.is_saved_on_instagram === false) {
-        updatePayload.is_saved_on_instagram = true;
-      }
-
-      const needsNullSafeSavedAtBackfill = Boolean(
-        data.saved_at && shouldBackfillSavedAt(existing, data.saved_at) && existing.saved_at == null
-      );
-      if (data.saved_at && !needsNullSafeSavedAtBackfill && shouldBackfillSavedAt(existing, data.saved_at)) {
-        updatePayload.saved_at = data.saved_at;
-      }
-
-      const senderOwnershipGuard = incomingSender
-        ? `watch_status.neq.watch_later,instagram_sender_id.eq.${quotePostgrestLiteral(incomingSender)}`
-        : null;
-
-      let updateQuery = supabase
-        .from('saved_reels')
-        .update(updatePayload)
-        .eq('id', existing.id);
-      if (shouldPreserveSchedule) {
-        updateQuery = updateQuery.eq('watch_status', 'watch_later');
-      }
-      if (senderOwnershipGuard) {
-        updateQuery = updateQuery.or(senderOwnershipGuard);
-      } else {
-        // Prevent an unattributed/admin write from racing to overwrite a sender-owned row
-        updateQuery = updateQuery.is('instagram_sender_id', null);
-      }
-
-      const { data: updatedRow, error: updateErr } = await updateQuery
-        .select(options?.skipReturn ? 'id' : '*, creator:creators(*)')
-        .maybeSingle();
-
-      if (updateErr) {
-        throw new Error(`Supabase upsertSavedReel update failed: ${updateErr.message}`);
-      }
-
-      if (!updatedRow) {
-        const { data: currentState, error: checkErr } = await supabase
-          .from('saved_reels')
-          .select('id, watch_status, instagram_sender_id')
-          .eq('id', existing.id)
-          .maybeSingle();
-        if (checkErr) {
-          throw new Error(`Supabase upsertSavedReel ownership check failed: ${checkErr.message}`);
-        }
-        if (currentState && isConflictingActiveSenderReminder(currentState as SavedReel, incomingSender)) {
-          throw new SenderReminderConflictError(data.shortcode);
-        }
-        if (shouldPreserveSchedule && currentState && currentState.watch_status !== 'watch_later') {
-          // Row was concurrently marked watched/unwatched; commit new schedule rather than leaving Watch Later without schedule
-          const retryPayload = {
-            ...updatePayload,
+      for (let fkAttempt = 0; fkAttempt <= MAX_CREATOR_FK_RETRIES; fkAttempt++) {
+        try {
+          const intervalSeconds =
+            data.reminder_interval_seconds ??
+            (data.reminder_interval_hours ? data.reminder_interval_hours * 3600 : 36000);
+          const mediaType = classifySavedMediaType({
+            mediaType: data.media_type,
+            reelUrl: data.reel_url,
+          });
+          const resolvedSavedOnIg = data.is_saved_on_instagram ?? true;
+          const nowIso = new Date().toISOString();
+          const insertPayload = {
+            instagram_media_id: data.instagram_media_id,
+            shortcode: data.shortcode,
+            reel_url: data.reel_url,
+            media_type: mediaType,
+            creator_id: currentCreatorId,
+            caption: data.caption,
+            thumbnail_url: data.thumbnail_url,
+            taken_at: data.taken_at,
+            saved_at: data.saved_at ?? null,
+            first_detected_at: data.first_detected_at,
+            save_order_rank: data.save_order_rank,
+            watch_status: data.watch_status || 'unwatched',
+            duration_seconds: data.duration_seconds,
             reminder_interval_hours: Math.round(intervalSeconds / 3600),
             reminder_interval_seconds: intervalSeconds,
             next_reminder_at: data.next_reminder_at,
             awaiting_reminder_choice_until: data.awaiting_reminder_choice_until ?? null,
+            is_saved_on_instagram: resolvedSavedOnIg,
+            instagram_sender_id: data.instagram_sender_id,
+            updated_at: nowIso,
           };
-          let retryQuery = supabase
+
+          const isConflictError = (err: { code?: string; message?: string } | null | undefined) =>
+            Boolean(
+              err &&
+              (err.code === '23505' ||
+                err.message?.includes('duplicate key') ||
+                err.message?.includes('shortcode') ||
+                err.message?.includes('instagram_media_id')),
+            );
+
+          // Atomic insert-if-absent so stale bot writes never demote a concurrently promoted IG row via ON CONFLICT DO UPDATE
+          const insertQuery = supabase
             .from('saved_reels')
-            .update(retryPayload)
-            .eq('id', existing.id)
-            .eq('watch_status', currentState.watch_status);
-          if (senderOwnershipGuard) {
-            retryQuery = retryQuery.or(senderOwnershipGuard);
-          } else {
-            retryQuery = retryQuery.is('instagram_sender_id', null);
+            .upsert(insertPayload, { onConflict: 'instagram_media_id', ignoreDuplicates: true });
+
+          const { data: insertedReel, error } = options?.skipReturn
+            ? await insertQuery.select('id').maybeSingle()
+            : await insertQuery.select('*, creator:creators(*)').maybeSingle();
+
+          if (
+            error &&
+            isCreatorFkViolation(error) &&
+            options?.resolveCreator &&
+            fkAttempt < MAX_CREATOR_FK_RETRIES
+          ) {
+            await new Promise((r) => setTimeout(r, retryDelaysMs[fkAttempt] ?? 90));
+            currentCreatorId = await options.resolveCreator();
+            continue;
           }
-          const { data: retriedRow, error: retryErr } = await retryQuery
+
+          if (error && !isConflictError(error)) {
+            throw new Error(`Supabase upsertSavedReel failed: ${error.message}`);
+          }
+
+          if (insertedReel) {
+            return options?.skipReturn ? null : (insertedReel as SavedReel);
+          }
+
+          if (options?.ignoreDuplicates && options.skipReturn) {
+            return null;
+          }
+
+          const incomingSender = String(data.instagram_sender_id || '').trim();
+          const fetchExisting = async () => {
+            const byMedia = await supabase
+              .from('saved_reels')
+              .select('*, creator:creators(*)')
+              .eq('instagram_media_id', data.instagram_media_id)
+              .maybeSingle();
+            if (byMedia.error) {
+              throw new Error(`Supabase fetch conflicting reel failed: ${byMedia.error.message}`);
+            }
+            if (byMedia.data) return byMedia.data as SavedReel;
+
+            let byShortcodeQuery = supabase
+              .from('saved_reels')
+              .select('*, creator:creators(*)')
+              .eq('shortcode', data.shortcode);
+            byShortcodeQuery = incomingSender
+              ? byShortcodeQuery.eq('instagram_sender_id', incomingSender)
+              : byShortcodeQuery.is('instagram_sender_id', null);
+
+            const byShortcode = await byShortcodeQuery.maybeSingle();
+            if (byShortcode.error) {
+              throw new Error(`Supabase fetch existing reel failed: ${byShortcode.error.message}`);
+            }
+            return (byShortcode.data as SavedReel | null) ?? null;
+          };
+
+          const existing = await fetchExisting();
+          if (!existing) {
+            throw new Error('Supabase upsertSavedReel could not locate existing record');
+          }
+
+          if (options?.ignoreDuplicates) {
+            return existing;
+          }
+
+          if (isConflictingActiveSenderReminder(existing, incomingSender)) {
+            throw new SenderReminderConflictError(data.shortcode);
+          }
+
+          const updatePayload: Record<string, any> = {
+            reel_url: data.reel_url,
+            media_type: mediaType,
+            creator_id: currentCreatorId || existing.creator_id,
+            caption: data.caption ?? existing.caption,
+            thumbnail_url: data.thumbnail_url ?? existing.thumbnail_url,
+            save_order_rank: data.save_order_rank,
+            duration_seconds: data.duration_seconds,
+            updated_at: nowIso,
+          };
+          const shouldPreserveSchedule = Boolean(
+            options?.preserveExistingSchedule && existing.watch_status === 'watch_later',
+          );
+          if (!shouldPreserveSchedule) {
+            updatePayload.reminder_interval_hours = Math.round(intervalSeconds / 3600);
+            updatePayload.reminder_interval_seconds = intervalSeconds;
+            updatePayload.next_reminder_at = data.next_reminder_at;
+            updatePayload.awaiting_reminder_choice_until =
+              data.awaiting_reminder_choice_until ?? null;
+            updatePayload.reminder_delivery_status = data.next_reminder_at ? 'scheduled' : 'idle';
+            updatePayload.reminder_claim_token = null;
+            updatePayload.reminder_claimed_at = null;
+            updatePayload.reminder_claim_expires_at = null;
+            updatePayload.reminder_attempt_count = 0;
+            updatePayload.reminder_last_error_category = null;
+            updatePayload.reminder_last_error = null;
+          }
+          if (data.watch_status) {
+            updatePayload.watch_status = data.watch_status;
+          }
+          if (data.instagram_sender_id !== undefined) {
+            updatePayload.instagram_sender_id = data.instagram_sender_id;
+          }
+          // Monotonic transition only (false -> true): never overwrite true -> false or wipe saved_at with null
+          if (resolvedSavedOnIg && existing.is_saved_on_instagram === false) {
+            updatePayload.is_saved_on_instagram = true;
+          }
+
+          const needsNullSafeSavedAtBackfill = Boolean(
+            data.saved_at &&
+            shouldBackfillSavedAt(existing, data.saved_at) &&
+            existing.saved_at == null,
+          );
+          if (
+            data.saved_at &&
+            !needsNullSafeSavedAtBackfill &&
+            shouldBackfillSavedAt(existing, data.saved_at)
+          ) {
+            updatePayload.saved_at = data.saved_at;
+          }
+
+          const senderOwnershipGuard = incomingSender
+            ? `watch_status.neq.watch_later,instagram_sender_id.eq.${quotePostgrestLiteral(incomingSender)}`
+            : null;
+
+          let updateQuery = supabase
+            .from('saved_reels')
+            .update(updatePayload)
+            .eq('id', existing.id);
+          if (shouldPreserveSchedule) {
+            updateQuery = updateQuery.eq('watch_status', 'watch_later');
+          }
+          if (senderOwnershipGuard) {
+            updateQuery = updateQuery.or(senderOwnershipGuard);
+          } else {
+            // Prevent an unattributed/admin write from racing to overwrite a sender-owned row
+            updateQuery = updateQuery.is('instagram_sender_id', null);
+          }
+
+          const { data: updatedRow, error: updateErr } = await updateQuery
             .select(options?.skipReturn ? 'id' : '*, creator:creators(*)')
             .maybeSingle();
-          if (!retryErr && retriedRow) {
-            return retriedRow as SavedReel;
+
+          if (updateErr) {
+            if (
+              isCreatorFkViolation(updateErr) &&
+              options?.resolveCreator &&
+              fkAttempt < MAX_CREATOR_FK_RETRIES
+            ) {
+              await new Promise((r) => setTimeout(r, retryDelaysMs[fkAttempt] ?? 90));
+              currentCreatorId = await options.resolveCreator();
+              continue;
+            }
+            throw new Error(`Supabase upsertSavedReel update failed: ${updateErr.message}`);
           }
-        }
-        throw new Error('Supabase upsertSavedReel update failed: no record updated');
-      }
 
-      if (needsNullSafeSavedAtBackfill && data.saved_at) {
-        const { data: backfilledRow, error: backfillErr } = await supabase
-          .from('saved_reels')
-          .update({ saved_at: data.saved_at, updated_at: nowIso })
-          .eq('id', existing.id)
-          .is('saved_at', null)
-          .select('saved_at')
-          .maybeSingle();
-        if (backfillErr) {
-          throw new Error(`Supabase saved_at backfill failed: ${backfillErr.message}`);
-        }
-        if (!options?.skipReturn && backfilledRow?.saved_at) {
-          (updatedRow as SavedReel).saved_at = backfilledRow.saved_at;
+          if (!updatedRow) {
+            const { data: currentState, error: checkErr } = await supabase
+              .from('saved_reels')
+              .select('id, watch_status, instagram_sender_id')
+              .eq('id', existing.id)
+              .maybeSingle();
+            if (checkErr) {
+              throw new Error(
+                `Supabase upsertSavedReel ownership check failed: ${checkErr.message}`,
+              );
+            }
+            if (
+              currentState &&
+              isConflictingActiveSenderReminder(currentState as SavedReel, incomingSender)
+            ) {
+              throw new SenderReminderConflictError(data.shortcode);
+            }
+            if (
+              shouldPreserveSchedule &&
+              currentState &&
+              currentState.watch_status !== 'watch_later'
+            ) {
+              // Row was concurrently marked watched/unwatched; commit new schedule rather than leaving Watch Later without schedule
+              const retryPayload = {
+                ...updatePayload,
+                reminder_interval_hours: Math.round(intervalSeconds / 3600),
+                reminder_interval_seconds: intervalSeconds,
+                next_reminder_at: data.next_reminder_at,
+                awaiting_reminder_choice_until: data.awaiting_reminder_choice_until ?? null,
+              };
+              let retryQuery = supabase
+                .from('saved_reels')
+                .update(retryPayload)
+                .eq('id', existing.id)
+                .eq('watch_status', currentState.watch_status);
+              if (senderOwnershipGuard) {
+                retryQuery = retryQuery.or(senderOwnershipGuard);
+              } else {
+                retryQuery = retryQuery.is('instagram_sender_id', null);
+              }
+              const { data: retriedRow, error: retryErr } = await retryQuery
+                .select(options?.skipReturn ? 'id' : '*, creator:creators(*)')
+                .maybeSingle();
+              if (
+                retryErr &&
+                isCreatorFkViolation(retryErr) &&
+                options?.resolveCreator &&
+                fkAttempt < MAX_CREATOR_FK_RETRIES
+              ) {
+                await new Promise((r) => setTimeout(r, retryDelaysMs[fkAttempt] ?? 90));
+                currentCreatorId = await options.resolveCreator();
+                continue;
+              }
+              if (!retryErr && retriedRow) {
+                return retriedRow as unknown as SavedReel;
+              }
+            }
+            throw new Error('Supabase upsertSavedReel update failed: no record updated');
+          }
+
+          if (needsNullSafeSavedAtBackfill && data.saved_at) {
+            const { data: backfilledRow, error: backfillErr } = await supabase
+              .from('saved_reels')
+              .update({ saved_at: data.saved_at, updated_at: nowIso })
+              .eq('id', existing.id)
+              .is('saved_at', null)
+              .select('saved_at')
+              .maybeSingle();
+            if (backfillErr) {
+              throw new Error(`Supabase saved_at backfill failed: ${backfillErr.message}`);
+            }
+            if (!options?.skipReturn && backfilledRow?.saved_at) {
+              (updatedRow as unknown as SavedReel).saved_at = backfilledRow.saved_at;
+            }
+          }
+
+          return options?.skipReturn ? null : (updatedRow as unknown as SavedReel);
+        } finally {
+          Repository.invalidateCreatorsCache();
         }
       }
-
-      return options?.skipReturn ? null : (updatedRow as SavedReel);
+      throw new Error('Supabase upsertSavedReel failed: exhausted creator FK retry attempts');
     } finally {
-      Repository.invalidateCreatorsCache();
+      resolveInFlight();
+      Repository.untrackInFlightReelWrite(barrierKey, inFlightPromise);
     }
   }
 
-  static async upsertCreatorsBatch(creators: Array<{
-    instagram_user_id: string;
-    username: string;
-    display_name?: string | null;
-    profile_picture_url?: string | null;
-  }>, options?: { preserveExisting?: boolean; signal?: AbortSignal }): Promise<Map<string, Creator>> {
+  static async upsertCreatorsBatch(
+    creators: Array<{
+      instagram_user_id: string;
+      username: string;
+      display_name?: string | null;
+      profile_picture_url?: string | null;
+    }>,
+    options?: { preserveExisting?: boolean; signal?: AbortSignal },
+  ): Promise<Map<string, Creator>> {
     assertImportNotAborted(options?.signal);
     Repository.invalidateCreatorsCache();
     if (!isSupabaseConfigured()) {
@@ -1336,18 +1582,15 @@ export class Repository {
     const fetchCreatorsSubBatched = async (
       chunkIds: string[],
       requestedUsernameById: Map<string, string>,
-      bestEffort: boolean
+      bestEffort: boolean,
     ): Promise<boolean> => {
       let allSucceeded = true;
       for (let j = 0; j < chunkIds.length; j += READ_BATCH_SIZE) {
         assertImportNotAborted(signal);
         const subIds = chunkIds.slice(j, j + READ_BATCH_SIZE);
         const { data: rows, error: fetchErr } = await applyAbortSignal(
-          supabase
-            .from('creators')
-            .select('*')
-            .in('instagram_user_id', subIds),
-          signal
+          supabase.from('creators').select('*').in('instagram_user_id', subIds),
+          signal,
         );
         assertImportNotAborted(signal);
         if (fetchErr) {
@@ -1355,13 +1598,13 @@ export class Repository {
           if (!bestEffort) {
             console.warn(
               `[Repository] preserveExisting creator sub-batch fetch (${subIds.length} ids) failed:`,
-              fetchErr.message
+              fetchErr.message,
             );
             return false;
           }
           console.error(
             `[Repository] Failed to recover creator sub-batch (${subIds.length} creators):`,
-            fetchErr.message
+            fetchErr.message,
           );
           continue;
         }
@@ -1377,7 +1620,7 @@ export class Repository {
     try {
       for (let i = 0; i < creators.length; i += CHUNK_SIZE) {
         assertImportNotAborted(signal);
-        const chunk = creators.slice(i, i + CHUNK_SIZE).map(c => ({
+        const chunk = creators.slice(i, i + CHUNK_SIZE).map((c) => ({
           instagram_user_id: c.instagram_user_id,
           username: c.username,
           display_name: c.display_name,
@@ -1386,8 +1629,10 @@ export class Repository {
         }));
 
         if (preserveExisting) {
-          const chunkIds = chunk.map(c => c.instagram_user_id);
-          const requestedUsernameById = new Map(chunk.map(c => [c.instagram_user_id, c.username]));
+          const chunkIds = chunk.map((c) => c.instagram_user_id);
+          const requestedUsernameById = new Map(
+            chunk.map((c) => [c.instagram_user_id, c.username]),
+          );
           const MAX_BULK_ATTEMPTS = 2;
           let resolvedChunk = false;
 
@@ -1397,14 +1642,14 @@ export class Repository {
               supabase
                 .from('creators')
                 .upsert(chunk, { onConflict: 'instagram_user_id', ignoreDuplicates: true }),
-              signal
+              signal,
             );
             assertImportNotAborted(signal);
 
             if (insertErr) {
               console.warn(
                 `[Repository] preserveExisting creator batch insert attempt ${attempt}/${MAX_BULK_ATTEMPTS} failed:`,
-                insertErr.message
+                insertErr.message,
               );
               continue;
             }
@@ -1423,11 +1668,8 @@ export class Repository {
         }
 
         const { data, error } = await applyAbortSignal(
-          supabase
-            .from('creators')
-            .upsert(chunk, { onConflict: 'instagram_user_id' })
-            .select(),
-          signal
+          supabase.from('creators').upsert(chunk, { onConflict: 'instagram_user_id' }).select(),
+          signal,
         );
         assertImportNotAborted(signal);
 
@@ -1458,39 +1700,45 @@ export class Repository {
   /**
    * Batch-upserts saved reels/posts and optionally promotes bot-sent items to IG-saved and backfills `saved_at`.
    */
-  static async upsertSavedReelsBatch(reels: Array<{
-    instagram_media_id: string;
-    shortcode: string;
-    reel_url: string;
-    media_type?: SavedMediaType;
-    creator_id: string;
-    caption?: string | null;
-    thumbnail_url?: string | null;
-    taken_at: string;
-    saved_at?: string | null;
-    first_detected_at: string;
-    save_order_rank: number;
-    watch_status?: WatchStatus;
-    duration_seconds?: number | null;
-    reminder_interval_hours?: number | null;
-    reminder_interval_seconds?: number | null;
-    next_reminder_at?: string | null;
-    awaiting_reminder_choice_until?: string | null;
-    is_saved_on_instagram?: boolean;
-    instagram_sender_id?: string | null;
-  }>, options?: {
-    ignoreDuplicates?: boolean;
-    backfillMissingSavedAt?: boolean;
-    expectedDeletionGeneration?: number;
-    signal?: AbortSignal;
-    onBeforeMemoryWriteForTesting?: (signal?: AbortSignal) => Promise<void>;
-  }): Promise<BatchReelsResult> {
+  static async upsertSavedReelsBatch(
+    reels: Array<{
+      instagram_media_id: string;
+      shortcode: string;
+      reel_url: string;
+      media_type?: SavedMediaType;
+      creator_id: string;
+      caption?: string | null;
+      thumbnail_url?: string | null;
+      taken_at: string;
+      saved_at?: string | null;
+      first_detected_at: string;
+      save_order_rank: number;
+      watch_status?: WatchStatus;
+      duration_seconds?: number | null;
+      reminder_interval_hours?: number | null;
+      reminder_interval_seconds?: number | null;
+      next_reminder_at?: string | null;
+      awaiting_reminder_choice_until?: string | null;
+      is_saved_on_instagram?: boolean;
+      instagram_sender_id?: string | null;
+    }>,
+    options?: {
+      ignoreDuplicates?: boolean;
+      backfillMissingSavedAt?: boolean;
+      expectedDeletionGeneration?: number;
+      signal?: AbortSignal;
+      resolveMissingCreators?: (missingCreatorIds: string[]) => Promise<Map<string, string>>;
+      onBeforeMemoryWriteForTesting?: (signal?: AbortSignal) => Promise<void>;
+    },
+  ): Promise<BatchReelsResult> {
     const signal = options?.signal;
     assertImportNotAborted(signal);
     const distinctSenders = new Set<string | null>();
     const nonNullSenders: string[] = [];
     for (const r of reels) {
-      const normalized = r.instagram_sender_id ? String(r.instagram_sender_id).trim() || null : null;
+      const normalized = r.instagram_sender_id
+        ? String(r.instagram_sender_id).trim() || null
+        : null;
       if (!distinctSenders.has(normalized)) {
         distinctSenders.add(normalized);
         if (normalized) {
@@ -1506,7 +1754,9 @@ export class Repository {
           (options?.expectedDeletionGeneration !== undefined &&
             Repository.getSenderDeletionGeneration(sender) !== options.expectedDeletionGeneration)
         ) {
-          console.warn(`[Repository] Rejecting batch reel upsert for sender ${sender} due to active or completed deletion`);
+          console.warn(
+            `[Repository] Rejecting batch reel upsert for sender ${sender} due to active or completed deletion`,
+          );
           throw new SenderDeletionBarrierError(sender);
         }
       }
@@ -1515,7 +1765,9 @@ export class Repository {
     // Register in-flight reel write BEFORE checking the deletion barrier so concurrent deletion waits for
     // any write that cleared the barrier (zero TOCTOU window between check and commit).
     let resolveInFlight!: () => void;
-    const inFlightPromise = new Promise<void>((res) => { resolveInFlight = res; });
+    const inFlightPromise = new Promise<void>((res) => {
+      resolveInFlight = res;
+    });
     for (const sender of nonNullSenders) {
       Repository.trackInFlightReelWrite(sender, inFlightPromise);
     }
@@ -1536,7 +1788,9 @@ export class Repository {
       let failedCount = 0;
       const failedShortcodes: string[] = [];
 
-      let reelsToInsert = reels;
+      let reelsToInsert = [...reels].sort((a, b) =>
+        a.creator_id < b.creator_id ? -1 : a.creator_id > b.creator_id ? 1 : 0,
+      );
       type ReconcileRow = {
         id: string;
         instagram_media_id: string;
@@ -1555,7 +1809,8 @@ export class Repository {
         }
       >();
 
-      const singleOwner = distinctSenders.size === 1 ? distinctSenders.values().next().value : undefined;
+      const singleOwner =
+        distinctSenders.size === 1 ? distinctSenders.values().next().value : undefined;
 
       if (options?.ignoreDuplicates) {
         type BatchExistingRow = {
@@ -1569,7 +1824,7 @@ export class Repository {
         const makeOwnerCompositeKey = (sender: string | null | undefined, value: string) =>
           `${sender ? String(sender).trim() : ''}\u0000${value}`;
 
-        const allShortcodes = Array.from(new Set(reels.map(r => r.shortcode)));
+        const allShortcodes = Array.from(new Set(reels.map((r) => r.shortcode)));
         const LOOKUP_CHUNK = 500;
         const PAGE_SIZE = 1000;
 
@@ -1581,18 +1836,21 @@ export class Repository {
             assertImportNotAborted(signal);
             let lookupQuery = supabase
               .from('saved_reels')
-              .select('id, instagram_media_id, shortcode, instagram_sender_id, saved_at, is_saved_on_instagram')
+              .select(
+                'id, instagram_media_id, shortcode, instagram_sender_id, saved_at, is_saved_on_instagram',
+              )
               .in('shortcode', slice);
             if (singleOwner !== undefined) {
-              lookupQuery = singleOwner === null
-                ? lookupQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.')
-                : lookupQuery.eq('instagram_sender_id', singleOwner);
+              lookupQuery =
+                singleOwner === null
+                  ? lookupQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.')
+                  : lookupQuery.eq('instagram_sender_id', singleOwner);
             }
             const { data: matched, error } = await applyAbortSignal(
               lookupQuery
                 .order('id', { ascending: true })
                 .range(pageOffset, pageOffset + PAGE_SIZE - 1),
-              signal
+              signal,
             );
             assertImportNotAborted(signal);
 
@@ -1609,11 +1867,11 @@ export class Repository {
               };
               existingByOwnerMediaId.set(
                 makeOwnerCompositeKey(row.instagram_sender_id, entry.instagram_media_id),
-                entry
+                entry,
               );
               existingBySenderShortcode.set(
                 makeOwnerCompositeKey(row.instagram_sender_id, String(row.shortcode)),
-                entry
+                entry,
               );
             }
             if (pageRows.length < PAGE_SIZE) {
@@ -1626,12 +1884,19 @@ export class Repository {
         const freshReels: typeof reels = [];
         for (const r of reels) {
           const existing =
-            existingByOwnerMediaId.get(makeOwnerCompositeKey(r.instagram_sender_id, r.instagram_media_id)) ||
-            existingBySenderShortcode.get(makeOwnerCompositeKey(r.instagram_sender_id, r.shortcode));
+            existingByOwnerMediaId.get(
+              makeOwnerCompositeKey(r.instagram_sender_id, r.instagram_media_id),
+            ) ||
+            existingBySenderShortcode.get(
+              makeOwnerCompositeKey(r.instagram_sender_id, r.shortcode),
+            );
           if (existing) {
-            const shouldPromote = r.is_saved_on_instagram !== false && existing.is_saved_on_instagram === false;
+            const shouldPromote =
+              r.is_saved_on_instagram !== false && existing.is_saved_on_instagram === false;
             const shouldBackfill = Boolean(
-              options.backfillMissingSavedAt && r.saved_at && shouldBackfillSavedAt(existing, r.saved_at)
+              options.backfillMissingSavedAt &&
+              r.saved_at &&
+              shouldBackfillSavedAt(existing, r.saved_at),
             );
             if (shouldPromote || shouldBackfill) {
               const prev = updatesById.get(existing.id) || {
@@ -1676,7 +1941,7 @@ export class Repository {
           is_saved_on_instagram?: boolean;
           saved_at?: string | null;
           save_order_rank?: number;
-        }
+        },
       ): Promise<{ ok: boolean; promoted: boolean; backfilled: boolean }> => {
         let currentRow: ReconcileRow = initialRow;
         let promoted = false;
@@ -1686,9 +1951,12 @@ export class Repository {
         for (let attempt = 0; attempt < 2; attempt++) {
           assertNoActiveDeletion();
           assertImportNotAborted(signal);
-          const shouldPromote = item.is_saved_on_instagram !== false && currentRow.is_saved_on_instagram === false;
+          const shouldPromote =
+            item.is_saved_on_instagram !== false && currentRow.is_saved_on_instagram === false;
           const shouldBackfill = Boolean(
-            options?.backfillMissingSavedAt && item.saved_at && shouldBackfillSavedAt(currentRow, item.saved_at)
+            options?.backfillMissingSavedAt &&
+            item.saved_at &&
+            shouldBackfillSavedAt(currentRow, item.saved_at),
           );
           if (!shouldPromote && !shouldBackfill) {
             completed = true;
@@ -1758,11 +2026,13 @@ export class Repository {
               .select('id, instagram_media_id, saved_at, is_saved_on_instagram')
               .eq('id', currentRow.id)
               .maybeSingle(),
-            signal
+            signal,
           );
           assertImportNotAborted(signal);
           if (refreshErr) {
-            throw new Error(`Failed to re-read archive reel during CAS retry: ${refreshErr.message}`);
+            throw new Error(
+              `Failed to re-read archive reel during CAS retry: ${refreshErr.message}`,
+            );
           }
           if (!refreshed) {
             return { ok: false, promoted: false, backfilled: false };
@@ -1779,7 +2049,9 @@ export class Repository {
           const stillNeedsPromote =
             item.is_saved_on_instagram !== false && currentRow.is_saved_on_instagram === false;
           const stillNeedsBackfill = Boolean(
-            options?.backfillMissingSavedAt && item.saved_at && shouldBackfillSavedAt(currentRow, item.saved_at)
+            options?.backfillMissingSavedAt &&
+            item.saved_at &&
+            shouldBackfillSavedAt(currentRow, item.saved_at),
           );
           if (stillNeedsPromote || stillNeedsBackfill) {
             throw new Error('Concurrent modification prevented archive backfill');
@@ -1809,10 +2081,13 @@ export class Repository {
               } catch (err: any) {
                 return { item, outcome: null, error: err };
               }
-            })
+            }),
           );
           for (const { error } of results) {
-            if (error instanceof SenderDeletionBarrierError || error instanceof ArchiveImportTimeoutError) {
+            if (
+              error instanceof SenderDeletionBarrierError ||
+              error instanceof ArchiveImportTimeoutError
+            ) {
               throw error;
             }
           }
@@ -1820,7 +2095,10 @@ export class Repository {
           for (const { item, outcome, error: updateErr } of results) {
             if (updateErr || !outcome?.ok) {
               if (updateErr) {
-                console.error(`[Repository] Failed to update archive metadata for ${item.shortcode}:`, updateErr.message);
+                console.error(
+                  `[Repository] Failed to update archive metadata for ${item.shortcode}:`,
+                  updateErr.message,
+                );
               }
               failedCount++;
               failedShortcodes.push(item.shortcode);
@@ -1836,10 +2114,10 @@ export class Repository {
       const isConflictError = (err: { code?: string; message?: string } | null | undefined) =>
         Boolean(
           err &&
-            (err.code === '23505' ||
-              err.message?.includes('duplicate key') ||
-              err.message?.includes('shortcode') ||
-              err.message?.includes('instagram_media_id'))
+          (err.code === '23505' ||
+            err.message?.includes('duplicate key') ||
+            err.message?.includes('shortcode') ||
+            err.message?.includes('instagram_media_id')),
         );
 
       const reconcileConflictingArchiveItem = async (item: {
@@ -1852,7 +2130,9 @@ export class Repository {
       }): Promise<boolean> => {
         assertNoActiveDeletion();
         assertImportNotAborted(signal);
-        const incomingSender = item.instagram_sender_id ? String(item.instagram_sender_id).trim() || null : null;
+        const incomingSender = item.instagram_sender_id
+          ? String(item.instagram_sender_id).trim() || null
+          : null;
 
         let existingRow: ReconcileRow | null = null;
 
@@ -1862,14 +2142,16 @@ export class Repository {
             .select('id, instagram_media_id, instagram_sender_id, saved_at, is_saved_on_instagram')
             .eq('instagram_media_id', item.instagram_media_id)
             .maybeSingle(),
-          signal
+          signal,
         );
         assertImportNotAborted(signal);
         if (byMediaErr) {
           throw new Error(`Failed to resolve conflicting reel by media id: ${byMediaErr.message}`);
         }
         if (byMedia) {
-          const rowSender = byMedia.instagram_sender_id ? String(byMedia.instagram_sender_id).trim() || null : null;
+          const rowSender = byMedia.instagram_sender_id
+            ? String(byMedia.instagram_sender_id).trim() || null
+            : null;
           if (rowSender !== incomingSender) {
             return false;
           }
@@ -1889,11 +2171,13 @@ export class Repository {
             : bySenderQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
           const { data: bySender, error: bySenderErr } = await applyAbortSignal(
             bySenderQuery.maybeSingle(),
-            signal
+            signal,
           );
           assertImportNotAborted(signal);
           if (bySenderErr) {
-            throw new Error(`Failed to resolve conflicting reel by sender/shortcode: ${bySenderErr.message}`);
+            throw new Error(
+              `Failed to resolve conflicting reel by sender/shortcode: ${bySenderErr.message}`,
+            );
           }
           if (bySender) {
             existingRow = {
@@ -1924,8 +2208,10 @@ export class Repository {
       for (let i = 0; i < reelsToInsert.length; i += CHUNK_SIZE) {
         assertNoActiveDeletion();
         assertImportNotAborted(signal);
-        const chunk = reelsToInsert.slice(i, i + CHUNK_SIZE).map(r => {
-          const intervalSeconds = r.reminder_interval_seconds ?? (r.reminder_interval_hours ? r.reminder_interval_hours * 3600 : 36000);
+        const chunk = reelsToInsert.slice(i, i + CHUNK_SIZE).map((r) => {
+          const intervalSeconds =
+            r.reminder_interval_seconds ??
+            (r.reminder_interval_hours ? r.reminder_interval_hours * 3600 : 36000);
           return {
             instagram_media_id: r.instagram_media_id,
             shortcode: r.shortcode,
@@ -1950,26 +2236,108 @@ export class Repository {
           };
         });
 
+        const MAX_CREATOR_FK_RETRIES = 3;
+        const retryDelaysMs = [15, 45, 90];
+        const remapCreatorIds = (
+          remapped: Map<string, string>,
+          startIdx: number,
+          sortChunk = true,
+        ) => {
+          if (remapped.size === 0) return;
+          for (const row of chunk) {
+            const nextId = remapped.get(row.creator_id);
+            if (nextId) row.creator_id = nextId;
+          }
+          if (sortChunk) {
+            // Maintain ascending creator_id lock order matching 026_creator_cleanup_on_deletion.sql
+            chunk.sort((a, b) =>
+              a.creator_id < b.creator_id ? -1 : a.creator_id > b.creator_id ? 1 : 0,
+            );
+          }
+          for (let k = startIdx; k < reelsToInsert.length; k++) {
+            const nextId = remapped.get(reelsToInsert[k].creator_id);
+            if (nextId) reelsToInsert[k].creator_id = nextId;
+          }
+        };
+
         // Await dispatched write to server-side completion so the sender-deletion barrier cannot
         // release while PostgreSQL is still executing an upsert; abort checks stop subsequent chunks.
-        const { data: insertedRows, error } = await supabase
-          .from('saved_reels')
-          .upsert(chunk, { onConflict: 'instagram_media_id', ignoreDuplicates: options?.ignoreDuplicates ?? false })
-          .select('id, instagram_media_id');
-        assertImportNotAborted(signal);
+        let insertedRows: Array<{ id: string; instagram_media_id: string }> | null = null;
+        let error: { code?: string; message?: string; details?: string } | null = null;
+        for (let fkAttempt = 0; fkAttempt <= MAX_CREATOR_FK_RETRIES; fkAttempt++) {
+          assertNoActiveDeletion();
+          assertImportNotAborted(signal);
+          const chunkRes = await supabase
+            .from('saved_reels')
+            .upsert(chunk, {
+              onConflict: 'instagram_media_id',
+              ignoreDuplicates: options?.ignoreDuplicates ?? false,
+            })
+            .select('id, instagram_media_id');
+          assertImportNotAborted(signal);
+          insertedRows =
+            (chunkRes.data as Array<{ id: string; instagram_media_id: string }> | null) ?? null;
+          error = chunkRes.error;
+          if (
+            error &&
+            isCreatorForeignKeyViolation(error) &&
+            options?.resolveMissingCreators &&
+            fkAttempt < MAX_CREATOR_FK_RETRIES
+          ) {
+            await new Promise((r) => setTimeout(r, retryDelaysMs[fkAttempt] ?? 90));
+            assertNoActiveDeletion();
+            assertImportNotAborted(signal);
+            const candidateIds = Array.from(new Set(chunk.map((c) => c.creator_id)));
+            const remapped = await options.resolveMissingCreators(candidateIds);
+            remapCreatorIds(remapped, i + CHUNK_SIZE, true);
+            continue;
+          }
+          break;
+        }
 
         if (error) {
-          console.warn(`[Repository] Batch upsert chunk notice (${error.message}), falling back to item-by-item...`);
-          for (const item of chunk) {
+          console.warn(
+            `[Repository] Batch upsert chunk notice (${error.message}), falling back to item-by-item...`,
+          );
+          for (const item of [...chunk]) {
             assertNoActiveDeletion();
             assertImportNotAborted(signal);
             try {
-              const { data: insertedSingle, error: singleErr } = await supabase
-                .from('saved_reels')
-                .upsert(item, { onConflict: 'instagram_media_id', ignoreDuplicates: options?.ignoreDuplicates ?? false })
-                .select('id')
-                .maybeSingle();
-              assertImportNotAborted(signal);
+              let insertedSingle: { id: string } | null = null;
+              let singleErr: { code?: string; message?: string; details?: string } | null = null;
+              for (
+                let itemFkAttempt = 0;
+                itemFkAttempt <= MAX_CREATOR_FK_RETRIES;
+                itemFkAttempt++
+              ) {
+                assertNoActiveDeletion();
+                assertImportNotAborted(signal);
+                const singleRes = await supabase
+                  .from('saved_reels')
+                  .upsert(item, {
+                    onConflict: 'instagram_media_id',
+                    ignoreDuplicates: options?.ignoreDuplicates ?? false,
+                  })
+                  .select('id')
+                  .maybeSingle();
+                assertImportNotAborted(signal);
+                insertedSingle = (singleRes.data as { id: string } | null) ?? null;
+                singleErr = singleRes.error;
+                if (
+                  singleErr &&
+                  isCreatorForeignKeyViolation(singleErr) &&
+                  options?.resolveMissingCreators &&
+                  itemFkAttempt < MAX_CREATOR_FK_RETRIES
+                ) {
+                  await new Promise((r) => setTimeout(r, retryDelaysMs[itemFkAttempt] ?? 90));
+                  assertNoActiveDeletion();
+                  assertImportNotAborted(signal);
+                  const remapped = await options.resolveMissingCreators([item.creator_id]);
+                  remapCreatorIds(remapped, i + CHUNK_SIZE, false);
+                  continue;
+                }
+                break;
+              }
 
               if (!singleErr && insertedSingle) {
                 newlyImported++;
@@ -1989,41 +2357,55 @@ export class Repository {
 
               throw new Error(singleErr.message);
             } catch (itemErr: any) {
-              if (itemErr instanceof SenderDeletionBarrierError || itemErr instanceof ArchiveImportTimeoutError) {
+              if (
+                itemErr instanceof SenderDeletionBarrierError ||
+                itemErr instanceof ArchiveImportTimeoutError
+              ) {
                 throw itemErr;
               }
-              console.error(`[Repository] Failed to upsert reel ${item.shortcode}:`, itemErr.message);
+              console.error(
+                `[Repository] Failed to upsert reel ${item.shortcode}:`,
+                itemErr.message,
+              );
               failedCount++;
               failedShortcodes.push(item.shortcode);
             }
           }
         } else {
-          const insertedMediaIds = new Set((insertedRows || []).map((row: any) => String(row.instagram_media_id)));
+          const insertedMediaIds = new Set(
+            (insertedRows || []).map((row: any) => String(row.instagram_media_id)),
+          );
           newlyImported += insertedMediaIds.size;
           if (insertedMediaIds.size < chunk.length) {
-            const skippedItems = chunk.filter((item) => !insertedMediaIds.has(item.instagram_media_id));
+            const skippedItems = chunk.filter(
+              (item) => !insertedMediaIds.has(item.instagram_media_id),
+            );
             const matchedByMediaId = new Map<
               string,
               ReconcileRow & { instagram_sender_id: string | null }
             >();
 
             // Batch-fetch skipped media IDs in bounded .in() sub-batches to avoid N+1 reads
-            const skippedMediaIds = Array.from(new Set(skippedItems.map((it) => it.instagram_media_id)));
+            const skippedMediaIds = Array.from(
+              new Set(skippedItems.map((it) => it.instagram_media_id)),
+            );
             for (let j = 0; j < skippedMediaIds.length; j += SKIPPED_LOOKUP_BATCH_SIZE) {
               assertImportNotAborted(signal);
               const subIds = skippedMediaIds.slice(j, j + SKIPPED_LOOKUP_BATCH_SIZE);
               const { data: existingSkipped, error: skipLookupErr } = await applyAbortSignal(
                 supabase
                   .from('saved_reels')
-                  .select('id, instagram_media_id, instagram_sender_id, saved_at, is_saved_on_instagram')
+                  .select(
+                    'id, instagram_media_id, instagram_sender_id, saved_at, is_saved_on_instagram',
+                  )
                   .in('instagram_media_id', subIds),
-                signal
+                signal,
               );
               assertImportNotAborted(signal);
               if (skipLookupErr) {
                 console.warn(
                   `[Repository] Skipped archive-reel batch lookup (${subIds.length} ids) failed, falling back to per-item reconciliation:`,
-                  skipLookupErr.message
+                  skipLookupErr.message,
                 );
                 continue;
               }
@@ -2031,7 +2413,9 @@ export class Repository {
                 matchedByMediaId.set(String(row.instagram_media_id), {
                   id: String(row.id),
                   instagram_media_id: String(row.instagram_media_id),
-                  instagram_sender_id: row.instagram_sender_id ? String(row.instagram_sender_id).trim() || null : null,
+                  instagram_sender_id: row.instagram_sender_id
+                    ? String(row.instagram_sender_id).trim() || null
+                    : null,
                   saved_at: row.saved_at ? String(row.saved_at) : null,
                   is_saved_on_instagram: row.is_saved_on_instagram !== false,
                 });
@@ -2040,7 +2424,9 @@ export class Repository {
 
             for (const item of skippedItems) {
               assertImportNotAborted(signal);
-              const incomingSender = item.instagram_sender_id ? String(item.instagram_sender_id).trim() || null : null;
+              const incomingSender = item.instagram_sender_id
+                ? String(item.instagram_sender_id).trim() || null
+                : null;
               const matched = matchedByMediaId.get(item.instagram_media_id);
               if (matched) {
                 if (matched.instagram_sender_id !== incomingSender) {
@@ -2048,9 +2434,12 @@ export class Repository {
                   failedShortcodes.push(item.shortcode);
                   continue;
                 }
-                const needsPromote = item.is_saved_on_instagram !== false && matched.is_saved_on_instagram === false;
+                const needsPromote =
+                  item.is_saved_on_instagram !== false && matched.is_saved_on_instagram === false;
                 const needsBackfill = Boolean(
-                  options?.backfillMissingSavedAt && item.saved_at && shouldBackfillSavedAt(matched, item.saved_at)
+                  options?.backfillMissingSavedAt &&
+                  item.saved_at &&
+                  shouldBackfillSavedAt(matched, item.saved_at),
                 );
                 if (!needsPromote && !needsBackfill) {
                   alreadyPresent++;
@@ -2073,7 +2462,10 @@ export class Repository {
                   ) {
                     throw reconcileErr;
                   }
-                  console.error(`[Repository] Failed to upgrade skipped reel ${item.shortcode}:`, reconcileErr.message);
+                  console.error(
+                    `[Repository] Failed to upgrade skipped reel ${item.shortcode}:`,
+                    reconcileErr.message,
+                  );
                   failedCount++;
                   failedShortcodes.push(item.shortcode);
                 }
@@ -2093,7 +2485,10 @@ export class Repository {
                 ) {
                   throw reconcileErr;
                 }
-                console.error(`[Repository] Failed to reconcile skipped reel ${item.shortcode}:`, reconcileErr.message);
+                console.error(
+                  `[Repository] Failed to reconcile skipped reel ${item.shortcode}:`,
+                  reconcileErr.message,
+                );
                 failedCount++;
                 failedShortcodes.push(item.shortcode);
               }
@@ -2102,7 +2497,14 @@ export class Repository {
         }
       }
 
-      return { newlyImported, alreadyPresent, savedAtBackfilled, promotedToSaved, failedCount, failedShortcodes };
+      return {
+        newlyImported,
+        alreadyPresent,
+        savedAtBackfilled,
+        promotedToSaved,
+        failedCount,
+        failedShortcodes,
+      };
     } finally {
       for (const sender of nonNullSenders) {
         Repository.untrackInFlightReelWrite(sender, inFlightPromise);
@@ -2137,7 +2539,7 @@ export class Repository {
           }
           return true;
         })
-        .map(r => ({ ...r, creator: memoryStore.creators.get(r.creator_id) }));
+        .map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) }));
     }
 
     const supabase = getSupabase();
@@ -2164,7 +2566,7 @@ export class Repository {
   static async claimDueReminder(
     id: string,
     expectedNextReminderAt: string,
-    leaseSeconds = 120
+    leaseSeconds = 120,
   ): Promise<{ claimed: boolean; claimToken?: string; reel?: SavedReel }> {
     const nowMs = Date.now();
     const claimedAt = new Date(nowMs).toISOString();
@@ -2250,7 +2652,7 @@ export class Repository {
     id: string,
     claimToken: string,
     status: ReminderDeliveryStatus = 'scheduled',
-    options?: { decrementAttempt?: boolean }
+    options?: { decrementAttempt?: boolean },
   ): Promise<boolean> {
     const decrementAttempt = Boolean(options?.decrementAttempt);
     const now = new Date().toISOString();
@@ -2295,15 +2697,20 @@ export class Repository {
       errorMessage?: string;
       nextRetryAt?: string | null;
       expectedNextReminderAt?: string | null;
-    }
+    },
   ): Promise<boolean> {
     const now = new Date().toISOString();
-    const nextReminderAt = outcome.status === 'retry_scheduled' ? (outcome.nextRetryAt ?? null) : null;
+    const nextReminderAt =
+      outcome.status === 'retry_scheduled' ? (outcome.nextRetryAt ?? null) : null;
     const sanitizedError = outcome.errorMessage ? outcome.errorMessage.slice(0, 500) : null;
 
     if (!isSupabaseConfigured()) {
       const reel = memoryStore.reels.get(id);
-      if (!reel || reel.watch_status !== 'watch_later' || reel.reminder_claim_token !== claimToken) {
+      if (
+        !reel ||
+        reel.watch_status !== 'watch_later' ||
+        reel.reminder_claim_token !== claimToken
+      ) {
         return false;
       }
       if (
@@ -2341,9 +2748,10 @@ export class Repository {
       .eq('reminder_claim_token', claimToken);
 
     if (outcome.expectedNextReminderAt !== undefined) {
-      query = outcome.expectedNextReminderAt === null
-        ? query.is('next_reminder_at', null)
-        : query.eq('next_reminder_at', outcome.expectedNextReminderAt);
+      query =
+        outcome.expectedNextReminderAt === null
+          ? query.is('next_reminder_at', null)
+          : query.eq('next_reminder_at', outcome.expectedNextReminderAt);
     }
 
     const { data, error } = await query.select('id');
@@ -2371,7 +2779,7 @@ export class Repository {
       expectedAwaitingReminderChoiceUntil?: string | null;
       expectedClaimToken?: string;
       newCreatorId?: string;
-    }
+    },
   ): Promise<boolean> {
     const now = new Date().toISOString();
     if (!isSupabaseConfigured()) {
@@ -2410,7 +2818,8 @@ export class Repository {
         }
         if (
           options.expectedAwaitingReminderChoiceUntil !== undefined &&
-          (reel.awaiting_reminder_choice_until ?? null) !== (options.expectedAwaitingReminderChoiceUntil ?? null)
+          (reel.awaiting_reminder_choice_until ?? null) !==
+            (options.expectedAwaitingReminderChoiceUntil ?? null)
         ) {
           return false;
         }
@@ -2467,32 +2876,40 @@ export class Repository {
     let query = supabase.from('saved_reels').update(updatePayload).eq('id', id);
     if (options) {
       if (options.expectedNextReminderAt !== undefined) {
-        query = options.expectedNextReminderAt === null
-          ? query.is('next_reminder_at', null)
-          : query.eq('next_reminder_at', options.expectedNextReminderAt);
+        query =
+          options.expectedNextReminderAt === null
+            ? query.is('next_reminder_at', null)
+            : query.eq('next_reminder_at', options.expectedNextReminderAt);
       }
       if (options.expectedIntervalSeconds !== undefined) {
-        query = options.expectedIntervalSeconds === null
-          ? query.is('reminder_interval_seconds', null)
-          : query.eq('reminder_interval_seconds', options.expectedIntervalSeconds);
+        query =
+          options.expectedIntervalSeconds === null
+            ? query.is('reminder_interval_seconds', null)
+            : query.eq('reminder_interval_seconds', options.expectedIntervalSeconds);
       }
       if (options.expectedIntervalHours !== undefined) {
-        query = options.expectedIntervalHours === null
-          ? query.is('reminder_interval_hours', null)
-          : query.eq('reminder_interval_hours', options.expectedIntervalHours);
+        query =
+          options.expectedIntervalHours === null
+            ? query.is('reminder_interval_hours', null)
+            : query.eq('reminder_interval_hours', options.expectedIntervalHours);
       }
       if (options.expectedUpdatedAt !== undefined) {
-        query = options.expectedUpdatedAt === null
-          ? query.is('updated_at', null)
-          : query.eq('updated_at', options.expectedUpdatedAt);
+        query =
+          options.expectedUpdatedAt === null
+            ? query.is('updated_at', null)
+            : query.eq('updated_at', options.expectedUpdatedAt);
       }
       if (options.expectedWatchStatus !== undefined) {
         query = query.eq('watch_status', options.expectedWatchStatus);
       }
       if (options.expectedAwaitingReminderChoiceUntil !== undefined) {
-        query = options.expectedAwaitingReminderChoiceUntil === null
-          ? query.is('awaiting_reminder_choice_until', null)
-          : query.eq('awaiting_reminder_choice_until', options.expectedAwaitingReminderChoiceUntil);
+        query =
+          options.expectedAwaitingReminderChoiceUntil === null
+            ? query.is('awaiting_reminder_choice_until', null)
+            : query.eq(
+                'awaiting_reminder_choice_until',
+                options.expectedAwaitingReminderChoiceUntil,
+              );
       }
       if (options.expectedClaimToken !== undefined) {
         query = query.eq('reminder_claim_token', options.expectedClaimToken);
@@ -2509,8 +2926,17 @@ export class Repository {
   static async getActiveAwaitingReelForSender(senderId: string): Promise<SavedReel | null> {
     if (!isSupabaseConfigured()) {
       const match = Array.from(memoryStore.reels.values())
-        .filter(r => r.instagram_sender_id === senderId && r.watch_status === 'watch_later' && r.awaiting_reminder_choice_until)
-        .sort((a, b) => new Date(b.updated_at || b.created_at).getTime() - new Date(a.updated_at || a.created_at).getTime())[0];
+        .filter(
+          (r) =>
+            r.instagram_sender_id === senderId &&
+            r.watch_status === 'watch_later' &&
+            r.awaiting_reminder_choice_until,
+        )
+        .sort(
+          (a, b) =>
+            new Date(b.updated_at || b.created_at).getTime() -
+            new Date(a.updated_at || a.created_at).getTime(),
+        )[0];
       return match ? { ...match, creator: memoryStore.creators.get(match.creator_id) } : null;
     }
 
@@ -2534,7 +2960,7 @@ export class Repository {
 
   static async getLastReelForInstagramSender(
     senderId: string,
-    options?: { includeUnattributedFallback?: boolean }
+    options?: { includeUnattributedFallback?: boolean },
   ): Promise<SavedReel | null> {
     const trimmedSender = String(senderId || '').trim();
     const allowUnattributedFallback = Boolean(options?.includeUnattributedFallback);
@@ -2544,7 +2970,7 @@ export class Repository {
 
     if (!isSupabaseConfigured()) {
       const activeWatchLater = Array.from(memoryStore.reels.values()).filter(
-        (r) => r.watch_status === 'watch_later'
+        (r) => r.watch_status === 'watch_later',
       );
       let candidates = trimmedSender
         ? activeWatchLater.filter((r) => r.instagram_sender_id === trimmedSender)
@@ -2560,7 +2986,10 @@ export class Repository {
       }
 
       const ordered = sortWatchLaterReelsMostRecentFirst(
-        candidates.map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) || r.creator }))
+        candidates.map((r) => ({
+          ...r,
+          creator: memoryStore.creators.get(r.creator_id) || r.creator,
+        })),
       );
       return ordered[0] || null;
     }
@@ -2619,7 +3048,7 @@ export class Repository {
       includeUnattributedFallback?: boolean;
       upcomingOnly?: boolean;
       now?: Date;
-    }
+    },
   ): Promise<SavedReel[]> {
     const trimmedSender = String(senderId || '').trim();
     const allowUnattributedFallback = Boolean(options?.includeUnattributedFallback);
@@ -2694,7 +3123,9 @@ export class Repository {
       .or('instagram_sender_id.is.null,instagram_sender_id.eq.');
 
     if (upcomingOnly) {
-      fallbackQuery = fallbackQuery.not('next_reminder_at', 'is', null).gt('next_reminder_at', nowIso);
+      fallbackQuery = fallbackQuery
+        .not('next_reminder_at', 'is', null)
+        .gt('next_reminder_at', nowIso);
     }
 
     const { data: fallbackData, error: fallbackError } = await fallbackQuery
@@ -2717,7 +3148,7 @@ export class Repository {
       expectedIntervalSeconds?: number | null;
       expectedIntervalHours?: number | null;
       claimToken?: string;
-    }
+    },
   ): Promise<boolean> {
     const now = new Date().toISOString();
 
@@ -2774,7 +3205,9 @@ export class Repository {
     // fetch current count and check expected reminder schedule
     const { data: current, error: getErr } = await supabase
       .from('saved_reels')
-      .select('reminders_sent_count, next_reminder_at, reminder_interval_seconds, reminder_interval_hours')
+      .select(
+        'reminders_sent_count, next_reminder_at, reminder_interval_seconds, reminder_interval_hours',
+      )
       .eq('id', id)
       .maybeSingle();
     if (getErr) throw new Error(`Failed to fetch current reminder state: ${getErr.message}`);
@@ -2820,19 +3253,22 @@ export class Repository {
       upQuery = upQuery.eq('reminder_claim_token', options.claimToken);
     }
     if (options?.expectedNextReminderAt !== undefined) {
-      upQuery = current.next_reminder_at === null
-        ? upQuery.is('next_reminder_at', null)
-        : upQuery.eq('next_reminder_at', current.next_reminder_at);
+      upQuery =
+        current.next_reminder_at === null
+          ? upQuery.is('next_reminder_at', null)
+          : upQuery.eq('next_reminder_at', current.next_reminder_at);
     }
     if (options?.expectedIntervalSeconds !== undefined) {
-      upQuery = current.reminder_interval_seconds === null
-        ? upQuery.is('reminder_interval_seconds', null)
-        : upQuery.eq('reminder_interval_seconds', current.reminder_interval_seconds);
+      upQuery =
+        current.reminder_interval_seconds === null
+          ? upQuery.is('reminder_interval_seconds', null)
+          : upQuery.eq('reminder_interval_seconds', current.reminder_interval_seconds);
     }
     if (options?.expectedIntervalHours !== undefined) {
-      upQuery = current.reminder_interval_hours === null
-        ? upQuery.is('reminder_interval_hours', null)
-        : upQuery.eq('reminder_interval_hours', current.reminder_interval_hours);
+      upQuery =
+        current.reminder_interval_hours === null
+          ? upQuery.is('reminder_interval_hours', null)
+          : upQuery.eq('reminder_interval_hours', current.reminder_interval_hours);
     }
     const { data, error: upErr } = await upQuery.select('id');
     if (upErr) throw new Error(`Failed to update reminder record: ${upErr.message}`);
@@ -2846,7 +3282,11 @@ export class Repository {
    */
   static async cancelRecentAdditionForSender(
     senderId: string,
-    options?: { targetCreator?: string; targetReelId?: string; includeUnattributedFallback?: boolean }
+    options?: {
+      targetCreator?: string;
+      targetReelId?: string;
+      includeUnattributedFallback?: boolean;
+    },
   ): Promise<{ cancelledReel: SavedReel; action: 'deleted' | 'reverted' } | null> {
     const trimmedSender = String(senderId || '').trim();
     const allowUnattributedFallback = Boolean(options?.includeUnattributedFallback);
@@ -2866,7 +3306,10 @@ export class Repository {
       };
 
       let candidates = Array.from(memoryStore.reels.values()).filter(
-        (r) => r.watch_status === 'watch_later' && r.instagram_sender_id === trimmedSender && matchesTarget(r)
+        (r) =>
+          r.watch_status === 'watch_later' &&
+          r.instagram_sender_id === trimmedSender &&
+          matchesTarget(r),
       );
       if (!targetReelId && !targetCreator) {
         const latestId = memoryStore.latestAdditionReelIdBySender.get(trimmedSender);
@@ -2876,11 +3319,15 @@ export class Repository {
       }
       if (allowUnattributedFallback && candidates.length === 0) {
         candidates = Array.from(memoryStore.reels.values()).filter(
-          (r) => r.watch_status === 'watch_later' && !r.instagram_sender_id && matchesTarget(r)
+          (r) => r.watch_status === 'watch_later' && !r.instagram_sender_id && matchesTarget(r),
         );
         if (!targetReelId && !targetCreator) {
-          const latestUnattributedId = memoryStore.latestAdditionReelIdBySender.get('__unattributed__');
-          if (latestUnattributedId && memoryStore.reels.get(latestUnattributedId)?.watch_status === 'watch_later') {
+          const latestUnattributedId =
+            memoryStore.latestAdditionReelIdBySender.get('__unattributed__');
+          if (
+            latestUnattributedId &&
+            memoryStore.reels.get(latestUnattributedId)?.watch_status === 'watch_later'
+          ) {
             candidates = candidates.filter((r) => r.id === latestUnattributedId);
           }
         }
@@ -2893,7 +3340,10 @@ export class Repository {
         if (timeB !== timeA) return timeB - timeA;
         return String(b.id || '').localeCompare(String(a.id || ''));
       });
-      const target = { ...candidates[0], creator: memoryStore.creators.get(candidates[0].creator_id) };
+      const target = {
+        ...candidates[0],
+        creator: memoryStore.creators.get(candidates[0].creator_id),
+      };
       const now = new Date().toISOString();
 
       const stored = memoryStore.reels.get(target.id);
@@ -2939,7 +3389,9 @@ export class Repository {
       if (creatorIds.length === 0) return null;
     }
 
-    const fetchCandidates = async (senderFilter: 'exact' | 'unattributed'): Promise<SavedReel[]> => {
+    const fetchCandidates = async (
+      senderFilter: 'exact' | 'unattributed',
+    ): Promise<SavedReel[]> => {
       let query = supabase
         .from('saved_reels')
         .select('*, creator:creators(*)')
@@ -3037,7 +3489,7 @@ export class Repository {
    */
   static async cancelReminderForSender(
     senderId: string,
-    options?: { targetCreator?: string; includeUnattributedFallback?: boolean }
+    options?: { targetCreator?: string; includeUnattributedFallback?: boolean },
   ): Promise<{ updatedReel: SavedReel } | null> {
     const trimmedSender = String(senderId || '').trim();
     const allowUnattributedFallback = Boolean(options?.includeUnattributedFallback);
@@ -3059,7 +3511,7 @@ export class Repository {
           r.watch_status === 'watch_later' &&
           r.instagram_sender_id === trimmedSender &&
           (r.next_reminder_at || r.awaiting_reminder_choice_until) &&
-          matchesTarget(r)
+          matchesTarget(r),
       );
       if (allowUnattributedFallback && candidates.length === 0) {
         candidates = Array.from(memoryStore.reels.values()).filter(
@@ -3067,13 +3519,13 @@ export class Repository {
             r.watch_status === 'watch_later' &&
             !r.instagram_sender_id &&
             (r.next_reminder_at || r.awaiting_reminder_choice_until) &&
-            matchesTarget(r)
+            matchesTarget(r),
         );
       }
       if (candidates.length === 0) return null;
 
       const ordered = sortWatchLaterReelsMostRecentFirst(
-        candidates.map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) }))
+        candidates.map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) })),
       );
       const target = ordered[0];
       const now = new Date().toISOString();
@@ -3109,7 +3561,9 @@ export class Repository {
       if (creatorIds.length === 0) return null;
     }
 
-    const fetchReminderCandidates = async (senderFilter: 'exact' | 'unattributed'): Promise<SavedReel[]> => {
+    const fetchReminderCandidates = async (
+      senderFilter: 'exact' | 'unattributed',
+    ): Promise<SavedReel[]> => {
       let query = supabase
         .from('saved_reels')
         .select('*, creator:creators(*)')
@@ -3169,7 +3623,10 @@ export class Repository {
       upQuery = upQuery.is('next_reminder_at', null);
     }
 
-    if (target.awaiting_reminder_choice_until !== null && target.awaiting_reminder_choice_until !== undefined) {
+    if (
+      target.awaiting_reminder_choice_until !== null &&
+      target.awaiting_reminder_choice_until !== undefined
+    ) {
       upQuery = upQuery.eq('awaiting_reminder_choice_until', target.awaiting_reminder_choice_until);
     } else {
       upQuery = upQuery.is('awaiting_reminder_choice_until', null);
@@ -3197,7 +3654,9 @@ export class Repository {
 
       const { data: fresh, error: freshErr } = await freshQuery.maybeSingle();
       if (freshErr) {
-        throw new Error(`Failed to check reminder state on cancellation retry: ${freshErr.message}`);
+        throw new Error(
+          `Failed to check reminder state on cancellation retry: ${freshErr.message}`,
+        );
       }
       if (
         fresh &&
@@ -3256,7 +3715,9 @@ export class Repository {
       .update({ creator_id: trimmedCreatorId, updated_at: new Date().toISOString() })
       .eq('id', trimmedReelId);
     if (error) {
-      console.warn(`[Repository] Failed to update creator for reel ${trimmedReelId}: ${error.message}`);
+      console.warn(
+        `[Repository] Failed to update creator for reel ${trimmedReelId}: ${error.message}`,
+      );
       return false;
     }
     return true;
@@ -3273,7 +3734,7 @@ export class Repository {
       includeUnattributedFallback?: boolean;
       fallbackToUnattributedItem?: boolean;
       preferredReelId?: string;
-    }
+    },
   ): Promise<SavedReel | null> {
     const trimmedSender = String(senderId || '').trim();
     let handle = String(creatorHandle || '')
@@ -3303,7 +3764,10 @@ export class Repository {
       }
       if (candidates.length > 0) {
         const ordered = sortWatchLaterReelsMostRecentFirst(
-          candidates.map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) || r.creator }))
+          candidates.map((r) => ({
+            ...r,
+            creator: memoryStore.creators.get(r.creator_id) || r.creator,
+          })),
         );
         return ordered[0] || null;
       }
@@ -3318,10 +3782,18 @@ export class Repository {
         });
         if (unattributed.length > 0) {
           const matched =
-            (options.preferredReelId && unattributed.find((r) => r.id === options.preferredReelId)) ||
-            unattributed.find((r) => String(r.caption || '').toLowerCase().includes(handle)) ||
+            (options.preferredReelId &&
+              unattributed.find((r) => r.id === options.preferredReelId)) ||
+            unattributed.find((r) =>
+              String(r.caption || '')
+                .toLowerCase()
+                .includes(handle),
+            ) ||
             sortWatchLaterReelsMostRecentFirst(
-              unattributed.map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) || r.creator }))
+              unattributed.map((r) => ({
+                ...r,
+                creator: memoryStore.creators.get(r.creator_id) || r.creator,
+              })),
             )[0];
           if (matched) {
             const newCreator = await Repository.upsertCreator({
@@ -3390,7 +3862,8 @@ export class Repository {
           .order('last_reminded_at', { ascending: false, nullsFirst: false })
           .order('created_at', { ascending: false })
           .limit(10);
-        if (fbErr) throw new Error(`Failed to fetch fallback reel for creator ${handle}: ${fbErr.message}`);
+        if (fbErr)
+          throw new Error(`Failed to fetch fallback reel for creator ${handle}: ${fbErr.message}`);
         if (fbReels && fbReels.length > 0) {
           return sortWatchLaterReelsMostRecentFirst(fbReels as SavedReel[])[0] || null;
         }
@@ -3410,11 +3883,18 @@ export class Repository {
       if (saErr) {
         throw new Error(`Failed to fetch active reels for unattributed fallback: ${saErr.message}`);
       }
-      const unattributed = (senderActiveReels || []).filter((r: any) => isPlaceholderCreator(r.creator));
+      const unattributed = (senderActiveReels || []).filter((r: any) =>
+        isPlaceholderCreator(r.creator),
+      );
       if (unattributed.length > 0) {
         const matched =
-          (options.preferredReelId && unattributed.find((r: any) => r.id === options.preferredReelId)) ||
-          unattributed.find((r: any) => String(r.caption || '').toLowerCase().includes(handle)) ||
+          (options.preferredReelId &&
+            unattributed.find((r: any) => r.id === options.preferredReelId)) ||
+          unattributed.find((r: any) =>
+            String(r.caption || '')
+              .toLowerCase()
+              .includes(handle),
+          ) ||
           sortWatchLaterReelsMostRecentFirst(unattributed as SavedReel[])[0];
         if (matched) {
           const newCreator = await Repository.upsertCreator({
@@ -3453,10 +3933,13 @@ export class Repository {
         targetUpdatedAts?: Record<string, string>;
       };
       onPartialProgress?: (mutated: boolean) => void;
-    }
+    },
   ): Promise<{ clearedReels: SavedReel[] }> {
     const trimmedSender = String(senderId || '').trim();
-    const handle = String(creatorHandle || '').trim().replace(/^@+/, '').toLowerCase();
+    const handle = String(creatorHandle || '')
+      .trim()
+      .replace(/^@+/, '')
+      .toLowerCase();
     const allowUnattributedFallback = Boolean(options?.includeUnattributedFallback);
     if ((!trimmedSender && !allowUnattributedFallback) || !handle) return { clearedReels: [] };
 
@@ -3490,7 +3973,7 @@ export class Repository {
           deletedIds: [],
           revertedIds: [],
           targetUpdatedAts: Object.fromEntries(
-            candidates.map((r) => [r.id, r.updated_at || r.created_at || ''])
+            candidates.map((r) => [r.id, r.updated_at || r.created_at || '']),
           ),
         };
         if (state) {
@@ -3521,7 +4004,10 @@ export class Repository {
             if (state.targetUpdatedAts) {
               state.targetUpdatedAts[id] = reel.updated_at || reel.created_at || '';
             }
-          } else if (!expectedUpdatedAt || (reel.updated_at || reel.created_at || '') === expectedUpdatedAt) {
+          } else if (
+            !expectedUpdatedAt ||
+            (reel.updated_at || reel.created_at || '') === expectedUpdatedAt
+          ) {
             memoryStore.reels.delete(id);
             Repository.invalidateCreatorsCache();
             state.deletedIds.push(id);
@@ -3558,7 +4044,7 @@ export class Repository {
       const deletedSet = new Set(state.deletedIds);
       const revertedSet = new Set(state.revertedIds);
       const clearedReels: SavedReel[] = state.reels.filter(
-        (r) => deletedSet.has(r.id) || revertedSet.has(r.id)
+        (r) => deletedSet.has(r.id) || revertedSet.has(r.id),
       );
       return { clearedReels };
     }
@@ -3585,7 +4071,9 @@ export class Repository {
         .filter(Boolean);
       if (creatorIds.length === 0) return { clearedReels: [] };
 
-      const fetchReelsForSender = async (senderFilter: 'exact' | 'unattributed'): Promise<any[]> => {
+      const fetchReelsForSender = async (
+        senderFilter: 'exact' | 'unattributed',
+      ): Promise<any[]> => {
         const PAGE_SIZE = 1000;
         let lastSeenId: string | null = null;
         const res: any[] = [];
@@ -3635,7 +4123,7 @@ export class Repository {
         deletedIds: [],
         revertedIds: [],
         targetUpdatedAts: Object.fromEntries(
-          reels.map((r: any) => [r.id, r.updated_at || r.created_at || ''])
+          reels.map((r: any) => [r.id, r.updated_at || r.created_at || '']),
         ),
       };
       if (state) {
@@ -3821,10 +4309,13 @@ export class Repository {
   static async selectWatchLaterTargetIdsForCreator(
     senderId: string,
     creatorHandle: string,
-    options?: { includeUnattributedFallback?: boolean }
+    options?: { includeUnattributedFallback?: boolean },
   ): Promise<string[]> {
     const trimmedSender = String(senderId || '').trim();
-    const handle = String(creatorHandle || '').trim().replace(/^@+/, '').toLowerCase();
+    const handle = String(creatorHandle || '')
+      .trim()
+      .replace(/^@+/, '')
+      .toLowerCase();
     const allowUnattributedFallback = Boolean(options?.includeUnattributedFallback);
     if ((!trimmedSender && !allowUnattributedFallback) || !handle) return [];
 
@@ -3908,10 +4399,13 @@ export class Repository {
       completedReelIds?: string[];
       onPartialProgress?: (mutated: boolean) => void;
       includeUnattributedFallback?: boolean;
-    }
+    },
   ): Promise<{ updatedReels: SavedReel[]; totalMarkedCount: number }> {
     const trimmedSender = String(senderId || '').trim();
-    const handle = String(creatorHandle || '').trim().replace(/^@+/, '').toLowerCase();
+    const handle = String(creatorHandle || '')
+      .trim()
+      .replace(/^@+/, '')
+      .toLowerCase();
     const allowUnattributedFallback = Boolean(options?.includeUnattributedFallback);
     const priorCompletedCount = options?.completedReelIds?.length || 0;
     if ((!trimmedSender && !allowUnattributedFallback) || !handle) {
@@ -3978,7 +4472,9 @@ export class Repository {
 
     let reelIds = options?.targetReelIds;
     if (!reelIds) {
-      const fetchReelsForSender = async (senderFilter: 'exact' | 'unattributed'): Promise<string[]> => {
+      const fetchReelsForSender = async (
+        senderFilter: 'exact' | 'unattributed',
+      ): Promise<string[]> => {
         const PAGE_SIZE = 1000;
         let lastSeenId: string | null = null;
         const allReels: string[] = [];
@@ -4071,7 +4567,9 @@ export class Repository {
    * Fetches paginated reels matching active filters, search across captions/shortcodes/creators,
    * and deterministic sort tie-breakers.
    */
-  static async getReels(filters: ReelQueryFilters): Promise<{ reels: SavedReel[]; total: number; page: number; limit: number }> {
+  static async getReels(
+    filters: ReelQueryFilters,
+  ): Promise<{ reels: SavedReel[]; total: number; page: number; limit: number }> {
     if (!isSupabaseConfigured()) {
       return memoryStore.getReels(filters);
     }
@@ -4081,7 +4579,11 @@ export class Repository {
     const limit = Math.max(1, Math.min(100, filters.limit || 24));
     const offset = (page - 1) * limit;
 
-    const { startDate, endDate } = resolveDateRange(filters.datePreset, filters.startDate, filters.endDate);
+    const { startDate, endDate } = resolveDateRange(
+      filters.datePreset,
+      filters.startDate,
+      filters.endDate,
+    );
     const searchClauses: string[] = [];
 
     if (filters.search?.trim()) {
@@ -4123,7 +4625,7 @@ export class Repository {
 
     let query = applyReelQueryFilters(
       supabase.from('saved_reels').select('*, creator:creators(*)', { count: 'exact' }),
-      filterState
+      filterState,
     );
 
     const sort = filters.sortBy || 'newest_saved';
@@ -4155,7 +4657,7 @@ export class Repository {
       if (offset > 0 && isPostgrestRangeNotSatisfiableError(error)) {
         const { count: exactCount, error: countErr } = await applyReelQueryFilters(
           supabase.from('saved_reels').select('*', { count: 'exact', head: true }),
-          filterState
+          filterState,
         );
         if (countErr) {
           throw new Error(`Supabase getReels count fallback failed: ${countErr.message}`);
@@ -4171,7 +4673,7 @@ export class Repository {
     }
 
     return {
-      reels: ((data || []) as SavedReel[]).map(r => ({
+      reels: ((data || []) as SavedReel[]).map((r) => ({
         ...r,
         media_type: classifySavedMediaType({ mediaType: r.media_type, reelUrl: r.reel_url }),
       })),
@@ -4258,7 +4760,10 @@ export class Repository {
         saved_count: counts.get(c.id) || 0,
       }));
 
-      result.sort((a, b) => (b.saved_count || 0) - (a.saved_count || 0) || a.username.localeCompare(b.username));
+      result.sort(
+        (a, b) =>
+          (b.saved_count || 0) - (a.saved_count || 0) || a.username.localeCompare(b.username),
+      );
       return result;
     }
 
@@ -4275,7 +4780,11 @@ export class Repository {
     const loader = (async () => {
       const supabase = getSupabase();
       const BATCH_SIZE = 1000;
-      const { data: firstBatch, count, error } = await supabase
+      const {
+        data: firstBatch,
+        count,
+        error,
+      } = await supabase
         .from('creators')
         .select('*, saved_reels(count)', { count: 'exact' })
         .order('created_at', { ascending: true })
@@ -4294,7 +4803,7 @@ export class Repository {
         const totalPages = Math.min(MAX_CREATOR_PAGES, Math.ceil(totalCount / BATCH_SIZE));
         if (totalCount > MAX_CREATOR_PAGES * BATCH_SIZE) {
           console.warn(
-            `[Repository] Creator directory truncated at ${MAX_CREATOR_PAGES * BATCH_SIZE} of ${totalCount} rows`
+            `[Repository] Creator directory truncated at ${MAX_CREATOR_PAGES * BATCH_SIZE} of ${totalCount} rows`,
           );
         }
         const CREATOR_PAGE_CONCURRENCY = 4;
@@ -4311,8 +4820,8 @@ export class Repository {
                   .select('*, saved_reels(count)')
                   .order('created_at', { ascending: true })
                   .order('id', { ascending: true })
-                  .range(from, to)
-              )
+                  .range(from, to),
+              ),
             );
           }
           const responses = await Promise.all(batchRequests);
@@ -4338,7 +4847,10 @@ export class Repository {
         saved_count: c.saved_reels?.[0]?.count || 0,
       }));
 
-      result.sort((a, b) => (b.saved_count || 0) - (a.saved_count || 0) || a.username.localeCompare(b.username));
+      result.sort(
+        (a, b) =>
+          (b.saved_count || 0) - (a.saved_count || 0) || a.username.localeCompare(b.username),
+      );
 
       if (generation === Repository.creatorsCacheGeneration) {
         Repository.creatorsCache = result;
@@ -4365,19 +4877,26 @@ export class Repository {
     const all = await Repository.getCreators(opts.instagramSenderId);
     const totalCount = all.length;
 
-    const rawQ = String(opts.q || '').trim().toLowerCase();
+    const rawQ = String(opts.q || '')
+      .trim()
+      .toLowerCase();
     const handleQ = rawQ.replace(/^@+/, '');
 
     const matched = handleQ
       ? all.filter((c) => {
           const handle = String(c.username || '').toLowerCase();
           const display = String(c.display_name || '').toLowerCase();
-          return handle.includes(handleQ) || display.includes(rawQ) || (rawQ !== handleQ && display.includes(handleQ));
+          return (
+            handle.includes(handleQ) ||
+            display.includes(rawQ) ||
+            (rawQ !== handleQ && display.includes(handleQ))
+          );
         })
       : all;
 
     const matchCount = matched.length;
-    const hasValidLimit = typeof opts.limit === 'number' && Number.isFinite(opts.limit) && opts.limit > 0;
+    const hasValidLimit =
+      typeof opts.limit === 'number' && Number.isFinite(opts.limit) && opts.limit > 0;
     const boundedLimit = hasValidLimit ? Math.floor(opts.limit!) : matched.length;
     let sliced = hasValidLimit ? matched.slice(0, boundedLimit) : [...matched];
 
@@ -4401,15 +4920,21 @@ export class Repository {
    */
   static async getReelsByCreatorUsername(
     username: string,
-    options?: { mediaType?: SavedMediaType | 'all'; instagramSenderId?: string }
-  ): Promise<{ creator: Creator | null; reels: SavedReel[]; totalReelsCount: number; totalPostsCount: number }> {
+    options?: { mediaType?: SavedMediaType | 'all'; instagramSenderId?: string },
+  ): Promise<{
+    creator: Creator | null;
+    reels: SavedReel[];
+    totalReelsCount: number;
+    totalPostsCount: number;
+  }> {
     const cleanUsername = username.replace(/^@/, '').trim().toLowerCase();
     const mediaFilter = options?.mediaType ?? 'all';
     const trimmedSender = String(options?.instagramSenderId || '').trim();
     const isScoped = Boolean(trimmedSender && trimmedSender !== 'admin');
     if (!cleanUsername) return { creator: null, reels: [], totalReelsCount: 0, totalPostsCount: 0 };
 
-    const { handle: sanitizedHandle, text: sanitizedText } = sanitizePostgrestSearchTerm(cleanUsername);
+    const { handle: sanitizedHandle, text: sanitizedText } =
+      sanitizePostgrestSearchTerm(cleanUsername);
     const safeTerm = sanitizedHandle || sanitizedText;
     if (!safeTerm) return { creator: null, reels: [], totalReelsCount: 0, totalPostsCount: 0 };
 
@@ -4430,28 +4955,36 @@ export class Repository {
 
     if (!isSupabaseConfigured()) {
       let matchedCreators = Array.from(memoryStore.creators.values()).filter(
-        c => c.username.toLowerCase() === cleanUsername
+        (c) => c.username.toLowerCase() === cleanUsername,
       );
       if (matchedCreators.length === 0) {
         matchedCreators = Array.from(memoryStore.creators.values()).filter(
-          c => c.username.toLowerCase().includes(cleanUsername) || (c.display_name && c.display_name.toLowerCase().includes(cleanUsername))
+          (c) =>
+            c.username.toLowerCase().includes(cleanUsername) ||
+            (c.display_name && c.display_name.toLowerCase().includes(cleanUsername)),
         );
       }
-      if (matchedCreators.length === 0) return { creator: null, reels: [], totalReelsCount: 0, totalPostsCount: 0 };
+      if (matchedCreators.length === 0)
+        return { creator: null, reels: [], totalReelsCount: 0, totalPostsCount: 0 };
 
-      const creatorIds = new Set(matchedCreators.map(c => c.id));
-      const primaryCreator = matchedCreators.find(c => c.display_name && c.profile_picture_url)
-        || matchedCreators.find(c => c.display_name)
-        || matchedCreators[0];
+      const creatorIds = new Set(matchedCreators.map((c) => c.id));
+      const primaryCreator =
+        matchedCreators.find((c) => c.display_name && c.profile_picture_url) ||
+        matchedCreators.find((c) => c.display_name) ||
+        matchedCreators[0];
 
       const allItems = sortCreatorItems(
         Array.from(memoryStore.reels.values())
-          .filter(r => creatorIds.has(r.creator_id) && (!isScoped || r.instagram_sender_id === trimmedSender))
-          .map(r => ({
+          .filter(
+            (r) =>
+              creatorIds.has(r.creator_id) &&
+              (!isScoped || r.instagram_sender_id === trimmedSender),
+          )
+          .map((r) => ({
             ...r,
             media_type: classifySavedMediaType({ mediaType: r.media_type, reelUrl: r.reel_url }),
             creator: primaryCreator,
-          }))
+          })),
       );
 
       let totalReelsCount = 0;
@@ -4461,9 +4994,8 @@ export class Repository {
         else totalReelsCount++;
       }
 
-      const filtered = mediaFilter === 'all'
-        ? allItems
-        : allItems.filter(r => r.media_type === mediaFilter);
+      const filtered =
+        mediaFilter === 'all' ? allItems : allItems.filter((r) => r.media_type === mediaFilter);
 
       if (isScoped && totalReelsCount + totalPostsCount === 0) {
         return { creator: null, reels: [], totalReelsCount: 0, totalPostsCount: 0 };
@@ -4495,11 +5027,12 @@ export class Repository {
     }
 
     // Pick best primary creator record for display information
-    const primaryCreator = creators.find(c => c.display_name && c.profile_picture_url)
-      || creators.find(c => c.display_name)
-      || creators[0];
+    const primaryCreator =
+      creators.find((c) => c.display_name && c.profile_picture_url) ||
+      creators.find((c) => c.display_name) ||
+      creators[0];
 
-    const creatorIds = creators.map(c => c.id);
+    const creatorIds = creators.map((c) => c.id);
 
     const applySenderScope = (query: any) => {
       return isScoped ? query.eq('instagram_sender_id', trimmedSender) : query;
@@ -4511,7 +5044,7 @@ export class Repository {
           .from('saved_reels')
           .select('*, creator:creators(*)')
           .in('creator_id', creatorIds)
-          .eq('media_type', type)
+          .eq('media_type', type),
       )
         .order('effective_saved_at', { ascending: false })
         .order('save_order_rank', { ascending: true })
@@ -4520,8 +5053,20 @@ export class Repository {
         .limit(25);
 
     const [reelsCountRes, postsCountRes, reelsRowsRes, postsRowsRes] = await Promise.all([
-      applySenderScope(supabase.from('saved_reels').select('*', { count: 'exact', head: true }).in('creator_id', creatorIds).eq('media_type', 'reel')),
-      applySenderScope(supabase.from('saved_reels').select('*', { count: 'exact', head: true }).in('creator_id', creatorIds).eq('media_type', 'post')),
+      applySenderScope(
+        supabase
+          .from('saved_reels')
+          .select('*', { count: 'exact', head: true })
+          .in('creator_id', creatorIds)
+          .eq('media_type', 'reel'),
+      ),
+      applySenderScope(
+        supabase
+          .from('saved_reels')
+          .select('*', { count: 'exact', head: true })
+          .in('creator_id', creatorIds)
+          .eq('media_type', 'post'),
+      ),
       mediaFilter === 'post' ? Promise.resolve({ data: [], error: null }) : buildTypeQuery('reel'),
       mediaFilter === 'reel' ? Promise.resolve({ data: [], error: null }) : buildTypeQuery('post'),
     ]);
@@ -4543,7 +5088,7 @@ export class Repository {
       return { creator: null, reels: [], totalReelsCount: 0, totalPostsCount: 0 };
     }
 
-    const combinedRows = [...(reelsRowsRes.data || []), ...(postsRowsRes.data || [])].map(r => ({
+    const combinedRows = [...(reelsRowsRes.data || []), ...(postsRowsRes.data || [])].map((r) => ({
       ...r,
       media_type: classifySavedMediaType({ mediaType: r.media_type, reelUrl: r.reel_url }),
       creator: r.creator || primaryCreator,
@@ -4591,24 +5136,69 @@ export class Repository {
       watchLaterRes,
     ] = await Promise.all([
       applyScope(supabase.from('saved_reels').select('*', { count: 'exact', head: true })),
-      applyScope(supabase.from('saved_reels').select('*', { count: 'exact', head: true }).eq('is_saved_on_instagram', true)),
-      applyScope(supabase.from('saved_reels').select('*', { count: 'exact', head: true }).eq('is_saved_on_instagram', false)),
-      applyScope(supabase.from('saved_reels').select('*', { count: 'exact', head: true }).eq('media_type', 'reel')),
-      applyScope(supabase.from('saved_reels').select('*', { count: 'exact', head: true }).eq('media_type', 'post')),
+      applyScope(
+        supabase
+          .from('saved_reels')
+          .select('*', { count: 'exact', head: true })
+          .eq('is_saved_on_instagram', true),
+      ),
+      applyScope(
+        supabase
+          .from('saved_reels')
+          .select('*', { count: 'exact', head: true })
+          .eq('is_saved_on_instagram', false),
+      ),
+      applyScope(
+        supabase
+          .from('saved_reels')
+          .select('*', { count: 'exact', head: true })
+          .eq('media_type', 'reel'),
+      ),
+      applyScope(
+        supabase
+          .from('saved_reels')
+          .select('*', { count: 'exact', head: true })
+          .eq('media_type', 'post'),
+      ),
       Repository.getCreators(trimmedSender || undefined),
-      applyScope(supabase.from('saved_reels').select('*', { count: 'exact', head: true }).gte('effective_saved_at', sevenDaysAgo)),
-      applyScope(supabase.from('saved_reels').select('*', { count: 'exact', head: true }).gte('effective_saved_at', thirtyDaysAgo)),
-      applyScope(supabase.from('saved_reels').select('*', { count: 'exact', head: true }).eq('watch_status', 'unwatched')),
-      applyScope(supabase.from('saved_reels').select('*', { count: 'exact', head: true }).eq('watch_status', 'watched')),
-      applyScope(supabase.from('saved_reels').select('*', { count: 'exact', head: true }).eq('watch_status', 'watch_later')),
+      applyScope(
+        supabase
+          .from('saved_reels')
+          .select('*', { count: 'exact', head: true })
+          .gte('effective_saved_at', sevenDaysAgo),
+      ),
+      applyScope(
+        supabase
+          .from('saved_reels')
+          .select('*', { count: 'exact', head: true })
+          .gte('effective_saved_at', thirtyDaysAgo),
+      ),
+      applyScope(
+        supabase
+          .from('saved_reels')
+          .select('*', { count: 'exact', head: true })
+          .eq('watch_status', 'unwatched'),
+      ),
+      applyScope(
+        supabase
+          .from('saved_reels')
+          .select('*', { count: 'exact', head: true })
+          .eq('watch_status', 'watched'),
+      ),
+      applyScope(
+        supabase
+          .from('saved_reels')
+          .select('*', { count: 'exact', head: true })
+          .eq('watch_status', 'watch_later'),
+      ),
     ]);
 
-    const topCreators = creatorsRes.slice(0, 5).map(c => ({
+    const topCreators = creatorsRes.slice(0, 5).map((c) => ({
       id: c.id,
       username: c.username,
       display_name: c.display_name,
       profile_picture_url: c.profile_picture_url,
-      count: c.saved_count || 0
+      count: c.saved_count || 0,
     }));
 
     return {
@@ -4643,7 +5233,11 @@ export class Repository {
     }
   }
 
-  static async updateWatchStatus(id: string, status: WatchStatus, senderId?: string): Promise<SavedReel | null> {
+  static async updateWatchStatus(
+    id: string,
+    status: WatchStatus,
+    senderId?: string,
+  ): Promise<SavedReel | null> {
     const trimmedSender = String(senderId || '').trim();
     if (!isSupabaseConfigured()) {
       return memoryStore.updateWatchStatus(id, status, trimmedSender || undefined);
@@ -4668,9 +5262,7 @@ export class Repository {
       query = query.eq('instagram_sender_id', trimmedSender);
     }
 
-    const { data, error } = await query
-      .select('*, creator:creators(*)')
-      .maybeSingle();
+    const { data, error } = await query.select('*, creator:creators(*)').maybeSingle();
 
     if (error) {
       throw new Error(`Failed to update watch status: ${error.message}`);
@@ -4705,9 +5297,7 @@ export class Repository {
       query = query.eq('instagram_sender_id', trimmedSender);
     }
 
-    const { data, error } = await query
-      .select('*, creator:creators(*)')
-      .maybeSingle();
+    const { data, error } = await query.select('*, creator:creators(*)').maybeSingle();
 
     if (error) {
       throw new Error(`Failed to update encrypted note: ${error.message}`);
@@ -4722,7 +5312,7 @@ export class Repository {
    */
   static async selectWatchLaterTargetIdsForSender(
     senderId: string,
-    options?: { markAll?: boolean; includeUnattributedFallback?: boolean }
+    options?: { markAll?: boolean; includeUnattributedFallback?: boolean },
   ): Promise<string[]> {
     const trimmedSender = String(senderId || '').trim();
     const markAll = Boolean(options?.markAll);
@@ -4734,7 +5324,7 @@ export class Repository {
 
     if (!isSupabaseConfigured()) {
       const activeWatchLater = Array.from(memoryStore.reels.values()).filter(
-        (r) => r.watch_status === 'watch_later'
+        (r) => r.watch_status === 'watch_later',
       );
       let candidates = trimmedSender
         ? activeWatchLater.filter((r) => r.instagram_sender_id === trimmedSender)
@@ -4746,13 +5336,15 @@ export class Repository {
         return [];
       }
       const ordered = sortWatchLaterReelsMostRecentFirst(
-        candidates.map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) }))
+        candidates.map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) })),
       );
       return (markAll ? ordered : [ordered[0]]).map((r) => r.id);
     }
 
     const supabase = getSupabase();
-    const fetchActiveCandidates = async (senderFilter: 'exact' | 'unattributed'): Promise<SavedReel[]> => {
+    const fetchActiveCandidates = async (
+      senderFilter: 'exact' | 'unattributed',
+    ): Promise<SavedReel[]> => {
       let query = supabase
         .from('saved_reels')
         .select('id, updated_at, last_reminded_at, created_at, watch_status, instagram_sender_id')
@@ -4793,12 +5385,17 @@ export class Repository {
    */
   static async markWatchedForInstagramSender(
     senderId: string,
-    options?: { markAll?: boolean; includeUnattributedFallback?: boolean; targetReelIds?: string[] }
+    options?: {
+      markAll?: boolean;
+      includeUnattributedFallback?: boolean;
+      targetReelIds?: string[];
+    },
   ): Promise<MarkWatchedResult> {
     const trimmedSender = String(senderId || '').trim();
     const markAll = Boolean(options?.markAll);
     const allowUnattributedFallback = Boolean(options?.includeUnattributedFallback);
-    const pinnedIdSet = options?.targetReelIds !== undefined ? new Set(options.targetReelIds) : null;
+    const pinnedIdSet =
+      options?.targetReelIds !== undefined ? new Set(options.targetReelIds) : null;
     const now = new Date().toISOString();
 
     if (!trimmedSender && !allowUnattributedFallback) {
@@ -4807,7 +5404,7 @@ export class Repository {
 
     if (!isSupabaseConfigured()) {
       const activeWatchLater = Array.from(memoryStore.reels.values()).filter(
-        (r) => r.watch_status === 'watch_later'
+        (r) => r.watch_status === 'watch_later',
       );
       let matchedScope: 'exact' | 'unattributed' = 'exact';
       let candidates = trimmedSender
@@ -4825,7 +5422,7 @@ export class Repository {
       }
 
       const ordered = sortWatchLaterReelsMostRecentFirst(
-        candidates.map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) }))
+        candidates.map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) })),
       );
       const targets = pinnedIdSet
         ? ordered.filter((r) => pinnedIdSet.has(r.id))
@@ -4856,7 +5453,9 @@ export class Repository {
 
     const supabase = getSupabase();
 
-    const fetchActiveCandidates = async (senderFilter: 'exact' | 'unattributed'): Promise<SavedReel[]> => {
+    const fetchActiveCandidates = async (
+      senderFilter: 'exact' | 'unattributed',
+    ): Promise<SavedReel[]> => {
       let query = supabase
         .from('saved_reels')
         .select('*, creator:creators(*)')
@@ -4879,9 +5478,7 @@ export class Repository {
     };
 
     let matchedScope: 'exact' | 'unattributed' = 'exact';
-    let candidates = trimmedSender
-      ? await fetchActiveCandidates('exact')
-      : [];
+    let candidates = trimmedSender ? await fetchActiveCandidates('exact') : [];
 
     if (allowUnattributedFallback && candidates.length === 0) {
       matchedScope = 'unattributed';
@@ -4925,7 +5522,8 @@ export class Repository {
         updateQuery = updateQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
       }
 
-      const { data: updatedRows, error: updateErr } = await updateQuery.select('*, creator:creators(*)');
+      const { data: updatedRows, error: updateErr } =
+        await updateQuery.select('*, creator:creators(*)');
 
       if (updateErr) {
         throw new Error(`Failed to mark watch-later reels as watched: ${updateErr.message}`);
@@ -4936,7 +5534,7 @@ export class Repository {
     }
 
     const updatedReels = allUpdatedRows.sort(
-      (a, b) => (orderIndex.get(a.id) ?? 0) - (orderIndex.get(b.id) ?? 0)
+      (a, b) => (orderIndex.get(a.id) ?? 0) - (orderIndex.get(b.id) ?? 0),
     );
     const postUpdateRemaining = await fetchActiveCandidates(matchedScope);
     const remainingReels = sortWatchLaterReelsMostRecentFirst(postUpdateRemaining);
@@ -4949,8 +5547,13 @@ export class Repository {
     const now = new Date().toISOString();
     if (!isSupabaseConfigured()) {
       return Array.from(memoryStore.reels.values())
-        .filter(r => r.watch_status === 'watch_later' && r.awaiting_reminder_choice_until && r.awaiting_reminder_choice_until <= now)
-        .map(r => ({ ...r, creator: memoryStore.creators.get(r.creator_id) }));
+        .filter(
+          (r) =>
+            r.watch_status === 'watch_later' &&
+            r.awaiting_reminder_choice_until &&
+            r.awaiting_reminder_choice_until <= now,
+        )
+        .map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) }));
     }
 
     const supabase = getSupabase();
@@ -4968,7 +5571,7 @@ export class Repository {
   static async activateDefaultReminder(
     id: string,
     expectedDeadline: string,
-    defaultHours: number = 10
+    defaultHours: number = 10,
   ): Promise<{ reel: SavedReel | null; targetTime: Date }> {
     const now = new Date();
     const targetTime = new Date(now.getTime() + defaultHours * 3600 * 1000);
@@ -4992,7 +5595,10 @@ export class Repository {
         reel.reminder_last_error_category = null;
         reel.reminder_last_error = null;
         reel.updated_at = now.toISOString();
-        return { reel: { ...reel, creator: memoryStore.creators.get(reel.creator_id) }, targetTime };
+        return {
+          reel: { ...reel, creator: memoryStore.creators.get(reel.creator_id) },
+          targetTime,
+        };
       }
       return { reel: null, targetTime };
     }
@@ -5045,7 +5651,7 @@ export class Repository {
         .filter(
           (r) =>
             classifySavedMediaType({ mediaType: r.media_type, reelUrl: r.reel_url }) === 'reel' &&
-            /instagram\.com\/(?:[a-zA-Z0-9._]+\/)?reel\//i.test(r.reel_url)
+            /instagram\.com\/(?:[a-zA-Z0-9._]+\/)?reel\//i.test(r.reel_url),
         )
         .sort((a, b) => {
           const cmp = b.first_detected_at.localeCompare(a.first_detected_at);
@@ -5089,7 +5695,7 @@ export class Repository {
   static async repairRecoveredMediaClassification(
     id: string,
     mediaType: SavedMediaType,
-    canonicalUrl: string
+    canonicalUrl: string,
   ): Promise<boolean> {
     const now = new Date().toISOString();
 
@@ -5115,7 +5721,9 @@ export class Repository {
       .maybeSingle();
 
     if (error) {
-      throw new Error(`Failed to update recovered media classification for ${id}: ${error.message}`);
+      throw new Error(
+        `Failed to update recovered media classification for ${id}: ${error.message}`,
+      );
     }
 
     return Boolean(data?.id);
@@ -5129,7 +5737,10 @@ export class Repository {
    * - When `senderId` is `null`, matches only an unattributed (admin/archive) row.
    * - When `senderId` is `undefined`, returns a deterministic match (preferring unattributed rows).
    */
-  static async getSavedItemByShortcode(shortcode: string, senderId?: string | null): Promise<SavedReel | null> {
+  static async getSavedItemByShortcode(
+    shortcode: string,
+    senderId?: string | null,
+  ): Promise<SavedReel | null> {
     const cleanCode = String(shortcode || '').trim();
     if (!cleanCode) return null;
 
@@ -5141,12 +5752,17 @@ export class Repository {
       let fallbackMatch: SavedReel | null = null;
       for (const reel of memoryStore.reels.values()) {
         if (reel.shortcode !== cleanCode) continue;
-        const rowSender = reel.instagram_sender_id ? String(reel.instagram_sender_id).trim() || null : null;
+        const rowSender = reel.instagram_sender_id
+          ? String(reel.instagram_sender_id).trim() || null
+          : null;
         if (hasExplicitScope) {
           if (rowSender === normalizedSender) {
             return {
               ...reel,
-              media_type: classifySavedMediaType({ mediaType: reel.media_type, reelUrl: reel.reel_url }),
+              media_type: classifySavedMediaType({
+                mediaType: reel.media_type,
+                reelUrl: reel.reel_url,
+              }),
               creator: memoryStore.creators.get(reel.creator_id),
             };
           }
@@ -5155,7 +5771,10 @@ export class Repository {
         if (rowSender === null) {
           return {
             ...reel,
-            media_type: classifySavedMediaType({ mediaType: reel.media_type, reelUrl: reel.reel_url }),
+            media_type: classifySavedMediaType({
+              mediaType: reel.media_type,
+              reelUrl: reel.reel_url,
+            }),
             creator: memoryStore.creators.get(reel.creator_id),
           };
         }
@@ -5166,7 +5785,10 @@ export class Repository {
       if (!fallbackMatch) return null;
       return {
         ...fallbackMatch,
-        media_type: classifySavedMediaType({ mediaType: fallbackMatch.media_type, reelUrl: fallbackMatch.reel_url }),
+        media_type: classifySavedMediaType({
+          mediaType: fallbackMatch.media_type,
+          reelUrl: fallbackMatch.reel_url,
+        }),
         creator: memoryStore.creators.get(fallbackMatch.creator_id),
       };
     }
@@ -5335,7 +5957,12 @@ export class Repository {
 
         const currentGen = Repository.senderTimezoneGenerations.get(trimmed) || 0;
         if (currentGen !== lookupGen) {
-          return Repository.senderTimezones.get(trimmed) || process.env.APP_TIMEZONE || process.env.TZ || 'UTC';
+          return (
+            Repository.senderTimezones.get(trimmed) ||
+            process.env.APP_TIMEZONE ||
+            process.env.TZ ||
+            'UTC'
+          );
         }
 
         if (!error && data?.timezone) {
@@ -5349,7 +5976,12 @@ export class Repository {
 
     const currentGen = Repository.senderTimezoneGenerations.get(trimmed) || 0;
     if (currentGen !== lookupGen) {
-      return Repository.senderTimezones.get(trimmed) || process.env.APP_TIMEZONE || process.env.TZ || 'UTC';
+      return (
+        Repository.senderTimezones.get(trimmed) ||
+        process.env.APP_TIMEZONE ||
+        process.env.TZ ||
+        'UTC'
+      );
     }
 
     return process.env.APP_TIMEZONE || process.env.TZ || 'UTC';
@@ -5364,7 +5996,10 @@ export class Repository {
     if (!trimmed) return false;
 
     if (!isSupabaseConfigured()) {
-      if (Repository.senderTimezones.has(trimmed) || memoryStore.latestAdditionReelIdBySender.has(trimmed)) {
+      if (
+        Repository.senderTimezones.has(trimmed) ||
+        memoryStore.latestAdditionReelIdBySender.has(trimmed)
+      ) {
         return true;
       }
       for (const r of memoryStore.reels.values()) {
@@ -5406,7 +6041,9 @@ export class Repository {
     if (!trimmed) return null;
 
     if (Repository.isSenderInRecentDeletion(trimmed)) {
-      console.warn(`[Repository] Rejecting timezone upsert for sender ${trimmed} due to active deletion barrier window`);
+      console.warn(
+        `[Repository] Rejecting timezone upsert for sender ${trimmed} due to active deletion barrier window`,
+      );
       throw new SenderDeletionBarrierError(trimmed);
     }
 
@@ -5414,29 +6051,33 @@ export class Repository {
     if (!resolved) return null;
 
     let resolveInFlight!: () => void;
-    const inFlightPromise = new Promise<void>((res) => { resolveInFlight = res; });
+    const inFlightPromise = new Promise<void>((res) => {
+      resolveInFlight = res;
+    });
     Repository.trackInFlightPreferenceWrite(trimmed, inFlightPromise);
 
     try {
       if (isSupabaseConfigured()) {
         const supabase = getSupabase();
-        const { error } = await supabase
-          .from('sender_preferences')
-          .upsert(
-            {
-              sender_id: trimmed,
-              timezone: resolved,
-              updated_at: new Date().toISOString(),
-            },
-            { onConflict: 'sender_id' }
-          );
+        const { error } = await supabase.from('sender_preferences').upsert(
+          {
+            sender_id: trimmed,
+            timezone: resolved,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'sender_id' },
+        );
         if (error) {
-          throw new Error(`Failed to persist sender timezone preference for ${trimmed}: ${error.message}`);
+          throw new Error(
+            `Failed to persist sender timezone preference for ${trimmed}: ${error.message}`,
+          );
         }
       }
 
       if (Repository.isSenderInRecentDeletion(trimmed)) {
-        console.warn(`[Repository] Rejecting timezone cache commit for sender ${trimmed} due to active deletion barrier window`);
+        console.warn(
+          `[Repository] Rejecting timezone cache commit for sender ${trimmed} due to active deletion barrier window`,
+        );
         throw new SenderDeletionBarrierError(trimmed);
       }
 
@@ -5504,7 +6145,10 @@ export class Repository {
     if (error) {
       throw new Error(`Failed to delete durable OTPs for sender: ${error.message}`);
     }
-    const { error: histErr } = await supabase.from('vault_otp_history').delete().eq('principal_key', principalKey);
+    const { error: histErr } = await supabase
+      .from('vault_otp_history')
+      .delete()
+      .eq('principal_key', principalKey);
     if (histErr) {
       throw new Error(`Failed to delete durable OTP history for sender: ${histErr.message}`);
     }
@@ -5512,7 +6156,11 @@ export class Repository {
 
   static async deleteUserDataForSender(
     senderId: string,
-    options?: { preserveActiveEventId?: string; preserveClaimToken?: string; includeUnattributed?: boolean }
+    options?: {
+      preserveActiveEventId?: string;
+      preserveClaimToken?: string;
+      includeUnattributed?: boolean;
+    },
   ): Promise<number> {
     const trimmed = String(senderId || '').trim();
     if (!trimmed) return 0;
@@ -5522,8 +6170,18 @@ export class Repository {
     Repository.recordSenderDeletion(trimmed);
     Repository.senderDeletionGenerations.set(
       trimmed,
-      (Repository.senderDeletionGenerations.get(trimmed) || 0) + 1
+      (Repository.senderDeletionGenerations.get(trimmed) || 0) + 1,
     );
+
+    const includeUnattributed = Boolean(options?.includeUnattributed);
+    const unattributedKey = '__unattributed_admin__';
+    if (includeUnattributed) {
+      Repository.activeSenderDeletions.set(
+        unattributedKey,
+        (Repository.activeSenderDeletions.get(unattributedKey) || 0) + 1,
+      );
+      Repository.recordSenderDeletion(unattributedKey);
+    }
 
     try {
       await revokeTokensForSenderDurable(trimmed);
@@ -5531,6 +6189,7 @@ export class Repository {
       await Promise.all([
         Repository.waitForInFlightPreferenceWrites(trimmed),
         Repository.waitForInFlightReelWrites(trimmed),
+        ...(includeUnattributed ? [Repository.waitForInFlightReelWrites(unattributedKey)] : []),
       ]);
 
       const nextGen = (Repository.senderTimezoneGenerations.get(trimmed) || 0) + 1;
@@ -5551,13 +6210,32 @@ export class Repository {
         memoryStore.latestAdditionReelIdBySender.delete(trimmed);
         let count = 0;
         const includeUnattributed = Boolean(options?.includeUnattributed);
+        const affectedCreatorIds = new Set<string>();
         for (const [id, reel] of memoryStore.reels.entries()) {
           if (
             reel.instagram_sender_id === trimmed ||
-            (includeUnattributed && (!reel.instagram_sender_id || !String(reel.instagram_sender_id).trim()))
+            (includeUnattributed &&
+              (!reel.instagram_sender_id || !String(reel.instagram_sender_id).trim()))
           ) {
+            affectedCreatorIds.add(reel.creator_id);
             memoryStore.reels.delete(id);
             count++;
+          }
+        }
+        if (affectedCreatorIds.size > 0) {
+          const stillReferenced = new Set<string>();
+          for (const remaining of memoryStore.reels.values()) {
+            stillReferenced.add(remaining.creator_id);
+          }
+          for (const cid of affectedCreatorIds) {
+            if (!stillReferenced.has(cid)) {
+              memoryStore.deletedCreatorIds.add(cid);
+              for (const [uname, c] of memoryStore.creators.entries()) {
+                if (c.id === cid) {
+                  memoryStore.creators.delete(uname);
+                }
+              }
+            }
           }
         }
         for (const [opId, cp] of memoryStore.webhookOperationCheckpoints.entries()) {
@@ -5572,7 +6250,12 @@ export class Repository {
         }
         for (const [id, evt] of memoryStore.webhookEvents.entries()) {
           if (evt.sender_id === trimmed) {
-            if (preserveId && preserveToken && evt.id === preserveId && evt.claim_token === preserveToken) {
+            if (
+              preserveId &&
+              preserveToken &&
+              evt.id === preserveId &&
+              evt.claim_token === preserveToken
+            ) {
               evt.sender_id = null;
               evt.payload = {
                 object: 'instagram',
@@ -5589,14 +6272,19 @@ export class Repository {
       }
 
       const supabase = getSupabase();
-      const { data: deletedCount, error: atomicDelErr } = await supabase.rpc('delete_sender_data_atomic', {
-        p_sender_id: trimmed,
-        p_preserve_event_id: preserveId && preserveToken ? preserveId : null,
-        p_preserve_claim_token: preserveId && preserveToken ? preserveToken : null,
-        p_include_unattributed: Boolean(options?.includeUnattributed),
-      });
+      const { data: deletedCount, error: atomicDelErr } = await supabase.rpc(
+        'delete_sender_data_atomic',
+        {
+          p_sender_id: trimmed,
+          p_preserve_event_id: preserveId && preserveToken ? preserveId : null,
+          p_preserve_claim_token: preserveId && preserveToken ? preserveToken : null,
+          p_include_unattributed: Boolean(options?.includeUnattributed),
+        },
+      );
       if (atomicDelErr) {
-        throw new Error(`Failed to atomically delete user data for sender ${trimmed}: ${atomicDelErr.message}`);
+        throw new Error(
+          `Failed to atomically delete user data for sender ${trimmed}: ${atomicDelErr.message}`,
+        );
       }
 
       const postDeleteGen = (Repository.senderTimezoneGenerations.get(trimmed) || 0) + 1;
@@ -5608,13 +6296,22 @@ export class Repository {
       Repository.recordSenderDeletion(trimmed);
       Repository.senderDeletionGenerations.set(
         trimmed,
-        (Repository.senderDeletionGenerations.get(trimmed) || 0) + 1
+        (Repository.senderDeletionGenerations.get(trimmed) || 0) + 1,
       );
       const remainingActive = (Repository.activeSenderDeletions.get(trimmed) || 1) - 1;
       if (remainingActive <= 0) {
         Repository.activeSenderDeletions.delete(trimmed);
       } else {
         Repository.activeSenderDeletions.set(trimmed, remainingActive);
+      }
+      if (includeUnattributed) {
+        Repository.recordSenderDeletion(unattributedKey);
+        const remUnattr = (Repository.activeSenderDeletions.get(unattributedKey) || 1) - 1;
+        if (remUnattr <= 0) {
+          Repository.activeSenderDeletions.delete(unattributedKey);
+        } else {
+          Repository.activeSenderDeletions.set(unattributedKey, remUnattr);
+        }
       }
       const finalGen = (Repository.senderTimezoneGenerations.get(trimmed) || 0) + 1;
       Repository.senderTimezoneGenerations.set(trimmed, finalGen);
@@ -5683,7 +6380,7 @@ export class Repository {
           next_attempt_at: now,
           updated_at: now,
         },
-        { onConflict: 'event_key', ignoreDuplicates: true }
+        { onConflict: 'event_key', ignoreDuplicates: true },
       )
       .select('*');
 
@@ -5702,7 +6399,9 @@ export class Repository {
       .maybeSingle();
 
     if (fetchErr || !existing) {
-      throw new Error(`Failed to reload existing duplicate webhook event: ${fetchErr?.message || 'not found'}`);
+      throw new Error(
+        `Failed to reload existing duplicate webhook event: ${fetchErr?.message || 'not found'}`,
+      );
     }
     return { inserted: false, record: existing as WebhookEventRecord };
   }
@@ -5718,7 +6417,7 @@ export class Repository {
       senderId?: string | null;
       messageId?: string | null;
       payload: unknown;
-    }>
+    }>,
   ): Promise<Array<{ inserted: boolean; record: WebhookEventRecord }>> {
     if (!Array.isArray(inputs) || inputs.length === 0) return [];
     if (!isSupabaseConfigured()) {
@@ -5728,8 +6427,12 @@ export class Repository {
           throw new Error('Webhook event_key must be non-empty');
         }
         const cleanObjectType = String(item.objectType || '').trim() || 'instagram';
-        const cleanSender = typeof item.senderId === 'string' && item.senderId.trim() ? item.senderId.trim() : null;
-        const cleanMsgId = typeof item.messageId === 'string' && item.messageId.trim() ? item.messageId.trim() : null;
+        const cleanSender =
+          typeof item.senderId === 'string' && item.senderId.trim() ? item.senderId.trim() : null;
+        const cleanMsgId =
+          typeof item.messageId === 'string' && item.messageId.trim()
+            ? item.messageId.trim()
+            : null;
         return {
           cleanKey,
           objectType: cleanObjectType,
@@ -5804,7 +6507,7 @@ export class Repository {
    */
   static async claimPendingWebhookEvents(
     limit = 10,
-    leaseSeconds = 120
+    leaseSeconds = 120,
   ): Promise<WebhookEventRecord[]> {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -5826,7 +6529,7 @@ export class Repository {
                 other.sender_id === e.sender_id &&
                 unresolvedStatuses.includes(other.status) &&
                 (other.created_at < e.created_at ||
-                  (other.created_at === e.created_at && (other.seq ?? 0) < eSeq))
+                  (other.created_at === e.created_at && (other.seq ?? 0) < eSeq)),
             );
             if (hasEarlierUnresolved) return false;
           }
@@ -5869,7 +6572,11 @@ export class Repository {
     if (!isSupabaseConfigured()) {
       const evt = memoryStore.webhookEvents.get(id);
       if (!evt || evt.claim_token !== claimToken) return false;
-      if (evt.payload && typeof evt.payload === 'object' && '_reeler_deletion_confirm' in (evt.payload as Record<string, unknown>)) {
+      if (
+        evt.payload &&
+        typeof evt.payload === 'object' &&
+        '_reeler_deletion_confirm' in (evt.payload as Record<string, unknown>)
+      ) {
         evt.payload = { object: 'instagram', entry: [] };
       }
       evt.status = 'processed';
@@ -5891,7 +6598,9 @@ export class Repository {
       .maybeSingle();
 
     if (lookupErr) {
-      throw new Error(`Failed to inspect webhook event before marking processed: ${lookupErr.message}`);
+      throw new Error(
+        `Failed to inspect webhook event before marking processed: ${lookupErr.message}`,
+      );
     }
 
     const updateFields: Record<string, unknown> = {
@@ -5931,7 +6640,7 @@ export class Repository {
     id: string,
     claimToken: string,
     errorMessage: string,
-    options?: { maxAttempts?: number; baseRetryDelayMs?: number }
+    options?: { maxAttempts?: number; baseRetryDelayMs?: number },
   ): Promise<'retry_scheduled' | 'dead_letter' | 'not_owner'> {
     const maxAttempts = options?.maxAttempts ?? 5;
     const baseDelayMs = options?.baseRetryDelayMs ?? 15_000;
@@ -5952,7 +6661,10 @@ export class Repository {
       if (isDeadLetter) {
         evt.processed_at = nowIso;
       } else {
-        const delayMs = Math.min(3600_000, baseDelayMs * Math.pow(2, Math.max(0, (evt.attempts || 1) - 1)));
+        const delayMs = Math.min(
+          3600_000,
+          baseDelayMs * Math.pow(2, Math.max(0, (evt.attempts || 1) - 1)),
+        );
         evt.next_attempt_at = new Date(nowMs + delayMs).toISOString();
       }
       return isDeadLetter ? 'dead_letter' : 'retry_scheduled';
@@ -6003,7 +6715,7 @@ export class Repository {
    * Deletes old processed/dead-letter webhook records past the retention window.
    */
   static async cleanupProcessedWebhookEvents(
-    retentionMs = 7 * 24 * 60 * 60 * 1000
+    retentionMs = 7 * 24 * 60 * 60 * 1000,
   ): Promise<number> {
     const cutoffIso = new Date(Date.now() - Math.max(60_000, retentionMs)).toISOString();
     if (!isSupabaseConfigured()) {
@@ -6072,7 +6784,10 @@ export class Repository {
     }
 
     const supabase = getSupabase();
-    const statuses: Array<{ status: WebhookEventStatus; key: 'pending' | 'processing' | 'failed' | 'deadLetter' | 'processed' }> = [
+    const statuses: Array<{
+      status: WebhookEventStatus;
+      key: 'pending' | 'processing' | 'failed' | 'deadLetter' | 'processed';
+    }> = [
       { status: 'pending', key: 'pending' },
       { status: 'processing', key: 'processing' },
       { status: 'failed', key: 'failed' },
@@ -6092,7 +6807,7 @@ export class Repository {
         if (typeof count === 'number') {
           counts[key] = count;
         }
-      })
+      }),
     );
     return counts;
   }
@@ -6100,7 +6815,9 @@ export class Repository {
   /**
    * Reads a durable webhook business-operation checkpoint by operation ID.
    */
-  static async getWebhookOperationCheckpoint(opId: string): Promise<WebhookOperationCheckpointRecord | null> {
+  static async getWebhookOperationCheckpoint(
+    opId: string,
+  ): Promise<WebhookOperationCheckpointRecord | null> {
     const cleanOpId = String(opId || '').trim();
     if (!cleanOpId) return null;
 
@@ -6133,14 +6850,15 @@ export class Repository {
     opId: string,
     senderId: string,
     startDeletionGen?: number,
-    eventCreatedAt?: string
+    eventCreatedAt?: string,
   ): Promise<{ allowed: boolean; alreadyMutated: boolean }> {
     const cleanOpId = String(opId || '').trim();
     const cleanSender = String(senderId || '').trim();
     if (!cleanOpId || !cleanSender) return { allowed: true, alreadyMutated: false };
     if (
       Repository.isSenderDeletionActive(cleanSender) ||
-      (typeof startDeletionGen === 'number' && Repository.getSenderDeletionGeneration(cleanSender) !== startDeletionGen) ||
+      (typeof startDeletionGen === 'number' &&
+        Repository.getSenderDeletionGeneration(cleanSender) !== startDeletionGen) ||
       Repository.isBlockedByMemoryTombstone(cleanSender, eventCreatedAt)
     ) {
       return { allowed: false, alreadyMutated: false };
@@ -6191,14 +6909,15 @@ export class Repository {
     opId: string,
     senderId: string,
     startDeletionGen?: number,
-    eventCreatedAt?: string
+    eventCreatedAt?: string,
   ): Promise<boolean> {
     const cleanOpId = String(opId || '').trim();
     const cleanSender = String(senderId || '').trim();
     if (!cleanOpId || !cleanSender) return false;
     if (
       Repository.isSenderDeletionActive(cleanSender) ||
-      (typeof startDeletionGen === 'number' && Repository.getSenderDeletionGeneration(cleanSender) !== startDeletionGen) ||
+      (typeof startDeletionGen === 'number' &&
+        Repository.getSenderDeletionGeneration(cleanSender) !== startDeletionGen) ||
       Repository.isBlockedByMemoryTombstone(cleanSender, eventCreatedAt)
     ) {
       return false;
@@ -6245,14 +6964,15 @@ export class Repository {
     pending: NonNullable<WebhookOperationCheckpointRecord['pending_replies']>,
     ttlMs = 15 * 60 * 1000,
     startDeletionGen?: number,
-    eventCreatedAt?: string
+    eventCreatedAt?: string,
   ): Promise<boolean> {
     const cleanOpId = String(opId || '').trim();
     const cleanSender = String(senderId || '').trim();
     if (!cleanOpId || !cleanSender) return false;
     if (
       Repository.isSenderDeletionActive(cleanSender) ||
-      (typeof startDeletionGen === 'number' && Repository.getSenderDeletionGeneration(cleanSender) !== startDeletionGen) ||
+      (typeof startDeletionGen === 'number' &&
+        Repository.getSenderDeletionGeneration(cleanSender) !== startDeletionGen) ||
       Repository.isBlockedByMemoryTombstone(cleanSender, eventCreatedAt)
     ) {
       return false;
@@ -6330,7 +7050,7 @@ export class Repository {
    */
   static async getUnattributedAwaitingReelsForSender(
     senderId: string,
-    limit = 5
+    limit = 5,
   ): Promise<SavedReel[]> {
     const trimmed = String(senderId || '').trim();
     if (!trimmed) return [];
@@ -6352,7 +7072,7 @@ export class Repository {
         .sort(
           (a, b) =>
             new Date(b.updated_at || b.created_at).getTime() -
-            new Date(a.updated_at || a.created_at).getTime()
+            new Date(a.updated_at || a.created_at).getTime(),
         )
         .slice(0, safeLimit);
 
@@ -6426,9 +7146,7 @@ export class Repository {
       const key = `${senderId}::${token}`;
       const existing = memoryStore.notificationTokens.get(key);
       const preservedStatus: NotificationTokenStatus =
-        existing?.status === 'USED' && existing?.token_type === 'one_time_notif'
-          ? 'USED'
-          : status;
+        existing?.status === 'USED' && existing?.token_type === 'one_time_notif' ? 'USED' : status;
       const record: SenderNotificationToken = {
         id: existing?.id || randomUUID(),
         instagram_sender_id: senderId,
@@ -6472,7 +7190,7 @@ export class Repository {
    */
   static async getActiveNotificationTokenForSender(
     senderId: string,
-    reelId?: string
+    reelId?: string,
   ): Promise<SenderNotificationToken | null> {
     const trimmed = String(senderId || '').trim();
     if (!trimmed) return null;
@@ -6583,7 +7301,7 @@ export class Repository {
   static async markNotificationTokenStatus(
     tokenId: string,
     status?: NotificationTokenStatus,
-    options?: { markUsedNow?: boolean; expectedStatus?: NotificationTokenStatus }
+    options?: { markUsedNow?: boolean; expectedStatus?: NotificationTokenStatus },
   ): Promise<void> {
     const id = String(tokenId || '').trim();
     if (!id) return;
@@ -6618,10 +7336,7 @@ export class Repository {
     if (options?.markUsedNow) {
       updatePayload.last_used_at = now;
     }
-    let query = supabase
-      .from('sender_notification_tokens')
-      .update(updatePayload)
-      .eq('id', id);
+    let query = supabase.from('sender_notification_tokens').update(updatePayload).eq('id', id);
     if (options?.expectedStatus) {
       query = query.eq('status', options.expectedStatus);
     }
