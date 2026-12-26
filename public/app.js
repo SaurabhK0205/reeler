@@ -3488,7 +3488,7 @@ function createTableRow(reel, rankNum) {
   const creatorFilterAriaText = isCreatorFiltered
     ? `Clear creator filter ${creatorFilterSubject}`
     : `Filter items by ${creatorFilterSubject}`;
-  const cleanReelUrl = sanitizeExternalHref(reel.reel_url, 'https://www.instagram.com/');
+  const cleanReelUrl = buildInstagramExternalHref(reel.reel_url);
 
   row.replaceChildren(
     el(
@@ -5347,8 +5347,8 @@ function createFeedSlide(reel, index) {
   slide.setAttribute('data-index', String(index));
   slide.inert = index !== state.currentFeedIndex;
 
-  const cleanReelUrl = sanitizeExternalHref(reel.reel_url, 'https://www.instagram.com/');
-  const cleanCreatorHref = getSafeCreatorProfileHref(reel.creator, reel.reel_url);
+  const cleanReelUrl = buildInstagramExternalHref(reel.reel_url);
+  const cleanCreatorHref = buildInstagramExternalHref(getSafeCreatorProfileHref(reel.creator, reel.reel_url));
   const creatorLinkTitleText = creatorInfo.hasPublicHandle
     ? `Open ${creatorInfo.displayText}'s profile on Instagram`
     : (creatorInfo.isAttributedName
@@ -6296,6 +6296,29 @@ function sanitizeExternalHref(rawUrl, fallback = 'https://www.instagram.com/') {
   } catch (_) {
     return fallback;
   }
+}
+
+/**
+ * Converts Instagram web URLs into Android intent:// URIs when inside Instagram's Android
+ * in-app browser so tapping "Open on Instagram" opens the native app instead of a web login loop.
+ * @param {string} rawUrl
+ * @param {string} [fallback='https://www.instagram.com/']
+ * @returns {string}
+ */
+function buildInstagramExternalHref(rawUrl, fallback = 'https://www.instagram.com/') {
+  const cleanUrl = sanitizeExternalHref(rawUrl, fallback);
+  try {
+    const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+    if (/Instagram/i.test(ua) && /Android/i.test(ua)) {
+      const parsed = new URL(cleanUrl);
+      if (parsed.hostname === 'instagram.com' || parsed.hostname.endsWith('.instagram.com')) {
+        return `intent://${parsed.host}${parsed.pathname}${parsed.search}#Intent;package=com.instagram.android;scheme=https;S.browser_fallback_url=${encodeURIComponent(cleanUrl)};end`;
+      }
+    }
+  } catch (_) {
+    // Fall back to sanitized https URL
+  }
+  return cleanUrl;
 }
 
 /**

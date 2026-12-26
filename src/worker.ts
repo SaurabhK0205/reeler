@@ -59,55 +59,85 @@ function isDynamicBackendPath(pathname: string): boolean {
   );
 }
 
+function createSafeWaitUntil(ctx: WorkerExecutionContext): (promise: Promise<unknown>) => void {
+  return (promise: Promise<unknown>) => {
+    ctx.waitUntil(
+      Promise.resolve(promise).catch((err: unknown) => {
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            component: 'cloudflare_worker',
+            event: 'wait_until_unhandled_rejection',
+            errorMessage: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }),
+    );
+  };
+}
+
 export default {
   async fetch(
     request: Request,
     env: ReelerWorkerEnv,
     ctx: WorkerExecutionContext,
   ): Promise<Response> {
-    syncWorkerEnvToProcess(env);
-    const url = new URL(request.url);
+    try {
+      syncWorkerEnvToProcess(env);
+      const url = new URL(request.url);
+      const safeWaitUntil = createSafeWaitUntil(ctx);
 
-    if (isDynamicBackendPath(url.pathname)) {
-      const handler = getNodeHandler();
-      return runWithWorkerWaitUntil(
-        (promise) => ctx.waitUntil(promise),
-        () => handler.fetch(request, env, ctx),
-      );
-    }
-
-    if (url.pathname === '/favicon.ico') {
-      if (request.method !== 'GET' && request.method !== 'HEAD') {
-        return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+      if (isDynamicBackendPath(url.pathname)) {
+        const handler = getNodeHandler();
+        return await runWithWorkerWaitUntil(safeWaitUntil, () => handler.fetch(request, env, ctx));
       }
-      return new Response(null, { status: 204 });
-    }
 
-    // Only allow GET/HEAD for static assets, compliance pages, and SPA fallback
-    if (request.method !== 'GET' && request.method !== 'HEAD') {
-      return new Response(JSON.stringify({ error: 'Method Not Allowed' }), {
-        status: 405,
-        headers: { Allow: 'GET, HEAD', 'Content-Type': 'application/json' },
+      if (url.pathname === '/favicon.ico') {
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+        }
+        return new Response(null, { status: 204 });
+      }
+
+      // Only allow GET/HEAD for static assets, compliance pages, and SPA fallback
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        return new Response(JSON.stringify({ error: 'Method Not Allowed' }), {
+          status: 405,
+          headers: { Allow: 'GET, HEAD', 'Content-Type': 'application/json' },
+        });
+      }
+
+      // Serve static assets & clean compliance page aliases from Workers Static Assets CDN
+      if (
+        url.pathname === '/privacy' ||
+        url.pathname === '/terms' ||
+        url.pathname === '/data-deletion'
+      ) {
+        const assetUrl = new URL(`${url.pathname}.html`, url.origin);
+        return await env.ASSETS.fetch(new Request(assetUrl.toString(), request));
+      }
+
+      const assetRes = await env.ASSETS.fetch(request);
+      if (assetRes.status === 404 && !url.pathname.includes('.')) {
+        // SPA fallback to index.html for extensionless GET/HEAD frontend routes
+        const indexUrl = new URL('/index.html', url.origin);
+        return await env.ASSETS.fetch(new Request(indexUrl.toString(), request));
+      }
+      return assetRes;
+    } catch (err: unknown) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          component: 'cloudflare_worker',
+          event: 'worker_fetch_unhandled_error',
+          errorMessage: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      return new Response(JSON.stringify({ error: 'Internal Server Error' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
       });
     }
-
-    // Serve static assets & clean compliance page aliases from Workers Static Assets CDN
-    if (
-      url.pathname === '/privacy' ||
-      url.pathname === '/terms' ||
-      url.pathname === '/data-deletion'
-    ) {
-      const assetUrl = new URL(`${url.pathname}.html`, url.origin);
-      return env.ASSETS.fetch(new Request(assetUrl.toString(), request));
-    }
-
-    const assetRes = await env.ASSETS.fetch(request);
-    if (assetRes.status === 404 && !url.pathname.includes('.')) {
-      // SPA fallback to index.html for extensionless GET/HEAD frontend routes
-      const indexUrl = new URL('/index.html', url.origin);
-      return env.ASSETS.fetch(new Request(indexUrl.toString(), request));
-    }
-    return assetRes;
   },
 
   async scheduled(
@@ -199,6 +229,7 @@ export default {
       }
     };
 
-    ctx.waitUntil(runWithWorkerWaitUntil((promise) => ctx.waitUntil(promise), runScheduledTick));
+    const safeWaitUntil = createSafeWaitUntil(ctx);
+    safeWaitUntil(runWithWorkerWaitUntil(safeWaitUntil, runScheduledTick));
   },
 };
