@@ -709,7 +709,7 @@ tabKeyBtn?.addEventListener('click', () => switchVaultGateTab('key'));
  */
 function showVaultGateScreen(errorMessage, options = {}) {
   if (!vaultGateScreen) return;
-  const preserveWorkspace = Boolean(options.preserveWorkspace ?? (isSwitchingVault && Boolean(getVaultAccessKey())));
+  const preserveWorkspace = Boolean(options.preserveWorkspace ?? (isSwitchingVault && isVaultAuthenticated()));
   if (!preserveWorkspace) {
     isSwitchingVault = false;
   }
@@ -2347,7 +2347,7 @@ async function init() {
   applyViewMode(state.viewMode, false, !hasUrlView);
   renderActiveFilterChips();
   setupEventListeners();
-  if (pinLocked) {
+  if (pinLocked || urlKeyExchangeError) {
     return;
   }
   renderInitialSkeletons();

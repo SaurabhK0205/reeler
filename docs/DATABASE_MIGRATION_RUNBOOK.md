@@ -88,7 +88,7 @@ Expected:
 SELECT
   p.proname AS function_name,
   pg_get_function_identity_arguments(p.oid) AS identity_args,
-  has_function_privilege('PUBLIC', p.oid, 'EXECUTE') AS public_exec,
+  has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec,
   CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon')
        THEN has_function_privilege('anon', p.oid, 'EXECUTE') END AS anon_exec,
   CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated')

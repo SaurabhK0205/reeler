@@ -86,7 +86,16 @@ function validateTrustProxy(raw: string | undefined): void {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  if (parts.length > 0 && parts.every((p) => /^[0-9a-fA-F:.]+(\/\d{1,3})?$/.test(p))) return;
+  if (
+    parts.length > 0 &&
+    parts.every(
+      (p) =>
+        ['loopback', 'linklocal', 'uniquelocal'].includes(p.toLowerCase()) ||
+        /^[0-9a-fA-F:.]+(\/\d{1,3})?$/.test(p),
+    )
+  ) {
+    return;
+  }
   throw new Error(`[Config] Invalid TRUST_PROXY=${JSON.stringify(raw)}.`);
 }
 

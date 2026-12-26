@@ -428,6 +428,46 @@ const MAX_TRACKED_OTP_IPS = 2000;
 const otpIpAttempts = new Map<string, { count: number; resetAt: number }>();
 const pinMemoryAttempts = new Map<string, { count: number; resetAt: number }>();
 
+function expandIpv6Address(rawIp: string): string[] | null {
+  const withoutZone = rawIp.split('%')[0];
+  const halves = withoutZone.split('::');
+  if (halves.length > 2) return null;
+
+  const parseSide = (side: string): string[] | null => {
+    if (!side) return [];
+    const parts = side.split(':');
+    const out: string[] = [];
+    for (let idx = 0; idx < parts.length; idx++) {
+      const part = parts[idx];
+      if (part.includes('.') && idx === parts.length - 1) {
+        const v4 = part.split('.');
+        if (v4.length !== 4 || !v4.every((o) => /^\d{1,3}$/.test(o) && Number(o) <= 255)) {
+          return null;
+        }
+        const hi = ((Number(v4[0]) << 8) | Number(v4[1])).toString(16).padStart(4, '0');
+        const lo = ((Number(v4[2]) << 8) | Number(v4[3])).toString(16).padStart(4, '0');
+        out.push(hi, lo);
+      } else if (/^[0-9a-f]{1,4}$/i.test(part)) {
+        out.push(part.toLowerCase().padStart(4, '0'));
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+
+  const left = parseSide(halves[0]);
+  if (!left) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parseSide(halves[1]);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...Array(missing).fill('0000'), ...right];
+}
+
 /**
  * Extracts a coarse network prefix (/24 IPv4, /48 IPv6) for distributed brute-force resistance
  * without causing a global lockout across unrelated networks.
@@ -442,6 +482,10 @@ export function getClientSubnet(ip: string): string {
     return `v4:${v4Parts[0]}.${v4Parts[1]}.${v4Parts[2]}.0/24`;
   }
   if (clean.includes(':')) {
+    const expanded = expandIpv6Address(clean);
+    if (expanded) {
+      return `v6:${expanded.slice(0, 3).join(':')}::/48`;
+    }
     const v6Parts = clean.split(':').filter((p) => p.length > 0);
     return `v6:${v6Parts.slice(0, 3).join(':')}::/48`;
   }
@@ -593,39 +637,54 @@ export function otpVerifyRateLimiter(req: Request, res: Response, next: NextFunc
   }
 
   const windowSec = Math.round(OTP_RATE_LIMIT_WINDOW_MS / 1000);
-  Promise.all([
+  Promise.allSettled([
     reserveDurableBucketAttempt(`otp_verify:${ip}`, windowSec, MAX_OTP_VERIFY_ATTEMPTS),
     reserveDurableBucketAttempt(`otp_verify_subnet:${subnet}`, windowSec, MAX_OTP_SUBNET_ATTEMPTS),
-  ])
-    .then(async ([ipRes, subnetRes]) => {
-      if (!ipRes.allowed || !subnetRes.allowed) {
-        await Promise.all([
-          ipRes.attemptId
-            ? releaseOtpAttemptDurable(ipRes.attemptId).catch(() => {})
-            : Promise.resolve(),
-          subnetRes.attemptId
-            ? releaseOtpAttemptDurable(subnetRes.attemptId).catch(() => {})
-            : Promise.resolve(),
-        ]);
-        const retryAfterSec = Math.max(ipRes.retryAfterSec, subnetRes.retryAfterSec, 1);
-        setResponseHeader(res, 'Retry-After', String(retryAfterSec));
-        res.status(429).json({
-          error: 'TOO_MANY_ATTEMPTS',
-          message: `Too many failed verification attempts. Please wait ${retryAfterSec} seconds before trying again.`,
-        });
-        return;
+  ]).then(async ([ipOutcome, subnetOutcome]) => {
+    if (ipOutcome.status === 'rejected' || subnetOutcome.status === 'rejected') {
+      const releaseIds: string[] = [];
+      if (ipOutcome.status === 'fulfilled' && ipOutcome.value.attemptId) {
+        releaseIds.push(ipOutcome.value.attemptId);
       }
-      if (ipRes.attemptId) req.otpRateLimitAttemptId = ipRes.attemptId;
-      if (subnetRes.attemptId) req.otpSubnetRateLimitAttemptId = subnetRes.attemptId;
-      next();
-    })
-    .catch((err) => {
+      if (subnetOutcome.status === 'fulfilled' && subnetOutcome.value.attemptId) {
+        releaseIds.push(subnetOutcome.value.attemptId);
+      }
+      await Promise.all(releaseIds.map((id) => releaseOtpAttemptDurable(id).catch(() => {})));
+      const err =
+        ipOutcome.status === 'rejected'
+          ? ipOutcome.reason
+          : (subnetOutcome as PromiseRejectedResult).reason;
       console.error('[VaultAuth] Durable OTP rate limit error:', err?.message || err);
       res.status(503).json({
         error: 'AUTH_UNAVAILABLE',
         message: 'Authentication service temporarily unavailable.',
       });
-    });
+      return;
+    }
+
+    const ipRes = ipOutcome.value;
+    const subnetRes = subnetOutcome.value;
+    if (!ipRes.allowed || !subnetRes.allowed) {
+      await Promise.all([
+        ipRes.attemptId
+          ? releaseOtpAttemptDurable(ipRes.attemptId).catch(() => {})
+          : Promise.resolve(),
+        subnetRes.attemptId
+          ? releaseOtpAttemptDurable(subnetRes.attemptId).catch(() => {})
+          : Promise.resolve(),
+      ]);
+      const retryAfterSec = Math.max(ipRes.retryAfterSec, subnetRes.retryAfterSec, 1);
+      setResponseHeader(res, 'Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: 'TOO_MANY_ATTEMPTS',
+        message: `Too many failed verification attempts. Please wait ${retryAfterSec} seconds before trying again.`,
+      });
+      return;
+    }
+    if (ipRes.attemptId) req.otpRateLimitAttemptId = ipRes.attemptId;
+    if (subnetRes.attemptId) req.otpSubnetRateLimitAttemptId = subnetRes.attemptId;
+    next();
+  });
 }
 
 /**
@@ -695,6 +754,13 @@ export function pinVerifyRateLimiter(req: Request, res: Response, next: NextFunc
       true,
     );
     if (!iRes.allowed) {
+      // Roll back the principal reservation from this rejected request
+      const pRec = pinMemoryAttempts.get(principalBucket);
+      if (pRec && pRec.count > 1) {
+        pRec.count--;
+      } else {
+        pinMemoryAttempts.delete(principalBucket);
+      }
       setResponseHeader(res, 'Retry-After', String(iRes.retryAfterSec));
       res.status(429).json({
         error: 'TOO_MANY_ATTEMPTS',
@@ -702,46 +768,62 @@ export function pinVerifyRateLimiter(req: Request, res: Response, next: NextFunc
       });
       return;
     }
+    req.pinRateLimitAttemptIds = [`mem:${ipBucket}`];
     next();
     return;
   }
 
   const windowSec = Math.round(PIN_RATE_LIMIT_WINDOW_MS / 1000);
-  Promise.all([
+  Promise.allSettled([
     reserveDurableBucketAttempt(principalBucket, windowSec, MAX_PIN_PRINCIPAL_ATTEMPTS),
     reserveDurableBucketAttempt(ipBucket, windowSec, MAX_PIN_IP_ATTEMPTS),
-  ])
-    .then(async ([pRes, iRes]) => {
-      if (!pRes.allowed || !iRes.allowed) {
-        await Promise.all([
-          pRes.attemptId
-            ? releaseOtpAttemptDurable(pRes.attemptId).catch(() => {})
-            : Promise.resolve(),
-          iRes.attemptId
-            ? releaseOtpAttemptDurable(iRes.attemptId).catch(() => {})
-            : Promise.resolve(),
-        ]);
-        const retryAfterSec = Math.max(pRes.retryAfterSec, iRes.retryAfterSec, 1);
-        setResponseHeader(res, 'Retry-After', String(retryAfterSec));
-        res.status(429).json({
-          error: 'TOO_MANY_ATTEMPTS',
-          message: `Too many failed PIN attempts. Please wait ${retryAfterSec} seconds before trying again.`,
-        });
-        return;
+  ]).then(async ([pOutcome, iOutcome]) => {
+    if (pOutcome.status === 'rejected' || iOutcome.status === 'rejected') {
+      const releaseIds: string[] = [];
+      if (pOutcome.status === 'fulfilled' && pOutcome.value.attemptId) {
+        releaseIds.push(pOutcome.value.attemptId);
       }
-      const ids: string[] = [];
-      if (pRes.attemptId) ids.push(pRes.attemptId);
-      if (iRes.attemptId) ids.push(iRes.attemptId);
-      req.pinRateLimitAttemptIds = ids;
-      next();
-    })
-    .catch((err) => {
+      if (iOutcome.status === 'fulfilled' && iOutcome.value.attemptId) {
+        releaseIds.push(iOutcome.value.attemptId);
+      }
+      await Promise.all(releaseIds.map((id) => releaseOtpAttemptDurable(id).catch(() => {})));
+      const err =
+        pOutcome.status === 'rejected'
+          ? pOutcome.reason
+          : (iOutcome as PromiseRejectedResult).reason;
       console.error('[VaultAuth] Durable PIN rate limit error:', err?.message || err);
       res.status(503).json({
         error: 'AUTH_UNAVAILABLE',
         message: 'Vault PIN verification temporarily unavailable.',
       });
-    });
+      return;
+    }
+
+    const pRes = pOutcome.value;
+    const iRes = iOutcome.value;
+    if (!pRes.allowed || !iRes.allowed) {
+      await Promise.all([
+        pRes.attemptId
+          ? releaseOtpAttemptDurable(pRes.attemptId).catch(() => {})
+          : Promise.resolve(),
+        iRes.attemptId
+          ? releaseOtpAttemptDurable(iRes.attemptId).catch(() => {})
+          : Promise.resolve(),
+      ]);
+      const retryAfterSec = Math.max(pRes.retryAfterSec, iRes.retryAfterSec, 1);
+      setResponseHeader(res, 'Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: 'TOO_MANY_ATTEMPTS',
+        message: `Too many failed PIN attempts. Please wait ${retryAfterSec} seconds before trying again.`,
+      });
+      return;
+    }
+    const ids: string[] = [];
+    if (pRes.attemptId) ids.push(pRes.attemptId);
+    if (iRes.attemptId) ids.push(iRes.attemptId);
+    req.pinRateLimitAttemptIds = ids;
+    next();
+  });
 }
 
 export async function resetPinAttemptsForSessionDurable(
@@ -750,10 +832,23 @@ export async function resetPinAttemptsForSessionDurable(
 ): Promise<void> {
   const principalKey = getPrincipalKeyForSession(session);
   pinMemoryAttempts.delete(`pin_verify:principal:${principalKey}`);
+  for (const id of attemptIds || []) {
+    if (id.startsWith('mem:')) {
+      const memKey = id.slice(4);
+      const rec = pinMemoryAttempts.get(memKey);
+      if (rec && rec.count > 1) {
+        rec.count--;
+      } else {
+        pinMemoryAttempts.delete(memKey);
+      }
+    }
+  }
   if (!isSupabaseConfigured()) return;
   const supabase = getSupabase();
   await Promise.all([
-    ...(attemptIds || []).map((id) => releaseOtpAttemptDurable(id).catch(() => {})),
+    ...(attemptIds || [])
+      .filter((id) => !id.startsWith('mem:'))
+      .map((id) => releaseOtpAttemptDurable(id).catch(() => {})),
     supabase
       .from('vault_rate_limit_attempts')
       .delete()
@@ -761,29 +856,34 @@ export async function resetPinAttemptsForSessionDurable(
   ]);
 }
 
+function incrementMemoryAttemptKey(key: string, now: number): void {
+  const record = otpIpAttempts.get(key);
+  if (record && record.resetAt > now) {
+    record.count++;
+    return;
+  }
+  if (record) {
+    otpIpAttempts.delete(key);
+  }
+  if (otpIpAttempts.size >= MAX_TRACKED_OTP_IPS) {
+    pruneExpiredOtpAttempts(now, true);
+  }
+  if (otpIpAttempts.size >= MAX_TRACKED_OTP_IPS) {
+    const oldestKey = otpIpAttempts.keys().next().value;
+    if (oldestKey !== undefined) {
+      otpIpAttempts.delete(oldestKey);
+    }
+  }
+  otpIpAttempts.set(key, { count: 1, resetAt: now + OTP_RATE_LIMIT_WINDOW_MS });
+}
+
 /**
- * Records a failed verification attempt against the client IP (durable when Supabase is configured).
+ * Records a failed verification attempt against the client IP and its subnet (durable when Supabase is configured).
  */
 export function recordOtpFailure(ip: string): void {
   const now = Date.now();
-  const record = otpIpAttempts.get(ip);
-  if (record && record.resetAt > now) {
-    record.count++;
-  } else {
-    if (record) {
-      otpIpAttempts.delete(ip);
-    }
-    if (otpIpAttempts.size >= MAX_TRACKED_OTP_IPS) {
-      pruneExpiredOtpAttempts(now, true);
-    }
-    if (otpIpAttempts.size >= MAX_TRACKED_OTP_IPS) {
-      const oldestIp = otpIpAttempts.keys().next().value;
-      if (oldestIp !== undefined) {
-        otpIpAttempts.delete(oldestIp);
-      }
-    }
-    otpIpAttempts.set(ip, { count: 1, resetAt: now + OTP_RATE_LIMIT_WINDOW_MS });
-  }
+  incrementMemoryAttemptKey(ip, now);
+  incrementMemoryAttemptKey(`subnet:${getClientSubnet(ip)}`, now);
 }
 
 export async function recordOtpFailureDurable(ip: string): Promise<void> {

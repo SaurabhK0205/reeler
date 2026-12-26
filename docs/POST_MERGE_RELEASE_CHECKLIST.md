@@ -24,13 +24,14 @@
 - [ ] **Confirm merged commit SHA:** Verify `origin/staging` (and later `origin/main`) reflects the squash/merge commit SHA.
 - [ ] **Apply & verify migrations `025` and `026`:** Follow `docs/DATABASE_MIGRATION_RUNBOOK.md` on the target Supabase instance; verify `search_reels` grants, 4-arg `delete_sender_data_atomic`, and unchanged `saved_reels` counts.
 - [ ] **Verify Worker configuration:** Confirm `ALLOW_LEGACY_VAULT_TOKENS="false"`, `ALLOW_INSECURE_WEBHOOK="false"`, `NODE_ENV`, `APP_URL`, `APP_TIMEZONE="Asia/Kolkata"`, `META_GRAPH_API_VERSION="v27.0"`, and `TRUST_PROXY="1"` in Cloudflare Workers bindings/secrets.
-- [ ] **Verify health endpoint:** Confirm `GET /health` returns HTTP `200` with expected runtime metadata.
+- [ ] **Verify health endpoint:** Confirm `GET /api/health` returns HTTP `200` with expected JSON runtime metadata.
 - [ ] **Verify authentication flows:**
   - `POST /api/auth/key/exchange` sets `HttpOnly` cookie and rejects expired/legacy keys (`401`).
   - `?key=` / `?vault_key=` URL login exchanges cleanly, strips URL params, and syncs browser timezone via `PATCH /api/user/timezone`.
   - `vault` magic link (`/vault/unlock`) and `code` 6-digit OTP (`/api/auth/otp/verify`) succeed; OTP fails closed (`503`) if rate-limit RPC is unavailable.
   - Vault PIN verification enforces durable per-principal & per-IP limits.
-- [ ] **Verify saved-reel ingestion & webhook processing:** Send a test reel DM -> confirm webhook accepts, saves reel, schedules reminder, and reminder cron delivers on schedule.
+- [ ] **Verify saved-reel ingestion & webhook processing:** Send a test reel DM -> confirm webhook accepts, saves reel, and schedules reminder.
+- [ ] **Verify staging reminder dispatch:** Since `wrangler.jsonc` `env.staging` configures `"crons": []`, explicitly test the scheduled reminder handler in staging (e.g., via `npx wrangler dev --env staging --test-scheduled` hitting `/cdn-cgi/handler/scheduled`, or a temporary staging test cron) before promoting to production.
 - [ ] **Verify batch archive import:** Upload a test Instagram `saved_posts.json` export -> confirm reels & creators import cleanly without errors.
 - [ ] **Verify creator deletion & isolation:** Trigger `delete my data` on a test account -> confirm test sender's reels + orphan creators are deleted while shared creators and unrelated users' reels remain intact.
 - [ ] **Verify logs & error rates:** Check Cloudflare Worker logs / Supabase logs for 0 unexpected `5xx` errors or `23503` failures.

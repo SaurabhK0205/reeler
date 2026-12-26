@@ -359,11 +359,11 @@ apiRouter.post(
         return;
       }
 
-      setVaultSessionCookie(res, rawKey, req);
       const pinEnabled = await hasVaultPinDurable(verification.session);
       const pinUnlocked =
         !pinEnabled || (await isVaultPinSatisfiedForRequest(req, verification.session));
 
+      setVaultSessionCookie(res, rawKey, req);
       res.json({
         success: true,
         authenticated: true,
