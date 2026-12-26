@@ -2185,14 +2185,23 @@ export class MetaInstagramBotService {
             await this.handleNotificationOptIn(senderId, event.optin, eventCreatedAt);
             continue;
           }
-          if (!event.message && !event.postback) continue;
-          const text =
-            event.message?.quick_reply?.payload ||
-            event.message?.text ||
-            event.postback?.payload ||
-            event.postback?.title ||
-            '';
-          const mid = event.message?.mid ?? event.postback?.mid;
+          const editPayload =
+            !event.message && !event.postback && event.message_edit && typeof event.message_edit.text === 'string'
+              ? event.message_edit
+              : null;
+          if (!event.message && !event.postback && !editPayload) continue;
+          const text = editPayload
+            ? editPayload.text
+            : event.message?.quick_reply?.payload ||
+              event.message?.text ||
+              event.postback?.payload ||
+              event.postback?.title ||
+              '';
+          const mid = editPayload
+            ? editPayload.mid
+              ? `${editPayload.mid}:edit:${editPayload.num_edit ?? 1}`
+              : undefined
+            : (event.message?.mid ?? event.postback?.mid);
           await this.dispatchWebhookMessage(
             senderId,
             mid,
