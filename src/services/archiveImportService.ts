@@ -1,6 +1,13 @@
-import { ArchiveImportTimeoutError, Repository, SenderDeletionBarrierError } from '../db/repository.ts';
+import {
+  ArchiveImportTimeoutError,
+  Repository,
+  SenderDeletionBarrierError,
+} from '../db/repository.ts';
 import type { Creator, SavedMediaType } from '../types.ts';
-import { formatCanonicalInstagramUrl, parseCanonicalInstagramMediaUrl } from '../utils/mediaType.ts';
+import {
+  formatCanonicalInstagramUrl,
+  parseCanonicalInstagramMediaUrl,
+} from '../utils/mediaType.ts';
 
 export interface RawSavedExportItem {
   title?: string;
@@ -47,7 +54,7 @@ export function normalizeMetaExportText(raw: string | null | undefined): string 
       } catch {
         return chunk;
       }
-    }
+    },
   );
   return fixed
     .replace(/[\u007F-\u009F]/g, '')
@@ -67,12 +74,15 @@ export class ArchiveImportService {
     input: unknown,
     senderId?: string,
     expectedDeletionGeneration?: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
   ): Promise<ArchiveImportResult> {
     if (signal?.aborted) {
-      throw signal.reason instanceof ArchiveImportTimeoutError ? signal.reason : new ArchiveImportTimeoutError();
+      throw signal.reason instanceof ArchiveImportTimeoutError
+        ? signal.reason
+        : new ArchiveImportTimeoutError();
     }
-    const scopedSenderId = typeof senderId === 'string' && senderId.trim() ? senderId.trim() : undefined;
+    const scopedSenderId =
+      typeof senderId === 'string' && senderId.trim() ? senderId.trim() : undefined;
     if (
       scopedSenderId &&
       (Repository.isSenderInRecentDeletion(scopedSenderId) ||
@@ -82,7 +92,7 @@ export class ArchiveImportService {
       throw new SenderDeletionBarrierError(scopedSenderId);
     }
     const admissionDeletionGeneration = scopedSenderId
-      ? expectedDeletionGeneration ?? Repository.getSenderDeletionGeneration(scopedSenderId)
+      ? (expectedDeletionGeneration ?? Repository.getSenderDeletionGeneration(scopedSenderId))
       : undefined;
     let data = input;
     if (typeof input === 'string') {
@@ -161,7 +171,9 @@ export class ArchiveImportService {
         promotedToSaved: 0,
         creatorsAdded: 0,
         skipped: 0,
-        errors: [`Archive exceeds the maximum supported limit of ${MAX_ARCHIVE_IMPORT_ITEMS.toLocaleString()} items per import.`],
+        errors: [
+          `Archive exceeds the maximum supported limit of ${MAX_ARCHIVE_IMPORT_ITEMS.toLocaleString()} items per import.`,
+        ],
         status: 'too_large',
       };
     }
@@ -193,7 +205,8 @@ export class ArchiveImportService {
 
       let href: string | undefined;
       let rawTimestamp: unknown = item.timestamp;
-      let caption: string | null = typeof item.caption === 'string' && item.caption.trim() ? item.caption.trim() : null;
+      let caption: string | null =
+        typeof item.caption === 'string' && item.caption.trim() ? item.caption.trim() : null;
       let creatorHandle = UNKNOWN_CREATOR_HANDLE;
       let creatorDisplayName: string | null = null;
 
@@ -211,7 +224,10 @@ export class ArchiveImportService {
         for (const lv of (item as any).label_values) {
           if (!lv || typeof lv !== 'object') continue;
           if (lv.label === 'URL') {
-            href = (typeof lv.href === 'string' && lv.href) || (typeof lv.value === 'string' && lv.value) || href;
+            href =
+              (typeof lv.href === 'string' && lv.href) ||
+              (typeof lv.value === 'string' && lv.value) ||
+              href;
           } else if (lv.label === 'Caption' && typeof lv.value === 'string' && lv.value.trim()) {
             caption = lv.value.trim();
           } else if (lv.title === 'Owner' && Array.isArray(lv.dict)) {
@@ -219,12 +235,20 @@ export class ArchiveImportService {
               if (d && Array.isArray(d.dict)) {
                 for (const sub of d.dict) {
                   if (!sub || typeof sub !== 'object') continue;
-                  if (sub.label === 'Username' && typeof sub.value === 'string' && sub.value.trim()) {
+                  if (
+                    sub.label === 'Username' &&
+                    typeof sub.value === 'string' &&
+                    sub.value.trim()
+                  ) {
                     const clean = sub.value.trim().replace(/^@/, '');
                     if (INSTAGRAM_HANDLE_REGEX.test(clean)) {
                       creatorHandle = clean;
                     }
-                  } else if (sub.label === 'Name' && typeof sub.value === 'string' && sub.value.trim()) {
+                  } else if (
+                    sub.label === 'Name' &&
+                    typeof sub.value === 'string' &&
+                    sub.value.trim()
+                  ) {
                     creatorDisplayName = sub.value.trim();
                   }
                 }
@@ -237,8 +261,15 @@ export class ArchiveImportService {
         for (const sub of (item as any).dict) {
           if (sub && typeof sub === 'object') {
             if (sub.label === 'URL') {
-              href = (typeof sub.href === 'string' && sub.href) || (typeof sub.value === 'string' && sub.value) || href;
-            } else if (sub.label === 'Caption' && typeof sub.value === 'string' && sub.value.trim()) {
+              href =
+                (typeof sub.href === 'string' && sub.href) ||
+                (typeof sub.value === 'string' && sub.value) ||
+                href;
+            } else if (
+              sub.label === 'Caption' &&
+              typeof sub.value === 'string' &&
+              sub.value.trim()
+            ) {
               caption = sub.value.trim();
             }
           }
@@ -254,7 +285,11 @@ export class ArchiveImportService {
               href = mapData.href;
               rawTimestamp = mapData.timestamp ?? rawTimestamp;
             }
-            if (['author', 'owner', 'user', 'creator'].includes(normalizedKey) && typeof mapData.value === 'string' && mapData.value.trim()) {
+            if (
+              ['author', 'owner', 'user', 'creator'].includes(normalizedKey) &&
+              typeof mapData.value === 'string' &&
+              mapData.value.trim()
+            ) {
               const candidate = mapData.value.trim().replace(/^@/, '');
               if (INSTAGRAM_HANDLE_REGEX.test(candidate)) {
                 creatorHandle = candidate;
@@ -270,7 +305,11 @@ export class ArchiveImportService {
       }
 
       // 4. Creator handle fallback from item.title (legacy exports where title is creator handle)
-      if (creatorHandle === UNKNOWN_CREATOR_HANDLE && typeof item.title === 'string' && item.title.trim()) {
+      if (
+        creatorHandle === UNKNOWN_CREATOR_HANDLE &&
+        typeof item.title === 'string' &&
+        item.title.trim()
+      ) {
         const titleCandidate = item.title.trim().replace(/^@/, '');
         if (INSTAGRAM_HANDLE_REGEX.test(titleCandidate)) {
           creatorHandle = titleCandidate;
@@ -309,7 +348,9 @@ export class ArchiveImportService {
       const recordDate = savedAtIso || new Date().toISOString();
 
       const normalizedCaption = caption ? normalizeMetaExportText(caption).trim() || null : null;
-      const normalizedDisplayName = creatorDisplayName ? normalizeMetaExportText(creatorDisplayName).trim() || null : null;
+      const normalizedDisplayName = creatorDisplayName
+        ? normalizeMetaExportText(creatorDisplayName).trim() || null
+        : null;
 
       const candidate: ParsedCandidate = {
         mediaId,
@@ -333,7 +374,11 @@ export class ArchiveImportService {
         const candidateHasCreator = candidate.creatorHandle !== UNKNOWN_CREATOR_HANDLE;
         if (!existingHasCreator && candidateHasCreator) {
           candidatesByShortcode.set(shortcode, candidate);
-        } else if (existingHasCreator === candidateHasCreator && !existing.caption && candidate.caption) {
+        } else if (
+          existingHasCreator === candidateHasCreator &&
+          !existing.caption &&
+          candidate.caption
+        ) {
           candidatesByShortcode.set(shortcode, candidate);
         }
       }
@@ -347,7 +392,10 @@ export class ArchiveImportService {
     const parsedCandidates = Array.from(candidatesByShortcode.values());
 
     // Build creatorsToUpsert exclusively from deduplicated surviving candidates
-    const creatorsToUpsert = new Map<string, { instagram_user_id: string; username: string; display_name: string | null }>();
+    const creatorsToUpsert = new Map<
+      string,
+      { instagram_user_id: string; username: string; display_name: string | null }
+    >();
     creatorsToUpsert.set(UNKNOWN_CREATOR_HANDLE, {
       instagram_user_id: `creator_${UNKNOWN_CREATOR_HANDLE}`,
       username: UNKNOWN_CREATOR_HANDLE,
@@ -359,7 +407,8 @@ export class ArchiveImportService {
         // Keep user-supplied archive Owner names out of shared creator records; create placeholders for user imports
         const safeDisplayName = scopedSenderId
           ? null
-          : c.creatorDisplayName || (c.creatorHandle !== UNKNOWN_CREATOR_HANDLE ? c.creatorHandle : null);
+          : c.creatorDisplayName ||
+            (c.creatorHandle !== UNKNOWN_CREATOR_HANDLE ? c.creatorHandle : null);
         creatorsToUpsert.set(c.creatorHandle, {
           instagram_user_id: `creator_${c.creatorHandle}`,
           username: c.creatorHandle,
@@ -371,10 +420,13 @@ export class ArchiveImportService {
     if (parsedCandidates.length > 0) {
       try {
         // Batch upsert creators (preserve existing shared creator metadata for non-admin user imports)
-        const creatorMap = await Repository.upsertCreatorsBatch(Array.from(creatorsToUpsert.values()), {
-          preserveExisting: Boolean(scopedSenderId),
-          signal,
-        });
+        const creatorMap = await Repository.upsertCreatorsBatch(
+          Array.from(creatorsToUpsert.values()),
+          {
+            preserveExisting: Boolean(scopedSenderId),
+            signal,
+          },
+        );
 
         const fallbackCreator = creatorMap.get(UNKNOWN_CREATOR_HANDLE);
         if (!fallbackCreator) {
@@ -388,7 +440,7 @@ export class ArchiveImportService {
                   display_name: null,
                 },
               ],
-              { preserveExisting: true, signal }
+              { preserveExisting: true, signal },
             );
             const resolvedFallback = fallbackMap.get(UNKNOWN_CREATOR_HANDLE);
             if (resolvedFallback) {
@@ -401,7 +453,7 @@ export class ArchiveImportService {
                 username: UNKNOWN_CREATOR_HANDLE,
                 display_name: null,
               },
-              { signal }
+              { signal },
             );
             creatorMap.set(UNKNOWN_CREATOR_HANDLE, createdFallback);
           }
@@ -426,7 +478,9 @@ export class ArchiveImportService {
         }> = [];
 
         for (const c of parsedCandidates) {
-          const scopedMediaId = scopedSenderId ? `user_export:${scopedSenderId}:${c.shortcode}` : c.mediaId;
+          const scopedMediaId = scopedSenderId
+            ? `user_export:${scopedSenderId}:${c.shortcode}`
+            : c.mediaId;
           if (c.creatorHandle !== UNKNOWN_CREATOR_HANDLE) {
             const creator = creatorMap.get(c.creatorHandle);
             if (!creator?.id) {
@@ -470,18 +524,68 @@ export class ArchiveImportService {
                 instagram_sender_id: scopedSenderId || null,
               });
             } else {
-              errors.push(`Failed to resolve fallback unattributed creator for reel ${c.shortcode}`);
+              errors.push(
+                `Failed to resolve fallback unattributed creator for reel ${c.shortcode}`,
+              );
               continue;
             }
           }
         }
 
         // Batch upsert saved reels (backfilling missing saved_at on already-synced/DMed items)
+        const creatorIdToHandle = new Map<string, string>();
+        for (const [handle, creator] of creatorMap.entries()) {
+          if (creator?.id) {
+            creatorIdToHandle.set(creator.id, handle);
+          }
+        }
+
         const batchResult = await Repository.upsertSavedReelsBatch(reelsPayload, {
           ignoreDuplicates: true,
           backfillMissingSavedAt: true,
           expectedDeletionGeneration: admissionDeletionGeneration,
           signal,
+          resolveMissingCreators: async (candidateCreatorIds: string[]) => {
+            const inputsToReupsert: Array<{
+              instagram_user_id: string;
+              username: string;
+              display_name?: string | null;
+            }> = [];
+            const handleToOldId = new Map<string, string>();
+            for (const oldId of candidateCreatorIds) {
+              const handle = creatorIdToHandle.get(oldId);
+              if (!handle || handleToOldId.has(handle)) continue;
+              const input =
+                creatorsToUpsert.get(handle) ??
+                (handle === UNKNOWN_CREATOR_HANDLE
+                  ? {
+                      instagram_user_id: `creator_${UNKNOWN_CREATOR_HANDLE}`,
+                      username: UNKNOWN_CREATOR_HANDLE,
+                      display_name: null,
+                    }
+                  : null);
+              if (input) {
+                inputsToReupsert.push(input);
+                handleToOldId.set(handle, oldId);
+              }
+            }
+            const remapped = new Map<string, string>();
+            if (inputsToReupsert.length === 0) return remapped;
+            const refreshed = await Repository.upsertCreatorsBatch(inputsToReupsert, {
+              preserveExisting: Boolean(scopedSenderId),
+              signal,
+            });
+            for (const [handle, creator] of refreshed.entries()) {
+              if (!creator?.id) continue;
+              creatorMap.set(handle, creator);
+              creatorIdToHandle.set(creator.id, handle);
+              const oldId = handleToOldId.get(handle);
+              if (oldId) {
+                remapped.set(oldId, creator.id);
+              }
+            }
+            return remapped;
+          },
         });
         reelsImported = batchResult.newlyImported;
         alreadyPresent = batchResult.alreadyPresent;
@@ -494,11 +598,19 @@ export class ArchiveImportService {
           }
         }
       } catch (batchErr: any) {
-        if (batchErr instanceof SenderDeletionBarrierError || batchErr instanceof ArchiveImportTimeoutError) {
+        if (
+          batchErr instanceof SenderDeletionBarrierError ||
+          batchErr instanceof ArchiveImportTimeoutError
+        ) {
           throw batchErr;
         }
-        console.error('[ArchiveImport] Batch import error, attempting recovery:', batchErr?.message || batchErr);
-        errors.push('Failed to import archive batch due to a temporary storage error. Please try again.');
+        console.error(
+          '[ArchiveImport] Batch import error, attempting recovery:',
+          batchErr?.message || batchErr,
+        );
+        errors.push(
+          'Failed to import archive batch due to a temporary storage error. Please try again.',
+        );
       }
     }
 
@@ -510,7 +622,7 @@ export class ArchiveImportService {
         errors.push(
           totalProcessed === 0
             ? 'No items found in archive export payload.'
-            : 'No valid Instagram reel links found in export (all items skipped or non-reel links).'
+            : 'No valid Instagram reel links found in export (all items skipped or non-reel links).',
         );
       }
     } else if (errors.length > 0) {

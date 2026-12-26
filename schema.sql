@@ -850,7 +850,8 @@ $$;
 CREATE OR REPLACE FUNCTION public.delete_sender_data_atomic(
   p_sender_id TEXT,
   p_preserve_event_id UUID DEFAULT NULL,
-  p_preserve_claim_token TEXT DEFAULT NULL
+  p_preserve_claim_token TEXT DEFAULT NULL,
+  p_include_unattributed BOOLEAN DEFAULT false
 )
 RETURNS INTEGER
 LANGUAGE plpgsql
@@ -860,6 +861,7 @@ AS $$
 DECLARE
   v_deleted_reels INTEGER := 0;
   v_cutoff TIMESTAMPTZ;
+  v_affected_creator_ids UUID[];
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('webhook_op:' || p_sender_id));
   v_cutoff := clock_timestamp();
@@ -883,9 +885,34 @@ BEGIN
   DELETE FROM public.vault_magic_tokens
   WHERE sender_id = p_sender_id;
 
-  DELETE FROM public.saved_reels
-  WHERE instagram_sender_id = p_sender_id;
-  GET DIAGNOSTICS v_deleted_reels = ROW_COUNT;
+  WITH deleted_rows AS (
+    DELETE FROM public.saved_reels
+    WHERE instagram_sender_id = p_sender_id
+       OR (p_include_unattributed AND (instagram_sender_id IS NULL OR instagram_sender_id = ''))
+    RETURNING creator_id
+  )
+  SELECT
+    count(*)::INTEGER,
+    COALESCE(array_agg(DISTINCT creator_id), ARRAY[]::UUID[])
+  INTO v_deleted_reels, v_affected_creator_ids
+  FROM deleted_rows;
+
+  IF array_length(v_affected_creator_ids, 1) IS NOT NULL THEN
+    -- Lock candidate creator rows in deterministic order so any in-flight saved_reels INSERT
+    -- holding FOR KEY SHARE commits/rolls back before the cleanup snapshot is taken.
+    PERFORM 1
+    FROM public.creators c
+    WHERE c.id = ANY(v_affected_creator_ids)
+    ORDER BY c.id
+    FOR UPDATE;
+
+    -- Fresh READ COMMITTED statement snapshot sees all newly committed saved_reels rows.
+    DELETE FROM public.creators c
+    WHERE c.id = ANY(v_affected_creator_ids)
+      AND NOT EXISTS (
+        SELECT 1 FROM public.saved_reels r WHERE r.creator_id = c.id
+      );
+  END IF;
 
   DELETE FROM public.webhook_operation_checkpoints
   WHERE sender_id = p_sender_id;
@@ -1268,7 +1295,7 @@ REVOKE ALL ON FUNCTION public.record_sender_deletion_tombstone(TEXT) FROM PUBLIC
 REVOKE ALL ON FUNCTION public.begin_webhook_operation(TEXT, TEXT, TIMESTAMPTZ) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BOOLEAN, JSONB, TIMESTAMPTZ, TIMESTAMPTZ) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT, BOOLEAN) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.consume_vault_magic_token(TEXT) FROM PUBLIC;
@@ -1311,7 +1338,7 @@ BEGIN
     REVOKE ALL ON FUNCTION public.begin_webhook_operation(TEXT, TEXT, TIMESTAMPTZ) FROM anon;
     REVOKE ALL ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BOOLEAN, JSONB, TIMESTAMPTZ, TIMESTAMPTZ) FROM anon;
     REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM anon;
-    REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT) FROM anon;
+    REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT, BOOLEAN) FROM anon;
     REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM anon;
     REVOKE ALL ON FUNCTION public.set_vault_pin_atomic(TEXT, TEXT) FROM anon;
     REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM anon;
@@ -1354,7 +1381,7 @@ BEGIN
     REVOKE ALL ON FUNCTION public.begin_webhook_operation(TEXT, TEXT, TIMESTAMPTZ) FROM authenticated;
     REVOKE ALL ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BOOLEAN, JSONB, TIMESTAMPTZ, TIMESTAMPTZ) FROM authenticated;
     REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM authenticated;
-    REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT) FROM authenticated;
+    REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT, BOOLEAN) FROM authenticated;
     REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM authenticated;
     REVOKE ALL ON FUNCTION public.set_vault_pin_atomic(TEXT, TEXT) FROM authenticated;
     REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM authenticated;
@@ -1394,7 +1421,7 @@ BEGIN
     GRANT EXECUTE ON FUNCTION public.begin_webhook_operation(TEXT, TEXT, TIMESTAMPTZ) TO service_role;
     GRANT EXECUTE ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BOOLEAN, JSONB, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
     GRANT EXECUTE ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) TO service_role;
-    GRANT EXECUTE ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT, BOOLEAN) TO service_role;
     GRANT EXECUTE ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
     GRANT EXECUTE ON FUNCTION public.set_vault_pin_atomic(TEXT, TEXT) TO service_role;
     GRANT EXECUTE ON FUNCTION public.enqueue_webhook_events_batch(JSONB) TO service_role;

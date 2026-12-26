@@ -18,7 +18,15 @@ test('Compliance Pages - verify privacy.html exists and contains essential Meta 
   assert.ok(content.includes('Data Retention and Deletion'), 'Must explain data retention');
   assert.ok(content.includes('saurabhk0205@gmail.com'), 'Must provide contact email');
   assert.ok(content.includes("SAURABH'S"), 'Must state registered enterprise operator name');
-  assert.ok(content.includes('Render and Supabase'), 'Must list active infrastructure providers');
+  assert.ok(content.includes('deletion tombstones'), 'Must disclose post-deletion security tombstones');
+  assert.ok(content.includes('Cloudflare Workers'), 'Must list Cloudflare Workers production hosting');
+  assert.ok(content.includes('Supabase'), 'Must list Supabase storage');
+  assert.ok(content.includes('Render'), 'Must list Render staging infrastructure');
+  assert.ok(content.includes('Notification Tokens'), 'Must disclose notification tokens');
+  assert.ok(content.includes('Vault PIN'), 'Must disclose hashed Vault PINs');
+  assert.ok(content.includes('Client-Encrypted Private Notes'), 'Must disclose client-encrypted notes');
+  assert.ok(content.includes('deletion tombstones'), 'Must disclose post-deletion security tombstones');
+  assert.ok(!content.includes('until you mark them as completed'), 'Must not falsely claim marking watched deletes items');
   assert.ok(!content.includes('Fly.io'), 'Must not reference retired Fly.io hosting');
 });
 
@@ -42,6 +50,7 @@ test('Compliance Pages - verify data-deletion.html exists and provides clear ins
   assert.ok(content.includes('delete my data'), 'Must mention permanent deletion command');
   assert.ok(content.includes('saurabhk0205@gmail.com'), 'Must provide contact email for manual deletion');
   assert.ok(content.includes("SAURABH'S"), 'Must state registered enterprise operator name');
+  assert.ok(content.includes('deletion tombstones'), 'Must disclose post-deletion security tombstones');
 });
 
 test('Compliance Pages - verify index.html links to privacy, terms, and data-deletion', () => {

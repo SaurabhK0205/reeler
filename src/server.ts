@@ -14,7 +14,11 @@ import {
   setVaultSessionCookie,
   isVaultPinSatisfiedForRequest,
 } from './services/vaultAuthService.ts';
-import { createRateLimiter, getClientIp, securityHeadersMiddleware } from './middleware/security.ts';
+import {
+  createRateLimiter,
+  getClientIp,
+  securityHeadersMiddleware,
+} from './middleware/security.ts';
 
 // Server runtime defaults to UTC standard; user-specific timezones are dynamically resolved per session
 if (!process.env.TZ) {
@@ -82,7 +86,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   const MAX_TRACKED_IMPORT_KEYS = 1000;
   const ARCHIVE_IMPORT_EXECUTION_TIMEOUT_MS = Math.max(
     50,
-    options.archiveImportExecutionTimeoutMs ?? 120_000
+    options.archiveImportExecutionTimeoutMs ?? 120_000,
   );
   const importRateLimitWindowMs = 60 * 1000;
   const importPrincipalRequests = new Map<string, { count: number; resetAt: number }>();
@@ -114,12 +118,17 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     }
   }
 
-  function archiveUploadAdmissionGuard(req: express.Request, res: express.Response, next: express.NextFunction) {
-    const rateLimitKey = req.vaultUser?.role === 'admin'
-      ? 'admin'
-      : req.vaultUser?.senderId
-        ? `user:${req.vaultUser.senderId}`
-        : `ip:${getClientIp(req)}`;
+  function archiveUploadAdmissionGuard(
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction,
+  ) {
+    const rateLimitKey =
+      req.vaultUser?.role === 'admin'
+        ? 'admin'
+        : req.vaultUser?.senderId
+          ? `user:${req.vaultUser.senderId}`
+          : `ip:${getClientIp(req)}`;
     const now = Date.now();
     if (now - lastImportPruneAt >= importRateLimitWindowMs) {
       lastImportPruneAt = now;
@@ -131,7 +140,10 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       if (keyRecord.count >= 5) {
         const retryAfterSec = Math.max(1, Math.ceil((keyRecord.resetAt - now) / 1000));
         res.setHeader('Retry-After', String(retryAfterSec));
-        res.status(429).json({ success: false, error: 'Too many import requests. Please wait a minute before retrying.' });
+        res.status(429).json({
+          success: false,
+          error: 'Too many import requests. Please wait a minute before retrying.',
+        });
         return;
       }
       keyRecord.count++;
@@ -148,14 +160,18 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
           importPrincipalRequests.delete(oldestKey);
         }
       }
-      importPrincipalRequests.set(rateLimitKey, { count: 1, resetAt: now + importRateLimitWindowMs });
+      importPrincipalRequests.set(rateLimitKey, {
+        count: 1,
+        resetAt: now + importRateLimitWindowMs,
+      });
     }
 
     if (activePrincipals.has(rateLimitKey)) {
       res.setHeader('Retry-After', '5');
       res.status(429).json({
         success: false,
-        error: 'An archive import is already in progress for your vault. Please wait for it to finish.',
+        error:
+          'An archive import is already in progress for your vault. Please wait for it to finish.',
       });
       return;
     }
@@ -173,7 +189,9 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     activeUploads++;
     // Capture sender deletion generation at upload admission (before body upload or execution queueing)
     if (req.vaultUser?.role === 'user' && req.vaultUser.senderId) {
-      (req as any).archiveAdmissionDeletionGeneration = Repository.getSenderDeletionGeneration(req.vaultUser.senderId);
+      (req as any).archiveAdmissionDeletionGeneration = Repository.getSenderDeletionGeneration(
+        req.vaultUser.senderId,
+      );
     }
     let uploadReleased = false;
     let principalReleased = false;
@@ -252,7 +270,11 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     next();
   }
 
-  function archiveExecutionScheduler(req: express.Request, res: express.Response, next: express.NextFunction) {
+  function archiveExecutionScheduler(
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction,
+  ) {
     const slotControl = (req as any)._archiveSlotControl;
     // Upload + JSON parse is complete; free the upload admission slot immediately for other vaults
     slotControl?.releaseUploadSlot?.();
@@ -302,7 +324,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   function requireArchiveJsonContentType(
     req: express.Request,
     res: express.Response,
-    next: express.NextFunction
+    next: express.NextFunction,
   ) {
     const contentType = req.headers['content-type'];
     if (!contentType || !req.is('application/json')) {
@@ -349,12 +371,16 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   app.post('/api/archive/import', ...archivePreParseHandlers);
 
   // Route-specific parser for Meta webhooks with flood guard and raw body retention for HMAC verification (1MB)
-  app.use(['/api/instagram/webhook', '/webhook'], webhookRateLimiter.middleware, express.json({
-    limit: '1mb',
-    verify: (req: any, _res, buf) => {
-      req.rawBody = buf;
-    },
-  }));
+  app.use(
+    ['/api/instagram/webhook', '/webhook'],
+    webhookRateLimiter.middleware,
+    express.json({
+      limit: '1mb',
+      verify: (req: any, _res, buf) => {
+        req.rawBody = buf;
+      },
+    }),
+  );
 
   // Default bounded JSON parser for general endpoints (1MB)
   app.use(express.json({ limit: '1mb' }));
@@ -411,7 +437,11 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     res.setHeader('Cache-Control', 'no-store');
     const rawToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
     if (!rawToken) {
-      res.status(400).send('Missing magic link token. Message "vault" to @er_reel_er on Instagram for a fresh link.');
+      res
+        .status(400)
+        .send(
+          'Missing magic link token. Message "vault" to @er_reel_er on Instagram for a fresh link.',
+        );
       return;
     }
     res.status(200).type('html').send(renderUnlockHtml(rawToken));
@@ -425,7 +455,11 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       res.setHeader('Cache-Control', 'no-store');
       const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
       if (!rawToken) {
-        res.status(400).send('Missing magic link token. Message "vault" to @er_reel_er on Instagram for a fresh link.');
+        res
+          .status(400)
+          .send(
+            'Missing magic link token. Message "vault" to @er_reel_er on Instagram for a fresh link.',
+          );
         return;
       }
       try {
@@ -434,7 +468,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
           res
             .status(401)
             .send(
-              'This magic link has expired or has already been used. Message "vault" to @er_reel_er on Instagram for a fresh link.'
+              'This magic link has expired or has already been used. Message "vault" to @er_reel_er on Instagram for a fresh link.',
             );
           return;
         }
@@ -444,7 +478,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         console.error('[VaultAuth] Magic link exchange failed:', err?.message || err);
         res.status(503).send('Authentication service temporarily unavailable. Please try again.');
       }
-    }
+    },
   );
 
   // API Routes
@@ -498,20 +532,31 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     }
     if (err?.type === 'request.aborted') {
       if (!res.destroyed && !res.writableEnded) {
-        res.status(400).json({ error: 'REQUEST_ABORTED', message: 'Request was aborted before body completed.' });
+        res.status(400).json({
+          error: 'REQUEST_ABORTED',
+          message: 'Request was aborted before body completed.',
+        });
       }
       return;
     }
     if (err?.type === 'entity.too.large' || err?.status === 413) {
-      res.status(413).json({ error: 'PAYLOAD_TOO_LARGE', message: 'Request payload exceeds the maximum allowed size.' });
+      res.status(413).json({
+        error: 'PAYLOAD_TOO_LARGE',
+        message: 'Request payload exceeds the maximum allowed size.',
+      });
       return;
     }
-    if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && (err as any).status === 400)) {
+    if (
+      err?.type === 'entity.parse.failed' ||
+      (err instanceof SyntaxError && (err as any).status === 400)
+    ) {
       res.status(400).json({ error: 'INVALID_JSON', message: 'Request body must be valid JSON.' });
       return;
     }
     console.error('[Server] Unhandled request error:', err);
-    res.status(500).json({ error: 'INTERNAL_SERVER_ERROR', message: 'An unexpected error occurred.' });
+    res
+      .status(500)
+      .json({ error: 'INTERNAL_SERVER_ERROR', message: 'An unexpected error occurred.' });
   });
 
   return app;
@@ -519,17 +564,17 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
 
 const isDirectExecution = Boolean(process.argv[1] && path.resolve(process.argv[1]) === __filename);
 if (isDirectExecution) {
-  const config = loadConfig();
+  const config = loadConfig({ requireProductionDependencies: true });
   if (process.env.SUPABASE_URL?.trim() && !process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
     console.error(
       '[Startup] FATAL: SUPABASE_URL is set without SUPABASE_SERVICE_ROLE_KEY. ' +
-        'Migration 015 revokes anon/authenticated access on creators and saved_reels; SUPABASE_SERVICE_ROLE_KEY is required.'
+        'Migration 015 revokes anon/authenticated access on creators and saved_reels; SUPABASE_SERVICE_ROLE_KEY is required.',
     );
     process.exit(1);
   }
   if (isHostedOrProductionEnvironment() && !resolveConfiguredVaultSecret()) {
     console.error(
-      '[Startup] FATAL: Production and hosted environments require a non-blank VAULT_SECRET or SUPABASE_SERVICE_ROLE_KEY to sign vault tokens.'
+      '[Startup] FATAL: Production and hosted environments require a non-blank VAULT_SECRET or SUPABASE_SERVICE_ROLE_KEY to sign vault tokens.',
     );
     process.exit(1);
   }
@@ -541,7 +586,9 @@ if (isDirectExecution) {
     console.log('================================================================');
     console.log(`Reeler (Instagram Saved Reels Tracker) running on http://localhost:${PORT}`);
     console.log('================================================================');
-    console.log(`- Database:    ${config.supabase.isConfigured ? 'Supabase (' + config.supabase.url + ')' : 'In-Memory (Development/Demo Mode)'}`);
+    console.log(
+      `- Database:    ${config.supabase.isConfigured ? 'Supabase (' + config.supabase.url + ')' : 'In-Memory (Development/Demo Mode)'}`,
+    );
     console.log(`- Reminders:   Default interval: ${config.reminders.defaultIntervalHours} hours`);
     console.log('================================================================\n');
 

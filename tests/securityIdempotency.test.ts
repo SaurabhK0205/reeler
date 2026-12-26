@@ -210,7 +210,7 @@ test('Security - vaultAuthMiddleware rejects spoofed /meta paths and requireAdmi
       assert.equal(anonRes.status, 401);
       assert.equal(parserCalled, false, 'Unauthenticated request must be rejected before body parser');
 
-      const userKey = generateUserVaultKey('non_admin_user');
+      const userKey = generateUserVaultKey('non_admin_user', Date.now());
       const userRes = await fetch(`${baseUrl}/import`, {
         method: 'POST',
         headers: { 'X-Vault-Key': userKey },
@@ -472,7 +472,7 @@ test('API Router - end-to-end idempotency on PATCH /reels/:id/status, POST /auth
   app.use('/api', apiRouter);
 
   await withServer(app, async (baseUrl) => {
-    const userKey = generateUserVaultKey('sender_idem_user');
+    const userKey = generateUserVaultKey('sender_idem_user', Date.now());
 
     // 1. PATCH /api/reels/:id/status with Idempotency-Key replays cleanly
     const patch1 = await fetch(`${baseUrl}/api/reels/${encodeURIComponent(reel.id)}/status`, {
@@ -512,7 +512,10 @@ test('API Router - end-to-end idempotency on PATCH /reels/:id/status, POST /auth
     });
     assert.equal(otp1.status, 200);
     const otpBody1 = (await otp1.json()) as any;
-    assert.equal(otpBody1.vaultKey, userKey);
+    const { verifyVaultKey } = await import('../src/services/vaultAuthService.ts');
+    const verifiedOtpKey = verifyVaultKey(otpBody1.vaultKey);
+    assert.equal(verifiedOtpKey.valid, true);
+    assert.equal(verifiedOtpKey.session?.senderId, 'sender_idem_user');
 
     const otpRetrySameKey = await fetch(`${baseUrl}/api/auth/otp/verify`, {
       method: 'POST',
@@ -525,7 +528,7 @@ test('API Router - end-to-end idempotency on PATCH /reels/:id/status, POST /auth
     assert.equal(otpRetrySameKey.status, 200);
     assert.equal(otpRetrySameKey.headers.get('idempotency-replayed'), 'true');
     assert.equal(otpRetrySameKey.headers.get('cache-control'), 'no-store', 'Replayed OTP response must preserve Cache-Control: no-store');
-    assert.equal(((await otpRetrySameKey.json()) as any).vaultKey, userKey);
+    assert.equal(((await otpRetrySameKey.json()) as any).vaultKey, otpBody1.vaultKey);
 
     // Reusing the consumed OTP WITHOUT the same Idempotency-Key is still rejected as single-use!
     const otpReuseNoKey = await fetch(`${baseUrl}/api/auth/otp/verify`, {
@@ -1508,10 +1511,10 @@ test('Archive Import - authenticated vault users import into isolated sender vau
       assert.equal(subpathBypassRes.status, 401);
       assert.equal(preParseCalls, 0, 'Subpath /api/archive/import/health must not reach archive import guard/parser');
 
-      const userAKey = generateUserVaultKey('user_import_a');
-      const userBKey = generateUserVaultKey('user_import_b');
-      const user123Key = generateUserVaultKey('123');
-      const deletingKey = generateUserVaultKey('user_import_deleting');
+      const userAKey = generateUserVaultKey('user_import_a', Date.now());
+      const userBKey = generateUserVaultKey('user_import_b', Date.now());
+      const user123Key = generateUserVaultKey('123', Date.now());
+      const deletingKey = generateUserVaultKey('user_import_deleting', Date.now());
 
       // 2. User A imports archive: promotes their DM reel + imports second item without overwriting shared creator name
       const userARes = await fetch(`${baseUrl}/api/archive/import`, {
@@ -1783,8 +1786,8 @@ test('Archive Import - authenticated vault users import into isolated sender vau
       );
 
       // 6c. Slow upload by one vault must NOT block another vault's archive import, while same vault gets 429
-      const slowUserKey = generateUserVaultKey('user_slow_upload');
-      const fastUserKey = generateUserVaultKey('user_fast_upload');
+      const slowUserKey = generateUserVaultKey('user_slow_upload', Date.now());
+      const fastUserKey = generateUserVaultKey('user_fast_upload', Date.now());
       const parsedUrl = new URL(baseUrl);
       const slowReq = http.request({
         hostname: parsedUrl.hostname,
@@ -1974,9 +1977,9 @@ test('Archive Import - rejects non-JSON media types with 415, enforces bounded e
     ],
   };
 
-  const user1Key = generateUserVaultKey('user_harden_1');
-  const user2Key = generateUserVaultKey('user_harden_2');
-  const user3Key = generateUserVaultKey('user_harden_3');
+  const user1Key = generateUserVaultKey('user_harden_1', Date.now());
+  const user2Key = generateUserVaultKey('user_harden_2', Date.now());
+  const user3Key = generateUserVaultKey('user_harden_3', Date.now());
   const origUpsertBatch = Repository.upsertSavedReelsBatch;
 
   try {
@@ -2551,4 +2554,414 @@ test('PR Review Router - splitDiffIntoChunks splits multi-file and oversized hun
   const prompt = formatChunkPrompt({ prNumber: 175, index: 1, total: chunks.length, framedDiff: framed.text });
   assert.ok(prompt.includes(`(part 1/${chunks.length})`));
   assert.ok(prompt.includes(`<${framed.tag}>`));
+});
+
+test('Config - loadConfig validates numeric bounds, TRUST_PROXY, Graph API version, production DB, and legacy IG isolation', async () => {
+  const { loadConfig } = await import('../src/config.ts');
+  const keys = [
+    'NODE_ENV',
+    'SUPABASE_URL',
+    'SUPABASE_SERVICE_ROLE_KEY',
+    'DEFAULT_REMINDER_HOURS',
+    'DM_POLLING_SECONDS',
+    'REMINDER_CHECK_SECONDS',
+    'PORT',
+    'TRUST_PROXY',
+    'META_GRAPH_API_VERSION',
+    'INSTAGRAM_SESSION_ID',
+    'INSTAGRAM_USER_ID',
+    'INSTAGRAM_CSRF_TOKEN',
+    'ALLOW_LEGACY_IG_WEB_API',
+  ];
+  const snap: Record<string, string | undefined> = {};
+  for (const k of keys) snap[k] = process.env[k];
+
+  try {
+    for (const k of keys) delete process.env[k];
+    process.env.NODE_ENV = 'development';
+    const def = loadConfig();
+    assert.equal(def.reminders.defaultIntervalHours, 10);
+    assert.equal(def.server.port, 3000);
+
+    process.env.DEFAULT_REMINDER_HOURS = '-5';
+    assert.throws(() => loadConfig(), /DEFAULT_REMINDER_HOURS/);
+    process.env.DEFAULT_REMINDER_HOURS = '10';
+
+    process.env.PORT = '99999';
+    assert.throws(() => loadConfig(), /PORT/);
+    process.env.PORT = '3000';
+
+    process.env.DM_POLLING_SECONDS = 'abc';
+    assert.throws(() => loadConfig(), /DM_POLLING_SECONDS/);
+    process.env.DM_POLLING_SECONDS = '15';
+
+    process.env.TRUST_PROXY = 'invalid-proxy-mode';
+    assert.throws(() => loadConfig(), /TRUST_PROXY/);
+    process.env.TRUST_PROXY = '1';
+
+    process.env.META_GRAPH_API_VERSION = 'bad';
+    assert.throws(() => loadConfig(), /META_GRAPH_API_VERSION/);
+    process.env.META_GRAPH_API_VERSION = 'v27.0';
+
+    // Production must fail closed without Supabase credentials
+    process.env.NODE_ENV = 'production';
+    assert.throws(
+      () => loadConfig({ requireProductionDependencies: true }),
+      /SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required/
+    );
+
+    process.env.SUPABASE_URL = 'https://example.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'service_role_test';
+    process.env.INSTAGRAM_SESSION_ID = 'sess';
+    process.env.INSTAGRAM_USER_ID = 'uid';
+    process.env.INSTAGRAM_CSRF_TOKEN = 'csrf';
+    const prodCfg = loadConfig();
+    assert.equal(prodCfg.instagram.isConfigured, false, 'Legacy IG web API must be disabled in production by default');
+  } finally {
+    for (const k of keys) {
+      if (snap[k] === undefined) delete process.env[k];
+      else process.env[k] = snap[k];
+    }
+  }
+});
+
+test('Repository.upsertSavedReel uses currentCreatorId across unchanged, changed, omitted, null, and 23503 FK retry updates', async () => {
+  const origSupaUrl = process.env.SUPABASE_URL;
+  const origSupaKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const origFetch = globalThis.fetch;
+
+  process.env.SUPABASE_URL = 'https://mock-upsert-reel.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock_service_role_key';
+
+  try {
+    const scenarios = [
+      {
+        name: 'creator unchanged',
+        inputCreatorId: 'creator-a',
+        existingCreatorId: 'creator-a',
+        simulateInsert23503Once: false,
+        resolvedCreatorId: 'creator-a',
+        expectedUpdatedCreatorId: 'creator-a',
+      },
+      {
+        name: 'creator changed',
+        inputCreatorId: 'creator-b',
+        existingCreatorId: 'creator-a',
+        simulateInsert23503Once: false,
+        resolvedCreatorId: 'creator-b',
+        expectedUpdatedCreatorId: 'creator-b',
+      },
+      {
+        name: 'creator omitted/empty preserves existing creator_id',
+        inputCreatorId: '',
+        existingCreatorId: 'creator-existing',
+        simulateInsert23503Once: false,
+        resolvedCreatorId: '',
+        expectedUpdatedCreatorId: 'creator-existing',
+      },
+      {
+        name: 'creator null-like preserves existing creator_id',
+        inputCreatorId: null as unknown as string,
+        existingCreatorId: 'creator-existing-2',
+        simulateInsert23503Once: false,
+        resolvedCreatorId: null as unknown as string,
+        expectedUpdatedCreatorId: 'creator-existing-2',
+      },
+      {
+        name: '23503 retry refreshes currentCreatorId and updatePayload uses refreshed ID instead of stale data.creator_id',
+        inputCreatorId: 'creator-stale',
+        existingCreatorId: 'creator-old',
+        simulateInsert23503Once: true,
+        resolvedCreatorId: 'creator-refreshed',
+        expectedUpdatedCreatorId: 'creator-refreshed',
+      },
+    ];
+
+    for (const sc of scenarios) {
+      let insertCalls = 0;
+      let capturedPatchBody: any = null;
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method || 'GET').toUpperCase();
+
+        if (url.includes('/rest/v1/saved_reels') && method === 'POST') {
+          insertCalls++;
+          if (sc.simulateInsert23503Once && insertCalls === 1) {
+            return new Response(
+              JSON.stringify({
+                code: '23503',
+                message: 'insert or update on table "saved_reels" violates foreign key constraint "saved_reels_creator_id_fkey"',
+                details: 'Key (creator_id)=(creator-stale) is not present in table "creators".',
+              }),
+              { status: 409, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          // Return conflict-ignored empty array so upsertSavedReel proceeds to fetchExisting -> PATCH updatePayload
+          return new Response(JSON.stringify([]), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (url.includes('/rest/v1/saved_reels') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              id: 'reel-row-1',
+              instagram_media_id: 'ig_media_update_test',
+              shortcode: 'UpdTest1',
+              reel_url: 'https://instagram.com/reel/UpdTest1/',
+              media_type: 'reel',
+              creator_id: sc.existingCreatorId,
+              caption: 'existing caption',
+              thumbnail_url: 'https://cdn.example/thumb.jpg',
+              taken_at: '2026-01-01T00:00:00.000Z',
+              saved_at: null,
+              first_detected_at: '2026-01-01T00:00:00.000Z',
+              save_order_rank: 1,
+              watch_status: 'unwatched',
+              duration_seconds: 12,
+              reminder_interval_hours: 10,
+              reminder_interval_seconds: 36000,
+              next_reminder_at: null,
+              awaiting_reminder_choice_until: null,
+              is_saved_on_instagram: true,
+              instagram_sender_id: 'sender_upd_1',
+              creator: {
+                id: sc.existingCreatorId,
+                instagram_user_id: 'ig_u',
+                username: 'creator_handle',
+                display_name: 'Existing Creator',
+                profile_picture_url: null,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url.includes('/rest/v1/saved_reels') && method === 'PATCH') {
+          capturedPatchBody = JSON.parse(String(init?.body || '{}'));
+          return new Response(
+            JSON.stringify({
+              id: 'reel-row-1',
+              instagram_media_id: 'ig_media_update_test',
+              shortcode: 'UpdTest1',
+              reel_url: 'https://instagram.com/reel/UpdTest1/',
+              media_type: 'reel',
+              creator_id: capturedPatchBody.creator_id,
+              caption: capturedPatchBody.caption,
+              thumbnail_url: capturedPatchBody.thumbnail_url,
+              watch_status: 'unwatched',
+              instagram_sender_id: 'sender_upd_1',
+              creator: {
+                id: capturedPatchBody.creator_id,
+                instagram_user_id: 'ig_u',
+                username: 'creator_handle',
+                display_name: 'Existing Creator',
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as typeof fetch;
+
+      const updated = await Repository.upsertSavedReel(
+        {
+          instagram_media_id: 'ig_media_update_test',
+          shortcode: 'UpdTest1',
+          reel_url: 'https://instagram.com/reel/UpdTest1/',
+          creator_id: sc.inputCreatorId,
+          caption: null,
+          thumbnail_url: null,
+          taken_at: '2026-01-01T00:00:00.000Z',
+          first_detected_at: '2026-01-01T00:00:00.000Z',
+          save_order_rank: 1,
+          instagram_sender_id: 'sender_upd_1',
+        },
+        {
+          resolveCreator: async () => sc.resolvedCreatorId,
+        },
+      );
+
+      assert.ok(capturedPatchBody, `${sc.name}: expected PATCH updatePayload`);
+      assert.equal(
+        capturedPatchBody.creator_id,
+        sc.expectedUpdatedCreatorId,
+        `${sc.name}: updatePayload.creator_id mismatch`,
+      );
+      assert.equal(updated?.creator_id, sc.expectedUpdatedCreatorId);
+      assert.equal(updated?.caption, 'existing caption', 'Existing metadata must be preserved');
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origSupaUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = origSupaUrl;
+    if (origSupaKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = origSupaKey;
+  }
+});
+
+test('Repository.upsertSavedReelsBatch retries only creator 23503 FK errors up to bound and never retries unrelated errors', async () => {
+  const origSupaUrl = process.env.SUPABASE_URL;
+  const origSupaKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const origFetch = globalThis.fetch;
+
+  process.env.SUPABASE_URL = 'https://mock-batch-fk.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock_service_role_key';
+
+  try {
+    // 1. Creator 23503 FK violation on first chunk attempt -> resolveMissingCreators remaps -> second attempt succeeds
+    let resolveCalls = 0;
+    let postCalls = 0;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method || 'GET').toUpperCase();
+      if (method === 'GET') {
+        return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      postCalls++;
+      const rows = JSON.parse(String(init?.body || '[]'));
+      if (postCalls === 1) {
+        return new Response(
+          JSON.stringify({
+            code: '23503',
+            message: 'insert or update on table "saved_reels" violates foreign key constraint "saved_reels_creator_id_fkey"',
+            details: 'Key (creator_id)=(old-c1) is not present in table "creators".',
+          }),
+          { status: 409, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      assert.equal(rows[0].creator_id, 'new-c1', 'Remapped creator_id must be sent on retry');
+      assert.equal(rows[1].creator_id, 'shared-c2', 'Unaffected shared creator_id must be preserved');
+      return new Response(
+        JSON.stringify(rows.map((r: any, idx: number) => ({ id: `id_${idx}`, instagram_media_id: r.instagram_media_id }))),
+        { status: 201, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const okRes = await Repository.upsertSavedReelsBatch(
+      [
+        {
+          instagram_media_id: 'm1',
+          shortcode: 'S1',
+          reel_url: 'https://instagram.com/reel/S1/',
+          creator_id: 'old-c1',
+          taken_at: '2026-01-01T00:00:00.000Z',
+          first_detected_at: '2026-01-01T00:00:00.000Z',
+          save_order_rank: 1,
+          instagram_sender_id: 'batch_sender_1',
+        },
+        {
+          instagram_media_id: 'm2',
+          shortcode: 'S2',
+          reel_url: 'https://instagram.com/reel/S2/',
+          creator_id: 'shared-c2',
+          taken_at: '2026-01-01T00:00:00.000Z',
+          first_detected_at: '2026-01-01T00:00:00.000Z',
+          save_order_rank: 2,
+          instagram_sender_id: 'batch_sender_1',
+        },
+      ],
+      {
+        ignoreDuplicates: true,
+        resolveMissingCreators: async (ids) => {
+          resolveCalls++;
+          assert.ok(ids.includes('old-c1'));
+          return new Map([['old-c1', 'new-c1']]);
+        },
+      },
+    );
+    assert.equal(resolveCalls, 1);
+    assert.equal(okRes.newlyImported, 2);
+    assert.equal(okRes.failedCount, 0);
+
+    // 2. Retry exhaustion (persistent 23503) stops at MAX_CREATOR_FK_RETRIES (3) on chunk + item fallback without infinite loop
+    let exhaustedResolveCalls = 0;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method || 'GET').toUpperCase();
+      if (method === 'GET') {
+        return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(
+        JSON.stringify({
+          code: '23503',
+          message: 'insert or update on table "saved_reels" violates foreign key constraint "saved_reels_creator_id_fkey"',
+          details: 'Key (creator_id)=(gone) is not present in table "creators".',
+        }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const exhaustedRes = await Repository.upsertSavedReelsBatch(
+      [
+        {
+          instagram_media_id: 'm_ex',
+          shortcode: 'S_EX',
+          reel_url: 'https://instagram.com/reel/S_EX/',
+          creator_id: 'gone',
+          taken_at: '2026-01-01T00:00:00.000Z',
+          first_detected_at: '2026-01-01T00:00:00.000Z',
+          save_order_rank: 1,
+          instagram_sender_id: 'batch_sender_2',
+        },
+      ],
+      {
+        ignoreDuplicates: true,
+        resolveMissingCreators: async () => {
+          exhaustedResolveCalls++;
+          return new Map();
+        },
+      },
+    );
+    assert.equal(exhaustedResolveCalls, 6, 'Bounded 3 retries on chunk + 3 retries on item fallback');
+    assert.equal(exhaustedRes.failedCount, 1);
+    assert.deepEqual(exhaustedRes.failedShortcodes, ['S_EX']);
+
+    // 3. Unrelated DB error (e.g. 22P02 invalid input syntax) must NOT trigger resolveMissingCreators
+    let unrelatedResolveCalls = 0;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method || 'GET').toUpperCase();
+      if (method === 'GET') {
+        return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(
+        JSON.stringify({
+          code: '22P02',
+          message: 'invalid input syntax for type uuid',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const unrelatedRes = await Repository.upsertSavedReelsBatch(
+      [
+        {
+          instagram_media_id: 'm_bad',
+          shortcode: 'S_BAD',
+          reel_url: 'https://instagram.com/reel/S_BAD/',
+          creator_id: 'bad',
+          taken_at: '2026-01-01T00:00:00.000Z',
+          first_detected_at: '2026-01-01T00:00:00.000Z',
+          save_order_rank: 1,
+          instagram_sender_id: 'batch_sender_3',
+        },
+      ],
+      {
+        ignoreDuplicates: true,
+        resolveMissingCreators: async () => {
+          unrelatedResolveCalls++;
+          return new Map();
+        },
+      },
+    );
+    assert.equal(unrelatedResolveCalls, 0);
+    assert.equal(unrelatedRes.failedCount, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origSupaUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = origSupaUrl;
+    if (origSupaKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = origSupaKey;
+  }
 });
