@@ -90,24 +90,14 @@ export function extractVerdict(text) {
 export async function fetchChangedFiles({ repo, prNumber, githubToken, baseSha, headSha }) {
   const allFiles = [];
   if (baseSha && headSha) {
-    const compareUrl = `https://api.github.com/repos/${repo}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`;
-    const res = await fetch(compareUrl, {
-      headers: {
-        Authorization: `Bearer ${githubToken}`,
-        Accept: 'application/vnd.github.v3+json',
-        'User-Agent': 'Reeler-CI',
-      },
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!res.ok) {
-      throw new Error(`Failed to fetch compare files (HTTP ${res.status})`);
-    }
-    const data = await res.json();
-    if (!Array.isArray(data?.files)) {
-      throw new Error('Malformed GitHub compare response: missing files array');
-    }
-    for (const item of data.files) {
-      if (item?.filename) allFiles.push(item.filename);
+    const diffText = await fetchPrDiff({ repo, prNumber, githubToken, baseSha, headSha });
+    const seen = new Set();
+    for (const line of diffText.split('\n')) {
+      const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      if (m && !seen.has(m[2])) {
+        seen.add(m[2]);
+        allFiles.push(m[2]);
+      }
     }
     return allFiles;
   }

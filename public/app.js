@@ -854,6 +854,7 @@ function handleSwitchVault() {
 }
 
 let isCommittingVaultSwitch = false;
+let inFlightVaultCommitPromise = null;
 
 /**
  * Cancels Switch Vault and immediately returns to the already-authenticated vault.
@@ -874,6 +875,13 @@ function cancelSwitchVault() {
  */
 async function confirmSignOutVault() {
   const options = arguments[0] || {};
+  if (inFlightVaultCommitPromise) {
+    try {
+      await inFlightVaultCommitPromise;
+    } catch (_) {
+      /* ignore commit failures before logging out */
+    }
+  }
   if (typeof closeReelsFeed === 'function') {
     closeReelsFeed();
   }
@@ -978,8 +986,11 @@ async function authenticateAndCommitKey(rawKey, opGen, signal) {
       if (opGen !== vaultAuthGeneration) return { ok: false, fatal: true };
       isCommittingVaultSwitch = true;
       if (vaultGateCancelBtn) vaultGateCancelBtn.disabled = true;
+      if (vaultGateSignoutBtn) vaultGateSignoutBtn.disabled = true;
+      const commitP = exchangeVaultKeyForCookie(rawKey, { commit: true, pin });
+      inFlightVaultCommitPromise = commitP;
       try {
-        const commitRes = await exchangeVaultKeyForCookie(rawKey, { commit: true, pin });
+        const commitRes = await commitP;
         if (commitRes.ok) {
           committed = true;
           return { ok: true, fatal: false };
@@ -990,8 +1001,10 @@ async function authenticateAndCommitKey(rawKey, opGen, signal) {
           message: commitRes.data?.message,
         };
       } finally {
+        if (inFlightVaultCommitPromise === commitP) inFlightVaultCommitPromise = null;
         isCommittingVaultSwitch = false;
         if (vaultGateCancelBtn) vaultGateCancelBtn.disabled = false;
+        if (vaultGateSignoutBtn) vaultGateSignoutBtn.disabled = false;
       }
     });
     if (opGen !== vaultAuthGeneration) return false;
@@ -1008,15 +1021,20 @@ async function authenticateAndCommitKey(rawKey, opGen, signal) {
     return true;
   }
 
-  // Phase 2: atomic server-side cookie commit (cancellation blocked during the single commit POST)
+  // Phase 2: atomic server-side cookie commit (cancellation & sign-out serialized during the single commit POST)
   isCommittingVaultSwitch = true;
   if (vaultGateCancelBtn) vaultGateCancelBtn.disabled = true;
+  if (vaultGateSignoutBtn) vaultGateSignoutBtn.disabled = true;
+  const commitP = exchangeVaultKeyForCookie(rawKey, { commit: true });
+  inFlightVaultCommitPromise = commitP;
   try {
-    const commitRes = await exchangeVaultKeyForCookie(rawKey, { commit: true });
-    if (!commitRes.ok) return false;
+    const commitRes = await commitP;
+    if (opGen !== vaultAuthGeneration || !commitRes.ok) return false;
   } finally {
+    if (inFlightVaultCommitPromise === commitP) inFlightVaultCommitPromise = null;
     isCommittingVaultSwitch = false;
     if (vaultGateCancelBtn) vaultGateCancelBtn.disabled = false;
+    if (vaultGateSignoutBtn) vaultGateSignoutBtn.disabled = false;
   }
   await commitAuthenticatedVaultKey('__httponly_cookie__');
   return true;
@@ -1049,7 +1067,7 @@ if (vaultOtpForm) {
           'Content-Type': 'application/json',
           'Idempotency-Key': idempotencyKey,
         },
-        body: JSON.stringify({ code: entered }),
+        body: JSON.stringify({ code: entered, commit: false }),
       });
       if (opGen !== vaultAuthGeneration) return;
       const data = await res.json().catch(() => null);

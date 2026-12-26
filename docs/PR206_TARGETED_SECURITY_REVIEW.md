@@ -24,7 +24,7 @@
 - **`src/api/router.ts` & `src/services/vaultAuthService.ts`:**
   - `POST /api/auth/key/exchange` now supports `{ key, commit?: boolean, pin?: string }`.
   - Phase 1 (`commit: false`): validates the key and reports `{ pendingCommit: true, pinEnabled, pinUnlocked }` **without touching any cookie**.
-  - Phase 2 (`commit: true`, optional `pin`): if `pinEnabled && !pinUnlocked`, runs `pinVerifyRateLimiter` + `verifyVaultPinDurable` atomically *before* setting `reeler_vault_session` and `reeler_pin_verified`. Invalid/rate-limited PINs never replace the existing cookie.
+  - Phase 2 (`commit: true`, optional `pin`): if `pinEnabled && !pinUnlocked` and `pin` is supplied, runs `pinVerifyRateLimiter` + `verifyVaultPinDurable` atomically *before* setting `reeler_vault_session` and `reeler_pin_verified` (invalid or rate-limited `pin` attempts never replace the existing cookie). Note: calling `{ commit: true }` without `pin` on a PIN-enabled vault sets the session cookie while leaving the session PIN-locked; the UI switch flow (`authenticateAndCommitKey`) always runs `commit: false` first and collects `pin` before calling `commit: true`.
   - `setVaultSessionCookie(..., { clearPinCookie: !pinEnabled || !pinUnlocked })` clears any stale `reeler_pin_verified` cookie when switching to a non-PIN vault.
 - **`public/app.js`:**
   - Added `authenticateAndCommitKey(rawKey, opGen, signal)` used by **both** `vaultKeyForm` and `vaultOtpForm`: runs Phase 1 (`commit: false`), collects PIN if needed via `promptAndVerifyVaultPin(verifyFn)`, and disables `vaultGateCancelBtn` (`isCommittingVaultSwitch = true`) during the single atomic Phase 2 (`commit: true`) POST.

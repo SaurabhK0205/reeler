@@ -826,12 +826,7 @@ export function pinVerifyRateLimiter(req: Request, res: Response, next: NextFunc
   });
 }
 
-export async function resetPinAttemptsForSessionDurable(
-  session: VaultUserSession,
-  attemptIds?: string[],
-): Promise<void> {
-  const principalKey = getPrincipalKeyForSession(session);
-  pinMemoryAttempts.delete(`pin_verify:principal:${principalKey}`);
+export async function releasePinReservationAttempts(attemptIds?: string[]): Promise<void> {
   for (const id of attemptIds || []) {
     if (id.startsWith('mem:')) {
       const memKey = id.slice(4);
@@ -844,16 +839,26 @@ export async function resetPinAttemptsForSessionDurable(
     }
   }
   if (!isSupabaseConfigured()) return;
-  const supabase = getSupabase();
-  await Promise.all([
-    ...(attemptIds || [])
+  await Promise.all(
+    (attemptIds || [])
       .filter((id) => !id.startsWith('mem:'))
       .map((id) => releaseOtpAttemptDurable(id).catch(() => {})),
-    supabase
-      .from('vault_rate_limit_attempts')
-      .delete()
-      .eq('bucket_key', `pin_verify:principal:${principalKey}`),
-  ]);
+  );
+}
+
+export async function resetPinAttemptsForSessionDurable(
+  session: VaultUserSession,
+  attemptIds?: string[],
+): Promise<void> {
+  const principalKey = getPrincipalKeyForSession(session);
+  pinMemoryAttempts.delete(`pin_verify:principal:${principalKey}`);
+  await releasePinReservationAttempts(attemptIds);
+  if (!isSupabaseConfigured()) return;
+  const supabase = getSupabase();
+  await supabase
+    .from('vault_rate_limit_attempts')
+    .delete()
+    .eq('bucket_key', `pin_verify:principal:${principalKey}`);
 }
 
 function incrementMemoryAttemptKey(key: string, now: number): void {

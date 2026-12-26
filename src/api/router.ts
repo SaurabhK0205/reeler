@@ -36,6 +36,7 @@ import {
   verifyVaultPinDurable,
   removeVaultPinDurable,
   pinVerifyRateLimiter,
+  releasePinReservationAttempts,
   resetPinAttemptsForSessionDurable,
   checkOtpCodeGuessAllowed,
   generatePinVerifiedToken,
@@ -381,9 +382,13 @@ apiRouter.post(
 
       if (pinEnabled && !pinUnlocked && suppliedPin !== undefined) {
         req.vaultUser = verification.session;
+        let responseClosedBeforeAdmission = false;
         const rateLimitPassed = await new Promise<boolean>((resolve) => {
           let settled = false;
-          const onResponseEnd = () => settle(false);
+          const onResponseEnd = () => {
+            responseClosedBeforeAdmission = true;
+            settle(false);
+          };
           const settle = (passed: boolean) => {
             if (settled) return;
             settled = true;
@@ -393,11 +398,16 @@ apiRouter.post(
           };
           res.once('finish', onResponseEnd);
           res.once('close', onResponseEnd);
-          pinVerifyRateLimiter(req, res, () => {
-            settle(!res.headersSent && !res.writableEnded);
+          pinVerifyRateLimiter(req, res, (err?: unknown) => {
+            if (err || responseClosedBeforeAdmission || res.headersSent || res.writableEnded) {
+              void releasePinReservationAttempts(req.pinRateLimitAttemptIds).catch(() => {});
+              settle(false);
+              return;
+            }
+            settle(true);
           });
           if (res.writableEnded) {
-            settle(false);
+            onResponseEnd();
           }
         });
         if (!rateLimitPassed || res.headersSent) {
@@ -426,6 +436,7 @@ apiRouter.post(
         pinUnlocked,
       });
     } catch (err: any) {
+      await releasePinReservationAttempts(req.pinRateLimitAttemptIds).catch(() => {});
       console.error('[VaultAuth] Key exchange failed:', err?.message || err);
       res.status(503).json({
         error: 'AUTH_UNAVAILABLE',
@@ -464,7 +475,9 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, re
     }
 
     resetOtpAttempts(ip);
-    setVaultSessionCookie(res, syncVerification.vaultKey, req);
+    if (req.body?.commit !== false) {
+      setVaultSessionCookie(res, syncVerification.vaultKey, req);
+    }
     res.json({
       success: true,
       vaultKey: syncVerification.vaultKey,
@@ -552,7 +565,9 @@ apiRouter.post('/auth/otp/verify', otpVerifyRateLimiter, async (req: Request, re
   } catch (err: any) {
     console.error('[Auth] Failed to release rate-limit attempt reservation:', err?.message || err);
   }
-  setVaultSessionCookie(res, verification.vaultKey, req);
+  if (req.body?.commit !== false) {
+    setVaultSessionCookie(res, verification.vaultKey, req);
+  }
   res.json({
     success: true,
     vaultKey: verification.vaultKey,
@@ -585,6 +600,7 @@ apiRouter.post(
       setVaultPinVerifiedCookie(res, generatePinVerifiedToken(req.vaultUser), req);
       res.json({ success: true, pinEnabled: true, pinUnlocked: true });
     } catch (err: any) {
+      await releasePinReservationAttempts(req.pinRateLimitAttemptIds).catch(() => {});
       console.error('[VaultAuth] Failed to set Vault PIN:', err?.message || err);
       res.status(503).json({
         error: 'AUTH_UNAVAILABLE',
@@ -617,6 +633,7 @@ apiRouter.post(
       setVaultPinVerifiedCookie(res, generatePinVerifiedToken(req.vaultUser), req);
       res.json({ success: true, pinEnabled: true, pinUnlocked: true });
     } catch (err: any) {
+      await releasePinReservationAttempts(req.pinRateLimitAttemptIds).catch(() => {});
       console.error('[VaultAuth] Failed to verify Vault PIN:', err?.message || err);
       res.status(503).json({
         error: 'AUTH_UNAVAILABLE',
@@ -648,6 +665,7 @@ apiRouter.post(
       );
       res.json({ success: true, pinEnabled: false, pinUnlocked: true });
     } catch (err: any) {
+      await releasePinReservationAttempts(req.pinRateLimitAttemptIds).catch(() => {});
       console.error('[VaultAuth] Failed to remove Vault PIN:', err?.message || err);
       res.status(503).json({
         error: 'AUTH_UNAVAILABLE',

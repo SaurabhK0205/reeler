@@ -2323,3 +2323,44 @@ test('POST /api/auth/key/exchange async pinVerifyRateLimiter handles mocked Supa
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('POST /api/auth/otp/verify with commit: false returns vaultKey without mutating existing session cookie', async () => {
+  clearOtpRateLimitsForTesting();
+  clearOtpsForTesting();
+  const expressMod = await import('express');
+  const testApp = expressMod.default();
+  testApp.set('trust proxy', true);
+  testApp.use(expressMod.default.json());
+  const { apiRouter } = await import('../src/api/router.ts');
+  testApp.use('/api', vaultAuthMiddleware, apiRouter);
+
+  const server = testApp.listen(0);
+  const addr = server.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+  const origSecret = process.env.VAULT_SECRET;
+  const origNodeEnv = process.env.NODE_ENV;
+  process.env.VAULT_SECRET = 'test-otp-preview-secret';
+  process.env.NODE_ENV = 'staging';
+
+  try {
+    const otpCode = createOtp({ role: 'user', senderId: 'otp_preview_user' });
+    const otpPreviewRes = await fetch(`${baseUrl}/auth/otp/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.44' },
+      body: JSON.stringify({ code: otpCode, commit: false }),
+    });
+    assert.equal(otpPreviewRes.status, 200);
+    assert.equal(otpPreviewRes.headers.get('set-cookie'), null, 'OTP commit:false must not set cookie');
+    const otpPreviewBody = (await otpPreviewRes.json()) as any;
+    assert.ok(otpPreviewBody.vaultKey);
+    assert.equal(otpPreviewBody.senderId, 'otp_preview_user');
+  } finally {
+    if (origSecret === undefined) delete process.env.VAULT_SECRET;
+    else process.env.VAULT_SECRET = origSecret;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+    clearOtpRateLimitsForTesting();
+    clearOtpsForTesting();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

@@ -32,7 +32,7 @@
   - `vault` magic link (`/vault/unlock`) and `code` 6-digit OTP (`/api/auth/otp/verify`) succeed; OTP fails closed (`503`) if rate-limit RPC is unavailable.
   - Vault PIN verification enforces durable per-principal & per-IP limits.
 - [ ] **Verify saved-reel ingestion & webhook processing:** Send a test reel DM -> confirm webhook accepts, saves reel, and schedules reminder.
-- [ ] **Verify staging reminder dispatch:** Since `wrangler.jsonc` `env.staging` configures `"crons": []`, explicitly test the scheduled reminder handler in staging (e.g., via `npx wrangler dev --env staging --test-scheduled` hitting `/cdn-cgi/handler/scheduled`, or a temporary staging test cron) before promoting to production.
+- [ ] **Verify staging reminder dispatch:** Since `wrangler.jsonc` `env.staging` configures `"crons": []`, explicitly trigger the **deployed** staging Worker's scheduled handler (e.g., via a temporary staging test cron or Cloudflare dashboard trigger against the deployed staging service, not local `wrangler dev`) before promoting to production.
 - [ ] **Verify batch archive import:** Upload a test Instagram `saved_posts.json` export -> confirm reels & creators import cleanly without errors.
 - [ ] **Verify creator deletion & isolation:** Trigger `delete my data` on a test account -> confirm test sender's reels + orphan creators are deleted while shared creators and unrelated users' reels remain intact.
 - [ ] **Verify logs & error rates:** Check Cloudflare Worker logs / Supabase logs for 0 unexpected `5xx` errors or `23503` failures.

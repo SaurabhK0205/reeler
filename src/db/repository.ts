@@ -387,6 +387,44 @@ class InMemoryStore {
     }
 
     await ensureValidCreatorId(true);
+    // Re-check duplicates after async creator validation to preserve single-row-per-media-id parity
+    let postResolveExisting: SavedReel | undefined;
+    for (const r of this.reels.values()) {
+      if (r.instagram_media_id === data.instagram_media_id) {
+        postResolveExisting = r;
+        break;
+      }
+    }
+    if (!postResolveExisting) {
+      const incomingSender = data.instagram_sender_id
+        ? String(data.instagram_sender_id).trim() || null
+        : null;
+      for (const r of this.reels.values()) {
+        const rowSender = r.instagram_sender_id
+          ? String(r.instagram_sender_id).trim() || null
+          : null;
+        if (r.shortcode === data.shortcode && rowSender === incomingSender) {
+          postResolveExisting = r;
+          break;
+        }
+      }
+    }
+    if (postResolveExisting) {
+      if (options?.ignoreDuplicates) {
+        options.onInsertResult?.(false);
+        return options.skipReturn ? null : postResolveExisting;
+      }
+      if (isConflictingActiveSenderReminder(postResolveExisting, data.instagram_sender_id)) {
+        throw new SenderReminderConflictError(data.shortcode);
+      }
+      postResolveExisting.creator_id = currentCreatorId || postResolveExisting.creator_id;
+      postResolveExisting.updated_at = new Date().toISOString();
+      options?.onInsertResult?.(false);
+      return options?.skipReturn
+        ? null
+        : { ...postResolveExisting, creator: this.creators.get(postResolveExisting.creator_id) };
+    }
+
     const resolvedMediaType = classifySavedMediaType({
       mediaType: data.media_type,
       reelUrl: data.reel_url,
@@ -420,7 +458,7 @@ class InMemoryStore {
       is_unavailable: false,
       created_at: now,
       updated_at: now,
-      creator: this.creators.get(data.creator_id),
+      creator: this.creators.get(currentCreatorId),
     };
 
     this.reels.set(newReel.id, newReel);
@@ -2200,16 +2238,22 @@ export class Repository {
 
         const MAX_CREATOR_FK_RETRIES = 3;
         const retryDelaysMs = [15, 45, 90];
-        const remapCreatorIds = (remapped: Map<string, string>, startIdx: number) => {
+        const remapCreatorIds = (
+          remapped: Map<string, string>,
+          startIdx: number,
+          sortChunk = true,
+        ) => {
           if (remapped.size === 0) return;
           for (const row of chunk) {
             const nextId = remapped.get(row.creator_id);
             if (nextId) row.creator_id = nextId;
           }
-          // Maintain ascending creator_id lock order matching 026_creator_cleanup_on_deletion.sql
-          chunk.sort((a, b) =>
-            a.creator_id < b.creator_id ? -1 : a.creator_id > b.creator_id ? 1 : 0,
-          );
+          if (sortChunk) {
+            // Maintain ascending creator_id lock order matching 026_creator_cleanup_on_deletion.sql
+            chunk.sort((a, b) =>
+              a.creator_id < b.creator_id ? -1 : a.creator_id > b.creator_id ? 1 : 0,
+            );
+          }
           for (let k = startIdx; k < reelsToInsert.length; k++) {
             const nextId = remapped.get(reelsToInsert[k].creator_id);
             if (nextId) reelsToInsert[k].creator_id = nextId;
@@ -2245,7 +2289,7 @@ export class Repository {
             assertImportNotAborted(signal);
             const candidateIds = Array.from(new Set(chunk.map((c) => c.creator_id)));
             const remapped = await options.resolveMissingCreators(candidateIds);
-            remapCreatorIds(remapped, i + CHUNK_SIZE);
+            remapCreatorIds(remapped, i + CHUNK_SIZE, true);
             continue;
           }
           break;
@@ -2255,7 +2299,7 @@ export class Repository {
           console.warn(
             `[Repository] Batch upsert chunk notice (${error.message}), falling back to item-by-item...`,
           );
-          for (const item of chunk) {
+          for (const item of [...chunk]) {
             assertNoActiveDeletion();
             assertImportNotAborted(signal);
             try {
@@ -2289,7 +2333,7 @@ export class Repository {
                   assertNoActiveDeletion();
                   assertImportNotAborted(signal);
                   const remapped = await options.resolveMissingCreators([item.creator_id]);
-                  remapCreatorIds(remapped, i + CHUNK_SIZE);
+                  remapCreatorIds(remapped, i + CHUNK_SIZE, false);
                   continue;
                 }
                 break;
