@@ -4,7 +4,7 @@
 
 Inspired by Michael De Santa's line in GTA V (*"You forget a thousand things every day, make sure this is one of 'em"*), Reeler exists because Instagram's Saved tab turns into a graveyard fast. You cannot search captions, you cannot filter by creator, and nothing reminds you to come back to a reel you actually meant to watch.
 
-Reeler pairs an Instagram DM bot (`@er_reel_er`) with a private web vault ([reeler-staging.onrender.com](https://reeler-staging.onrender.com)). Share a Reel or Post to the bot, tell it when to remind you, and browse everything you have saved in one searchable place without giving up your Instagram password.
+Reeler pairs an Instagram DM bot (`@er_reel_er`) with a private web vault ([reeler.er-reeler.workers.dev](https://reeler.er-reeler.workers.dev)). Share a Reel or Post to the bot, tell it when to remind you, and browse everything you have saved in one searchable place without giving up your Instagram password.
 
 ### Meta App Review Status
 Reeler has completed official Meta App Review for Instagram Messaging API permissions (`pages_show_list`, `pages_manage_metadata`, `pages_messaging`, `instagram_manage_messages`, `instagram_basic`) and is **Live** for public Instagram users.
@@ -32,10 +32,10 @@ Built on Meta's official Messenger API for Instagram (`graph.facebook.com/v27.0/
 | `cancel reminder` | Stops reminder alerts on your latest item while keeping it safely saved in Watch Later. |
 | `clear @[creator]` / `watched @[creator]` | Clears or marks items as watched for a specific creator. |
 | `@[creator]`, `reels by @[creator]`, `posts by @[creator]` | Searches your saved items by creator handle, with separate sections for Reels and Posts. |
-| `tz` / `tz <city or zone>` | Checks your current timezone or sets it to your local time (e.g. `tz IST`, `tz London`, `tz New York`, `tz Tokyo`, `tz +5:30`). All reminders and dates are calculated in your configured timezone. |
-| `vault` | Sends your personal, zero-login direct access link to the web vault. |
+| `tz` / `tz <city or zone>` | Checks your current timezone or sets it persistently to your local time (defaults to `Asia/Kolkata` / `IST`; e.g. `tz IST`, `tz London`, `tz New York`, `tz Tokyo`, `tz +5:30`). All reminders and dates are calculated in your configured timezone. |
+| `vault` | Sends your personal, single-use (burn-on-read) magic link to unlock the web vault in an `HttpOnly` cookie session. |
 | `code` | Generates a 6-digit one-time login code (valid for 10 minutes) to unlock your private vault on desktop or laptop browsers. |
-| `delete my data` | Permanently deletes all of your saved items, reminders, and preference records from the database. |
+| `delete my data` | Permanently deletes all of your saved items, orphaned creators, reminders, tokens, and preference records from the database. |
 | `help` | Displays the complete command reference and usage guide. |
 
 #### Human Conversational UX & Safe Mentions
@@ -47,7 +47,8 @@ Built on Meta's official Messenger API for Instagram (`graph.facebook.com/v27.0/
 ---
 
 ### 2. Private Web Vault
-- **Zero-login access**: Instant access via the `?key=...` link or 6-digit `code` sent by `@er_reel_er` in DM. Includes a **Switch Vault** button to sign out or switch accounts.
+- **Zero-login `HttpOnly` cookie sessions**: Instant access via the single-use `vault` magic link or 6-digit `code` OTP sent by `@er_reel_er` in DM, with optional Vault PIN protection and a **Switch Vault** flow to sign out or switch accounts safely.
+- **Zero-knowledge private notes & `#tags`**: Client-side AES-GCM encryption (`public/vaultCrypto.js`) lets you attach personal notes and `#tags` that are encrypted in your browser before storage.
 - **Full-text search**: Fast search across captions, shortcodes, and creator handles (backed by PostgreSQL GIN `to_tsvector` indexing).
 - **Multi-dimensional filters**: Filter by media type (`All`, `Reels`, `Posts`), source (`All`, `Saved on IG`, `Sent to Bot`), save date (`Today`, `Yesterday`, `7d`, `30d`, `3m`, `6m`, `Year`), watch status (`Unwatched`, `Watch Later`, `Watched`), and creator chips.
 - **Dual catalog views**: Seamlessly toggle between a visual poster grid and a dense, sortable list view.
@@ -58,11 +59,11 @@ Built on Meta's official Messenger API for Instagram (`graph.facebook.com/v27.0/
 
 ## Stack
 
-- **Runtime & API:** Node.js `>=24` (native `--experimental-strip-types`), TypeScript, Express 4
+- **Runtime & API:** Cloudflare Workers (`src/worker.ts`, `wrangler.jsonc`) with a 1-minute Cron Trigger (`* * * * *`) for reminders, plus Node.js `>=24` / TypeScript / Express (`src/server.ts`) for local development
 - **Frontend:** Vanilla HTML5, CSS3, and JavaScript (`public/`) with zero build step, bundler, or framework overhead
 - **Database:** PostgreSQL / Supabase with in-memory fallback for offline testing
 - **Messaging:** Meta Messenger API for Instagram with HMAC-SHA256 (`X-Hub-Signature-256`) webhook verification
-- **Hosting:** Render (Docker) with optional HTTPS metadata relay (`METADATA_PROXY_URL`) for OpenGraph lookups
+- **Hosting:** Cloudflare Workers ([reeler.er-reeler.workers.dev](https://reeler.er-reeler.workers.dev) in production; [reeler-staging.er-reeler.workers.dev](https://reeler-staging.er-reeler.workers.dev) in staging) with optional HTTPS metadata relay (`METADATA_PROXY_URL`) for OpenGraph lookups
 
 ---
 
@@ -91,7 +92,7 @@ Open `http://localhost:3000`. Once Supabase is configured in `.env`, you can run
 ### 3. Available scripts
 - `npm start`: Run the server (`src/server.ts`)
 - `npm run dev`: Run the server in watch mode (`--watch`)
-- `npm test`: Run all 7 regression test suites (24 tests covering archive import, Meta bot webhooks, adaptive player, vault auth, compliance pages, duration/timezone, and security/idempotency)
+- `npm test`: Run all 11 regression test suites (or `REQUIRE_PG_TESTS=true npm test` with `TEST_DATABASE_URL` set to run PostgreSQL concurrency & schema parity tests)
 - `npm run import`: Import an Instagram `saved_posts.json` export from the CLI
 - `npm run recover-posts`: Repair legacy `/reel/` URLs that are actually `/p/` posts
 - `npm run seed`: Populate sample data into a configured Supabase database
@@ -111,7 +112,7 @@ A complete, self-contained SQL script is maintained in [`schema.sql`](schema.sql
 > **Repository Invariant**: Whenever a new migration is created or any change is made to the database schema, `schema.sql` MUST be updated in sync so local and self-hosted environments always match the latest schema.
 
 ### Incremental Migrations
-Alternatively, apply the migrations in [`supabase/migrations/`](supabase/migrations/) sequentially (`001_initial_schema.sql` through `020_otp_history_and_deletion_tombstones.sql`).
+Alternatively, apply the migrations in [`supabase/migrations/`](supabase/migrations/) sequentially (`001_initial_schema.sql` through `026_creator_cleanup_on_deletion.sql`).
 
 ### Configure `.env`
 Copy your Project API URL and `service_role` key into `.env`:
@@ -124,12 +125,12 @@ SUPABASE_SERVICE_ROLE_KEY=your-supabase-service-role-key
 
 ## Meta Webhook & Deployment
 
-Set the following environment variables in your deployment environment (e.g. Render using [`render.yaml`](render.yaml)):
+Production runs on Cloudflare Workers (`wrangler.jsonc`, `npx wrangler deploy`, live at `https://reeler.er-reeler.workers.dev`). Set the following secrets/variables in your deployment environment:
 
 - `META_PAGE_ACCESS_TOKEN`: Page access token for the Facebook Page linked to your Instagram Professional account
 - `META_APP_SECRET`: Meta App Secret used to verify `X-Hub-Signature-256` on incoming webhooks
 - `META_WEBHOOK_VERIFY_TOKEN`: Custom verification token configured in Meta Webhooks dashboard
-- `APP_URL`: Public base URL used for vault links (falls back to `RENDER_EXTERNAL_URL`)
+- `APP_URL`: Public base URL used for vault links (configured in `wrangler.jsonc` as `https://reeler.er-reeler.workers.dev` for production and `https://reeler-staging.er-reeler.workers.dev` for staging)
 - `METADATA_PROXY_URL` / `METADATA_PROXY_TOKEN` *(optional)*: HTTPS relay (such as a Cloudflare Worker) for fetching public OpenGraph metadata when cloud IPs encounter Instagram login walls
 
 Endpoints exposed by the server:
@@ -144,7 +145,7 @@ Endpoints exposed by the server:
 Reeler enforces a multi-tier automated quality gate to guarantee senior engineering standards, protect database parity, and eliminate AI slop:
 
 ### 1. Pre-Push Local Suite
-Run `npm test` before committing. All 9 test suites must pass cleanly.
+Run `npm test` before committing. All 11 test suites must pass cleanly.
 
 ### 2. NVIDIA Nemotron 3 Ultra 550B Deep Reasoning Auditor (`.github/workflows/ai-code-review.yml`)
 - High-capacity reasoning auditor (`scripts/nemotron-pr-review.mjs`) running on same-repository, non-bot pull requests via NVIDIA's OpenAI-compatible NIM endpoint (`https://integrate.api.nvidia.com/v1`), with OpenRouter, Groq, and SambaNova fallbacks.
