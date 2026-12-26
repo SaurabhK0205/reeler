@@ -24,7 +24,6 @@ const SAMBANOVA_API_KEY = process.env.SAMBANOVA_API_KEY;
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
 const PR_NUMBER = process.env.PR_NUMBER;
 const REPO = process.env.GITHUB_REPOSITORY;
-const BASE_REF = process.env.GITHUB_BASE_REF || 'staging';
 const PR_HEAD_SHA = process.env.PR_HEAD_SHA || '';
 
 if (!NVIDIA_API_KEY && !OPENROUTER_API_KEY && !GROQ_API_KEY && !SAMBANOVA_API_KEY) {
@@ -32,15 +31,15 @@ if (!NVIDIA_API_KEY && !OPENROUTER_API_KEY && !GROQ_API_KEY && !SAMBANOVA_API_KE
   process.exit(1);
 }
 
-if (!GITHUB_TOKEN || !PR_NUMBER || !REPO) {
-  console.error('Missing required GitHub environment variables (GITHUB_TOKEN, PR_NUMBER, GITHUB_REPOSITORY).');
+if (!GITHUB_TOKEN || !PR_NUMBER || !REPO || !PR_HEAD_SHA) {
+  console.error('Missing required GitHub environment variables (GITHUB_TOKEN, PR_NUMBER, GITHUB_REPOSITORY, PR_HEAD_SHA).');
   process.exit(1);
 }
 
 const MAX_DIFF_CHARS = 75000;
 let chunks = [];
 try {
-  chunks = await fetchPrDiffChunks({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN, maxDiffChars: MAX_DIFF_CHARS });
+  chunks = await fetchPrDiffChunks({ repo: REPO, prNumber: PR_NUMBER, githubToken: GITHUB_TOKEN, maxDiffChars: MAX_DIFF_CHARS });
 } catch (err) {
   console.error('Failed to fetch PR diff:', err.message || err);
   process.exit(1);
@@ -53,7 +52,7 @@ if (chunks.length === 0) {
 
 console.log(`Auditing ${chunks.length} diff chunk(s), each within ${MAX_DIFF_CHARS} characters.`);
 
-const changedFiles = await fetchChangedFiles({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN });
+const changedFiles = await fetchChangedFiles({ repo: REPO, prNumber: PR_NUMBER, githubToken: GITHUB_TOKEN });
 const stackGuidance = buildStackSpecificGuidance(changedFiles);
 
 function buildSystemPrompt(diffTag) {
@@ -233,14 +232,15 @@ async function processChunkWorker(workerId) {
 
 await Promise.all(Array.from({ length: CONCURRENCY }, (_, workerId) => processChunkWorker(workerId)));
 
-const isCurrent = await isPrHeadCurrent({
+const isCurrentBeforePublish = await isPrHeadCurrent({
   repo: REPO,
   prNumber: PR_NUMBER,
   expectedHeadSha: PR_HEAD_SHA,
   githubToken: GITHUB_TOKEN,
 });
-if (!isCurrent) {
-  process.exit(0);
+if (!isCurrentBeforePublish) {
+  console.error(`Stale PR head detected for PR #${PR_NUMBER}; aborting fail-closed.`);
+  process.exit(1);
 }
 
 const chunkReviews = [];

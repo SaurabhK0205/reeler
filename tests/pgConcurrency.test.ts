@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
 
@@ -17,6 +17,75 @@ async function runPsql(sql: string): Promise<string> {
     { maxBuffer: 1024 * 1024 }
   );
   return stdout.trim();
+}
+
+class PsqlSession {
+  private proc: ReturnType<typeof spawn>;
+  private buffer = '';
+  private stderrBuf = '';
+  private seq = 0;
+  private waiters: Array<{ marker: string; resolve: (out: string) => void; reject: (err: Error) => void }> = [];
+  private closed = false;
+
+  constructor(dbUrl: string) {
+    this.proc = spawn('psql', [dbUrl, '-X', '-q', '-t', '-A', '-v', 'ON_ERROR_STOP=1'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.proc.stdout?.on('data', (chunk: Buffer) => {
+      this.buffer += chunk.toString('utf8');
+      this.flushWaiters();
+    });
+    this.proc.stderr?.on('data', (chunk: Buffer) => {
+      this.stderrBuf += chunk.toString('utf8');
+    });
+    this.proc.on('exit', (code) => {
+      this.closed = true;
+      for (const w of this.waiters.splice(0)) {
+        w.reject(new Error(`psql session exited (${code}): ${this.stderrBuf}`));
+      }
+    });
+  }
+
+  private flushWaiters(): void {
+    while (this.waiters.length > 0) {
+      const head = this.waiters[0];
+      const idx = this.buffer.indexOf(head.marker);
+      if (idx === -1) break;
+      const out = this.buffer.slice(0, idx).trim();
+      this.buffer = this.buffer.slice(idx + head.marker.length).replace(/^\r?\n/, '');
+      this.waiters.shift();
+      head.resolve(out);
+    }
+  }
+
+  async exec(sql: string): Promise<string> {
+    if (this.closed) throw new Error(`psql session already closed: ${this.stderrBuf}`);
+    const marker = `__PSQL_DONE_${++this.seq}__`;
+    return new Promise<string>((resolve, reject) => {
+      this.waiters.push({ marker, resolve, reject });
+      this.proc.stdin?.write(`${sql}\nSELECT '${marker}';\n`);
+    });
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.proc.stdin?.end();
+    await new Promise<void>((resolve) => this.proc.once('close', () => resolve()));
+  }
+}
+
+async function waitForQueryLockWaiter(pattern: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const cnt = Number(
+      await runPsql(
+        `SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%${pattern}%' AND pid <> pg_backend_pid();`
+      )
+    );
+    if (cnt > 0) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error(`Timed out waiting for PostgreSQL lock waiter matching "${pattern}"`);
 }
 
 test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATABASE_URL)', async (t) => {
@@ -47,6 +116,15 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
     'ON_ERROR_STOP=1',
     '-f',
     'supabase/migrations/020_otp_history_and_deletion_tombstones.sql',
+  ]);
+  await execFileAsync('psql', [
+    TEST_DB_URL,
+    '-X',
+    '-q',
+    '-v',
+    'ON_ERROR_STOP=1',
+    '-f',
+    'supabase/migrations/024_admin_delete_unattributed_reels.sql',
   ]);
 
   const tag = `pgtest_${Date.now()}`;
@@ -514,6 +592,15 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
       '-f',
       'supabase/migrations/020_otp_history_and_deletion_tombstones.sql',
     ]);
+    await execFileAsync('psql', [
+      TEST_DB_URL,
+      '-X',
+      '-q',
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-f',
+      'supabase/migrations/024_admin_delete_unattributed_reels.sql',
+    ]);
     assert.strictEqual(
       await runPsql(`SELECT has_sequence_privilege('service_role', pg_get_serial_sequence('public.webhook_events', 'seq'), 'USAGE, SELECT');`),
       't'
@@ -596,6 +683,15 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
       '-f',
       'supabase/migrations/021_vault_burn_tokens_and_pin.sql',
     ]);
+    await execFileAsync('psql', [
+      TEST_DB_URL,
+      '-X',
+      '-q',
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-f',
+      'supabase/migrations/024_admin_delete_unattributed_reels.sql',
+    ]);
     await runPsql(`SELECT public.issue_vault_magic_token('m6_tok_hash_${tag}', 'user', 'm6_pg_${tag}', 120);`);
     const [m6A, m6B] = await Promise.all([
       runPsql(`SELECT COALESCE((SELECT sender_id FROM public.consume_vault_magic_token('m6_tok_hash_${tag}')), '');`),
@@ -618,6 +714,13 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
       'ON_ERROR_STOP=1',
       '-f',
       'supabase/migrations/022_notification_tokens.sql',
+    ]);
+    await execFileAsync('psql', [
+      TEST_DB_URL,
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-f',
+      'supabase/migrations/024_admin_delete_unattributed_reels.sql',
     ]);
     await runPsql(`
       SELECT public.save_sender_notification_token('m4_pg_${tag}', 'notif_pg_${tag}', 'notification_messages', 'REMIND:1', 'DAILY', 'ACTIVE', NULL, now());
@@ -667,6 +770,362 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
     );
     const pinAfterDel = await runPsql(`SELECT public.set_vault_pin_atomic('user:m4_pg_${tag}', 'scrypt$00$00');`);
     assert.strictEqual(pinAfterDel, 'DELETED', 'set_vault_pin_atomic must reject PIN insert for deleted sender');
+
+    // Migration 024: 4-argument delete_sender_data_atomic with p_include_unattributed
+    await execFileAsync('psql', [
+      TEST_DB_URL,
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-f',
+      'supabase/migrations/024_admin_delete_unattributed_reels.sql',
+    ]);
+    const fnSigCount = Number(
+      await runPsql(`
+        SELECT count(*)
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public' AND p.proname = 'delete_sender_data_atomic';
+      `)
+    );
+    assert.strictEqual(fnSigCount, 1, 'Migration 024 must leave exactly one delete_sender_data_atomic overload');
+
+    const m24User = `m24_user_${tag}`;
+    const m24Other = `m24_other_${tag}`;
+    const m24Admin = `m24_admin_${tag}`;
+    await runPsql(`
+      INSERT INTO public.saved_reels (
+        instagram_media_id, shortcode, reel_url, media_type, creator_id,
+        taken_at, first_detected_at, save_order_rank, watch_status, instagram_sender_id
+      ) VALUES
+        ('m24_unattr_${tag}', 'M24Unattr_${tag}', 'https://instagram.com/reel/M24Unattr_${tag}/', 'reel', '${creatorId}', now(), now(), 1, 'unwatched', NULL),
+        ('m24_empty_${tag}', 'M24Empty_${tag}', 'https://instagram.com/reel/M24Empty_${tag}/', 'reel', '${creatorId}', now(), now(), 2, 'unwatched', ''),
+        ('m24_user_${tag}', 'M24User_${tag}', 'https://instagram.com/reel/M24User_${tag}/', 'reel', '${creatorId}', now(), now(), 3, 'unwatched', '${m24User}'),
+        ('m24_other_${tag}', 'M24Other_${tag}', 'https://instagram.com/reel/M24Other_${tag}/', 'reel', '${creatorId}', now(), now(), 4, 'unwatched', '${m24Other}'),
+        ('m24_admin_${tag}', 'M24Admin_${tag}', 'https://instagram.com/reel/M24Admin_${tag}/', 'reel', '${creatorId}', now(), now(), 5, 'unwatched', '${m24Admin}');
+      INSERT INTO public.webhook_events (id, event_key, object_type, sender_id, payload, status, claim_token)
+      VALUES ('66666666-6666-4666-8666-666666666666', 'm24_mismatch_${tag}', 'instagram', '${m24User}', '{"secret":"pii"}'::jsonb, 'processing', 'real_tok_${tag}');
+    `);
+
+    // 4-arg call with p_include_unattributed=false + mismatched claim token: deletes user's reel & drops mismatched event, preserves NULL/'' and other user
+    const userDelCount = Number(
+      await runPsql(
+        `SELECT public.delete_sender_data_atomic('${m24User}', '66666666-6666-4666-8666-666666666666'::uuid, 'wrong_tok_${tag}', false);`
+      )
+    );
+    assert.strictEqual(userDelCount, 1, 'Non-admin deletion must delete only m24User row');
+    assert.strictEqual(
+      Number(await runPsql(`SELECT count(*) FROM public.webhook_events WHERE id = '66666666-6666-4666-8666-666666666666'::uuid;`)),
+      0,
+      'Mismatched claim token must NOT preserve webhook event'
+    );
+    assert.strictEqual(
+      Number(await runPsql(`SELECT count(*) FROM public.saved_reels WHERE creator_id = '${creatorId}' AND (instagram_sender_id IS NULL OR instagram_sender_id = '');`)),
+      2,
+      'Non-admin deletion must preserve unattributed rows'
+    );
+
+    // 3-arg compatibility check (default p_include_unattributed=false)
+    const threeArgCount = Number(
+      await runPsql(`SELECT public.delete_sender_data_atomic('m24_no_match_${tag}', NULL, NULL);`)
+    );
+    assert.strictEqual(threeArgCount, 0);
+
+    // 4-arg admin call with p_include_unattributed=true deletes admin's row + NULL + '', preserves m24Other
+    const adminDelCount = Number(
+      await runPsql(`SELECT public.delete_sender_data_atomic('${m24Admin}', NULL, NULL, true);`)
+    );
+    assert.strictEqual(adminDelCount, 3, 'Admin deletion with include_unattributed=true must delete admin + NULL + empty rows');
+    assert.strictEqual(
+      Number(await runPsql(`SELECT count(*) FROM public.saved_reels WHERE instagram_sender_id = '${m24Other}';`)),
+      1,
+      'Admin unattributed deletion must preserve unrelated users rows'
+    );
+    assert.ok(
+      Number(await runPsql(`SELECT generation FROM public.sender_deletion_tombstones WHERE sender_id = '${m24Admin}';`)) >= 1,
+      'Admin deletion must record deletion tombstone'
+    );
+
+    // Migrations 025 & 026: search_reels lockdown & orphaned vs shared creator cleanup
+    await execFileAsync('psql', [
+      TEST_DB_URL,
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-f',
+      'supabase/migrations/025_lock_down_search_reels.sql',
+    ]);
+    await execFileAsync('psql', [
+      TEST_DB_URL,
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-f',
+      'supabase/migrations/026_creator_cleanup_on_deletion.sql',
+    ]);
+    const uniqueCreatorId = await runPsql(`
+      INSERT INTO public.creators (instagram_user_id, username)
+      VALUES ('ig_uniq_${tag}', 'uniq_creator_${tag}')
+      RETURNING id;
+    `);
+    await runPsql(`
+      INSERT INTO public.saved_reels (
+        instagram_media_id, shortcode, reel_url, media_type, creator_id,
+        taken_at, first_detected_at, save_order_rank, watch_status, instagram_sender_id
+      ) VALUES
+        ('c_uniq_${tag}', 'CUniq_${tag}', 'https://instagram.com/reel/CUniq_${tag}/', 'reel', '${uniqueCreatorId}', now(), now(), 1, 'unwatched', 'c_del_${tag}'),
+        ('c_shared_${tag}', 'CShared_${tag}', 'https://instagram.com/reel/CShared_${tag}/', 'reel', '${creatorId}', now(), now(), 2, 'unwatched', 'c_del_${tag}');
+    `);
+    await runPsql(`SELECT public.delete_sender_data_atomic('c_del_${tag}', NULL, NULL, false);`);
+    assert.strictEqual(
+      Number(await runPsql(`SELECT count(*) FROM public.creators WHERE id = '${uniqueCreatorId}';`)),
+      0,
+      'Orphaned creator unique to deleted user must be cleaned up'
+    );
+    assert.strictEqual(
+      Number(await runPsql(`SELECT count(*) FROM public.creators WHERE id = '${creatorId}';`)),
+      1,
+      'Shared creator still referenced by m24Other must be preserved'
+    );
+
+    // 18. Deterministic READ COMMITTED Creator Cleanup Concurrency Suite (Scenarios A-G)
+    // Scenario B: Creator cleanup concurrent with an uncommitted saved_reels INSERT holding FOR KEY SHARE
+    const raceCreatorId = await runPsql(`
+      INSERT INTO public.creators (instagram_user_id, username)
+      VALUES ('ig_race_${tag}', 'race_creator_${tag}')
+      RETURNING id;
+    `);
+    await runPsql(`
+      INSERT INTO public.saved_reels (
+        instagram_media_id, shortcode, reel_url, media_type, creator_id,
+        taken_at, first_detected_at, save_order_rank, watch_status, instagram_sender_id
+      ) VALUES (
+        'race_a_${tag}', 'RaceA_${tag}', 'https://instagram.com/reel/RaceA_${tag}/', 'reel', '${raceCreatorId}',
+        now(), now(), 1, 'unwatched', 'race_sender_a_${tag}'
+      );
+    `);
+
+    const sessInsert = new PsqlSession(TEST_DB_URL);
+    try {
+      await sessInsert.exec('BEGIN;');
+      // Uncommitted INSERT acquires FOR KEY SHARE on creators(raceCreatorId)
+      await sessInsert.exec(`
+        INSERT INTO public.saved_reels (
+          instagram_media_id, shortcode, reel_url, media_type, creator_id,
+          taken_at, first_detected_at, save_order_rank, watch_status, instagram_sender_id
+        ) VALUES (
+          'race_b_${tag}', 'RaceB_${tag}', 'https://instagram.com/reel/RaceB_${tag}/', 'reel', '${raceCreatorId}',
+          now(), now(), 2, 'unwatched', 'race_sender_b_${tag}'
+        );
+      `);
+
+      // Concurrent delete_sender_data_atomic('race_sender_a') must block on FOR UPDATE until sessInsert commits
+      const delPromise = runPsql(`SELECT public.delete_sender_data_atomic('race_sender_a_${tag}', NULL, NULL, false);`);
+      await waitForQueryLockWaiter(`race_sender_a_${tag}`);
+
+      // Commit User B's insertion while User A's deletion is blocked on FOR UPDATE
+      await sessInsert.exec('COMMIT;');
+      const deletedA = Number(await delPromise);
+      assert.strictEqual(deletedA, 1);
+
+      // CRITICAL INVARIANT: Fresh READ COMMITTED snapshot after FOR UPDATE sees RaceB and preserves BOTH RaceB and creator!
+      assert.strictEqual(
+        Number(await runPsql(`SELECT count(*) FROM public.saved_reels WHERE shortcode = 'RaceB_${tag}';`)),
+        1,
+        'Concurrent committed saved_reels row must NOT be cascade-deleted'
+      );
+      assert.strictEqual(
+        Number(await runPsql(`SELECT count(*) FROM public.creators WHERE id = '${raceCreatorId}';`)),
+        1,
+        'Creator referenced by newly committed saved_reels row must be preserved'
+      );
+    } finally {
+      await sessInsert.close();
+    }
+
+    // Scenario G: Rollback during cleanup preserves both saved_reels and creator
+    await runPsql(`
+      BEGIN;
+      SELECT public.delete_sender_data_atomic('race_sender_b_${tag}', NULL, NULL, false);
+      ROLLBACK;
+    `);
+    assert.strictEqual(
+      Number(await runPsql(`SELECT count(*) FROM public.saved_reels WHERE shortcode = 'RaceB_${tag}';`)),
+      1
+    );
+    assert.strictEqual(Number(await runPsql(`SELECT count(*) FROM public.creators WHERE id = '${raceCreatorId}';`)), 1);
+
+    // Scenario C & F: Cleanup deletes orphan creator while blocked INSERT hits 23503 and safely recovers via upsertCreator + retry
+    await runPsql(`
+      INSERT INTO public.saved_reels (
+        instagram_media_id, shortcode, reel_url, media_type, creator_id,
+        taken_at, first_detected_at, save_order_rank, watch_status, instagram_sender_id
+      ) VALUES (
+        'race_c_${tag}', 'RaceC_${tag}', 'https://instagram.com/reel/RaceC_${tag}/', 'reel', '${raceCreatorId}',
+        now(), now(), 3, 'unwatched', 'race_sender_c_${tag}'
+      );
+    `);
+
+    const sessDel = new PsqlSession(TEST_DB_URL);
+    const sessBlockedInsert = new PsqlSession(TEST_DB_URL);
+    try {
+      // Lock creator via delete_sender_data_atomic for sender B (leaves sender C? No, remove C first so B is last)
+      await runPsql(`DELETE FROM public.saved_reels WHERE instagram_sender_id = 'race_sender_c_${tag}';`);
+      await sessDel.exec('BEGIN;');
+      await sessDel.exec(`SELECT public.delete_sender_data_atomic('race_sender_b_${tag}', NULL, NULL, false);`);
+
+      // Concurrent INSERT referencing stale raceCreatorId blocks on deleted creator row until sessDel commits
+      const blockedInsertPromise = sessBlockedInsert
+        .exec(`
+          INSERT INTO public.saved_reels (
+            instagram_media_id, shortcode, reel_url, media_type, creator_id,
+            taken_at, first_detected_at, save_order_rank, watch_status, instagram_sender_id
+          ) VALUES (
+            'race_d_${tag}', 'RaceD_${tag}', 'https://instagram.com/reel/RaceD_${tag}/', 'reel', '${raceCreatorId}',
+            now(), now(), 4, 'unwatched', 'race_sender_d_${tag}'
+          );
+        `)
+        .then(() => ({ ok: true as const }))
+        .catch((err: Error) => ({ ok: false as const, message: err.message }));
+
+      await waitForQueryLockWaiter(`RaceD_${tag}`);
+      await sessDel.exec('COMMIT;');
+
+      const blockedResult = await blockedInsertPromise;
+      assert.strictEqual(blockedResult.ok, false, 'Stale creator_id insert after commit must fail with FK violation, not silently succeed without creator');
+      assert.match(blockedResult.message, /23503|foreign key constraint/i);
+
+      // Recovery: re-upsert creator + retry saved_reel insert cleanly without duplicates
+      const recreatedId = await runPsql(`
+        INSERT INTO public.creators (instagram_user_id, username)
+        VALUES ('ig_race_${tag}', 'race_creator_${tag}')
+        ON CONFLICT (instagram_user_id) DO UPDATE SET updated_at = now()
+        RETURNING id;
+      `);
+      await runPsql(`
+        INSERT INTO public.saved_reels (
+          instagram_media_id, shortcode, reel_url, media_type, creator_id,
+          taken_at, first_detected_at, save_order_rank, watch_status, instagram_sender_id
+        ) VALUES (
+          'race_d_${tag}', 'RaceD_${tag}', 'https://instagram.com/reel/RaceD_${tag}/', 'reel', '${recreatedId}',
+          now(), now(), 4, 'unwatched', 'race_sender_d_${tag}'
+        );
+      `);
+      assert.strictEqual(
+        Number(await runPsql(`SELECT count(*) FROM public.saved_reels WHERE shortcode = 'RaceD_${tag}';`)),
+        1
+      );
+
+      // Scenario D & E: Concurrent deletions of two senders sharing the same creator
+      await runPsql(`
+        INSERT INTO public.saved_reels (
+          instagram_media_id, shortcode, reel_url, media_type, creator_id,
+          taken_at, first_detected_at, save_order_rank, watch_status, instagram_sender_id
+        ) VALUES (
+          'race_e_${tag}', 'RaceE_${tag}', 'https://instagram.com/reel/RaceE_${tag}/', 'reel', '${recreatedId}',
+          now(), now(), 5, 'unwatched', 'race_sender_e_${tag}'
+        );
+      `);
+      const [cDel1, cDel2] = await Promise.all([
+        runPsql(`SELECT public.delete_sender_data_atomic('race_sender_d_${tag}', NULL, NULL, false);`),
+        runPsql(`SELECT public.delete_sender_data_atomic('race_sender_e_${tag}', NULL, NULL, false);`),
+      ]);
+      assert.strictEqual(Number(cDel1) + Number(cDel2), 2);
+      assert.strictEqual(
+        Number(await runPsql(`SELECT count(*) FROM public.creators WHERE id = '${recreatedId}';`)),
+        0,
+        'Orphan creator must be removed once both concurrent deletions commit'
+      );
+
+      // Scenario F: Batch saved-reel insert concurrent with creator deletion across multiple creators
+      // - sharedCreatorId is referenced by sender_shared -> must survive deletion of batch_old_sender
+      // - orphanCreatorId is only referenced by batch_old_sender -> deleted by delete_sender_data_atomic
+      // - batch_new_sender attempts batch insert with [sharedCreatorId, orphanCreatorId], hits 23503 for orphanCreatorId,
+      //   re-upserts missing creator(s), retries batch cleanly without duplicates or lost reels.
+      const sharedCreatorId = await runPsql(`
+        INSERT INTO public.creators (instagram_user_id, username)
+        VALUES ('ig_b_shared_${tag}', 'batch_shared_${tag}')
+        ON CONFLICT (instagram_user_id) DO UPDATE SET updated_at = now()
+        RETURNING id;
+      `);
+      const orphanCreatorId = await runPsql(`
+        INSERT INTO public.creators (instagram_user_id, username)
+        VALUES ('ig_b_orphan_${tag}', 'batch_orphan_${tag}')
+        ON CONFLICT (instagram_user_id) DO UPDATE SET updated_at = now()
+        RETURNING id;
+      `);
+      await runPsql(`
+        INSERT INTO public.saved_reels (
+          instagram_media_id, shortcode, reel_url, media_type, creator_id,
+          taken_at, first_detected_at, save_order_rank, watch_status, instagram_sender_id
+        ) VALUES
+          ('b_keep_${tag}', 'BKeep_${tag}', 'https://instagram.com/reel/BKeep_${tag}/', 'reel', '${sharedCreatorId}', now(), now(), 1, 'unwatched', 'batch_keep_sender_${tag}'),
+          ('b_del_shared_${tag}', 'BDelS_${tag}', 'https://instagram.com/reel/BDelS_${tag}/', 'reel', '${sharedCreatorId}', now(), now(), 2, 'unwatched', 'batch_del_sender_${tag}'),
+          ('b_del_orphan_${tag}', 'BDelO_${tag}', 'https://instagram.com/reel/BDelO_${tag}/', 'reel', '${orphanCreatorId}', now(), now(), 3, 'unwatched', 'batch_del_sender_${tag}');
+      `);
+      await runPsql(`SELECT public.delete_sender_data_atomic('batch_del_sender_${tag}', NULL, NULL, false);`);
+      assert.strictEqual(
+        Number(await runPsql(`SELECT count(*) FROM public.creators WHERE id = '${sharedCreatorId}';`)),
+        1,
+        'Shared creator must remain after batch_del_sender deletion'
+      );
+      assert.strictEqual(
+        Number(await runPsql(`SELECT count(*) FROM public.creators WHERE id = '${orphanCreatorId}';`)),
+        0,
+        'Orphan creator must be removed after batch_del_sender deletion'
+      );
+
+      // Simulate batch insert using stale orphanCreatorId + valid sharedCreatorId -> catches 23503 -> re-upserts orphan creator -> retries batch atomically
+      let fkCaught = false;
+      try {
+        await runPsql(`
+          BEGIN;
+          INSERT INTO public.saved_reels (
+            instagram_media_id, shortcode, reel_url, media_type, creator_id,
+            taken_at, first_detected_at, save_order_rank, watch_status, instagram_sender_id
+          ) VALUES
+            ('b_new_1_${tag}', 'BNew1_${tag}', 'https://instagram.com/reel/BNew1_${tag}/', 'reel', '${sharedCreatorId}', now(), now(), 1, 'unwatched', 'batch_new_sender_${tag}'),
+            ('b_new_2_${tag}', 'BNew2_${tag}', 'https://instagram.com/reel/BNew2_${tag}/', 'reel', '${orphanCreatorId}', now(), now(), 2, 'unwatched', 'batch_new_sender_${tag}')
+          ON CONFLICT (instagram_media_id) DO NOTHING;
+          COMMIT;
+        `);
+      } catch (err: any) {
+        fkCaught = /23503|foreign key constraint/i.test(String(err?.message || ''));
+      }
+      assert.strictEqual(fkCaught, true, 'Batch with deleted orphan creator must fail transactionally with 23503 and roll back BNew1');
+      assert.strictEqual(
+        Number(await runPsql(`SELECT count(*) FROM public.saved_reels WHERE instagram_sender_id = 'batch_new_sender_${tag}';`)),
+        0,
+        'Rolled-back batch must leave zero partial rows'
+      );
+
+      const recreatedOrphanId = await runPsql(`
+        INSERT INTO public.creators (instagram_user_id, username)
+        VALUES ('ig_b_orphan_${tag}', 'batch_orphan_${tag}')
+        ON CONFLICT (instagram_user_id) DO UPDATE SET updated_at = now()
+        RETURNING id;
+      `);
+      await runPsql(`
+        BEGIN;
+        INSERT INTO public.saved_reels (
+          instagram_media_id, shortcode, reel_url, media_type, creator_id,
+          taken_at, first_detected_at, save_order_rank, watch_status, instagram_sender_id
+        ) VALUES
+          ('b_new_1_${tag}', 'BNew1_${tag}', 'https://instagram.com/reel/BNew1_${tag}/', 'reel', '${sharedCreatorId}', now(), now(), 1, 'unwatched', 'batch_new_sender_${tag}'),
+          ('b_new_2_${tag}', 'BNew2_${tag}', 'https://instagram.com/reel/BNew2_${tag}/', 'reel', '${recreatedOrphanId}', now(), now(), 2, 'unwatched', 'batch_new_sender_${tag}')
+        ON CONFLICT (instagram_media_id) DO NOTHING;
+        COMMIT;
+      `);
+      assert.strictEqual(
+        Number(await runPsql(`SELECT count(*) FROM public.saved_reels WHERE instagram_sender_id = 'batch_new_sender_${tag}';`)),
+        2,
+        'Retried batch must commit all 2 reels without duplicates'
+      );
+      await runPsql(`
+        DELETE FROM public.saved_reels WHERE instagram_sender_id IN ('batch_keep_sender_${tag}', 'batch_new_sender_${tag}');
+        DELETE FROM public.creators WHERE id IN ('${sharedCreatorId}', '${recreatedOrphanId}');
+      `);
+    } finally {
+      await sessDel.close();
+      await sessBlockedInsert.close();
+    }
   } finally {
     await runPsql(`
       DELETE FROM public.saved_reels WHERE creator_id = '${creatorId}';

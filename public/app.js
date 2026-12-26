@@ -37,7 +37,7 @@ let lastActivityRecordTime = 0;
 let hasCookieVaultSession = false;
 
 function isVaultAuthenticated() {
-  return Boolean(getVaultAccessKey() || hasCookieVaultSession);
+  return Boolean(hasCookieVaultSession);
 }
 
 /**
@@ -101,45 +101,32 @@ function checkVaultInactivity(quiet = false) {
 }
 
 /**
- * Reads the stored private vault access key from localStorage.
- * Enforces the 1-hour inactivity check so expired keys are rejected immediately.
+ * Retires any legacy localStorage vault key; sessions now rely strictly on HttpOnly cookies.
  * @returns {string}
  */
 function getVaultAccessKey() {
   try {
-    const key = localStorage.getItem(VAULT_KEY_STORAGE) || '';
-    if (!key) return '';
-    const rawLastActive = localStorage.getItem(VAULT_LAST_ACTIVE_STORAGE);
-    if (rawLastActive) {
-      const lastActive = Number(rawLastActive);
-      if (Number.isFinite(lastActive) && Date.now() - lastActive > VAULT_INACTIVITY_TIMEOUT_MS) {
-        confirmSignOutVault({
-          reason: 'inactivity',
-          message: 'Your session expired due to 1 hour of inactivity for your privacy. Please sign back in.',
-          quiet: false,
-        });
-        return '';
-      }
-    }
-    return key;
+    localStorage.removeItem(VAULT_KEY_STORAGE);
   } catch (_) {
-    return '';
+    /* non-fatal */
   }
+  return '';
 }
 
 /**
- * Stores or clears the private vault access key.
- * Synchronizes the last active timestamp when a valid key is set.
+ * Updates client-side session activity state without storing raw credentials in localStorage.
  * @param {string | null | undefined} key
  */
 function setVaultAccessKey(key) {
   try {
+    // Never store raw credentials in JS-readable localStorage
+    localStorage.removeItem(VAULT_KEY_STORAGE);
     if (key && key.trim()) {
-      localStorage.setItem(VAULT_KEY_STORAGE, key.trim());
+      hasCookieVaultSession = true;
       localStorage.setItem(VAULT_LAST_ACTIVE_STORAGE, String(Date.now()));
       syncBrowserTimezone();
     } else {
-      localStorage.removeItem(VAULT_KEY_STORAGE);
+      hasCookieVaultSession = false;
       localStorage.removeItem(VAULT_LAST_ACTIVE_STORAGE);
     }
   } catch (_) {
@@ -163,15 +150,13 @@ function generateIdempotencyKey() {
  */
 function syncBrowserTimezone() {
   try {
-    const key = getVaultAccessKey();
-    if (!key) return;
+    if (!isVaultAuthenticated()) return;
     const clientTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
     if (!clientTz) return;
     fetch('/api/user/timezone', {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
-        'X-Vault-Key': key,
         'Idempotency-Key': generateIdempotencyKey(),
       },
       body: JSON.stringify({ timezone: clientTz }),
@@ -181,12 +166,13 @@ function syncBrowserTimezone() {
   }
 }
 
-// Extract and store vault access key from URL query (?key=... or ?vault_key=...)
+// Extract vault access key from URL query (?key=... or ?vault_key=...) for async cookie exchange in init()
+let pendingUrlVaultKey = '';
 try {
   const urlParams = new URLSearchParams(window.location.search);
   const keyFromUrl = urlParams.get('key') || urlParams.get('vault_key');
   if (keyFromUrl && keyFromUrl.trim()) {
-    setVaultAccessKey(keyFromUrl.trim());
+    pendingUrlVaultKey = keyFromUrl.trim();
     urlParams.delete('key');
     urlParams.delete('vault_key');
     const remainingQuery = urlParams.toString();
@@ -195,6 +181,23 @@ try {
   }
 } catch (e) {
   console.warn('Failed to parse URL vault key:', e);
+}
+
+/**
+ * Exchanges a raw vault key for an HttpOnly session cookie via POST /api/auth/key/exchange.
+ * Never persists the raw key in browser-readable storage.
+ * @param {string} rawKey
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<{ ok: boolean; status: number }>}
+ */
+async function exchangeVaultKeyForCookie(rawKey, signal) {
+  const res = await fetch('/api/auth/key/exchange', {
+    method: 'POST',
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key: rawKey }),
+  });
+  return { ok: res.ok, status: res.status };
 }
 
 /**
@@ -1029,14 +1032,11 @@ if (vaultKeyForm) {
       vaultKeySubmitBtn.textContent = 'Verifying...';
     }
     try {
-      const res = await fetch('/api/session', {
-        signal: controller.signal,
-        headers: { 'X-Vault-Key': entered },
-      });
+      const exchangeRes = await exchangeVaultKeyForCookie(entered, controller.signal);
       if (opGen !== vaultAuthGeneration) return;
 
-      if (res.ok) {
-        await commitAuthenticatedVaultKey(entered);
+      if (exchangeRes.ok) {
+        await commitAuthenticatedVaultKey('__httponly_cookie__');
       } else {
         showVaultGateScreen('Invalid access key. Please check the link from your Instagram DM.');
       }
@@ -2274,7 +2274,23 @@ async function savePrivateNote(clearExisting = false) {
 async function init() {
   const initParams = new URLSearchParams(window.location.search);
   const fromMagicLink = initParams.get('magic') === '1';
-  if (fromMagicLink) {
+  let urlKeyExchangeError = '';
+  if (pendingUrlVaultKey) {
+    const urlKey = pendingUrlVaultKey;
+    pendingUrlVaultKey = '';
+    try {
+      const exchangeRes = await exchangeVaultKeyForCookie(urlKey);
+      if (exchangeRes.ok) {
+        setVaultAccessKey('__httponly_cookie__');
+      } else {
+        setVaultAccessKey(null);
+        urlKeyExchangeError = 'Invalid or expired access key. Message "vault" to @er_reel_er on Instagram for a fresh link.';
+      }
+    } catch (_) {
+      setVaultAccessKey(null);
+      urlKeyExchangeError = 'Unable to verify access key. Please check your connection and try again.';
+    }
+  } else if (fromMagicLink) {
     // Retire any conflicting legacy localStorage key when adopting a fresh magic-link cookie session
     setVaultAccessKey(null);
     initParams.delete('magic');
@@ -2293,35 +2309,39 @@ async function init() {
   }
 
   let pinLocked = false;
-  try {
-    const sRes = await vaultFetch('/api/session');
-    if (sRes.ok) {
-      const sData = await sRes.json();
-      if (sData?.authenticated) {
-        if (!getVaultAccessKey()) {
-          hasCookieVaultSession = true;
-          try {
-            localStorage.setItem(VAULT_LAST_ACTIVE_STORAGE, String(Date.now()));
-          } catch (_) {
-            /* non-fatal */
+  if (urlKeyExchangeError) {
+    showVaultGateScreen(urlKeyExchangeError, { preserveWorkspace: false });
+  } else {
+    try {
+      const sRes = await vaultFetch('/api/session');
+      if (sRes.ok) {
+        const sData = await sRes.json();
+        if (sData?.authenticated) {
+          if (!getVaultAccessKey()) {
+            hasCookieVaultSession = true;
+            try {
+              localStorage.setItem(VAULT_LAST_ACTIVE_STORAGE, String(Date.now()));
+            } catch (_) {
+              /* non-fatal */
+            }
           }
-        }
-        if (sData.pinEnabled && !sData.pinUnlocked) {
-          const unlocked = await promptAndVerifyVaultPin();
-          if (unlocked) {
-            vaultGateScreen?.classList.add('is-hidden');
+          if (sData.pinEnabled && !sData.pinUnlocked) {
+            const unlocked = await promptAndVerifyVaultPin();
+            if (unlocked) {
+              vaultGateScreen?.classList.add('is-hidden');
+            } else {
+              pinLocked = true;
+              showVaultGateScreen(undefined, { preserveWorkspace: false });
+            }
           } else {
-            pinLocked = true;
-            showVaultGateScreen(undefined, { preserveWorkspace: false });
+            vaultGateScreen?.classList.add('is-hidden');
           }
-        } else {
-          vaultGateScreen?.classList.add('is-hidden');
+          syncSwitchVaultButtonVisibility();
         }
-        syncSwitchVaultButtonVisibility();
       }
+    } catch (_) {
+      /* non-fatal */
     }
-  } catch (_) {
-    /* non-fatal */
   }
   const { hasUrlView } = restoreFiltersFromUrl();
   applyViewMode(state.viewMode, false, !hasUrlView);

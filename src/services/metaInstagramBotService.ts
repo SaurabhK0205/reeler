@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { Creator, WatchStatus } from '../types.ts';
 import { buildMetaGraphUrl, getMetaGraphApiVersion } from '../config.ts';
 import {
   generateUserVaultKey,
@@ -10,7 +11,11 @@ import {
   createMagicTokenDurable,
 } from './vaultAuthService.ts';
 import { safeStringEqual } from '../middleware/security.ts';
-import { Repository, SenderReminderConflictError, SenderDeletionBarrierError } from '../db/repository.ts';
+import {
+  Repository,
+  SenderReminderConflictError,
+  SenderDeletionBarrierError,
+} from '../db/repository.ts';
 import { isSupabaseConfigured } from '../db/client.ts';
 import { fetchReelMetadata } from './reelMetadataResolver.ts';
 import { parseDuration, formatTargetTime, isSameInstant } from '../utils/duration.ts';
@@ -94,7 +99,7 @@ function redactSenderId(senderId: string): string {
 
 export function classifyMetaGraphError(
   statusCode: number,
-  errorData: unknown
+  errorData: unknown,
 ): {
   errorCategory: DirectMessageErrorCategory;
   retryable: boolean;
@@ -103,7 +108,10 @@ export function classifyMetaGraphError(
   errorMessage?: string;
 } {
   const errObj =
-    errorData && typeof errorData === 'object' && (errorData as Record<string, unknown>).error && typeof (errorData as Record<string, unknown>).error === 'object'
+    errorData &&
+    typeof errorData === 'object' &&
+    (errorData as Record<string, unknown>).error &&
+    typeof (errorData as Record<string, unknown>).error === 'object'
       ? ((errorData as Record<string, unknown>).error as Record<string, unknown>)
       : null;
 
@@ -121,7 +129,13 @@ export function classifyMetaGraphError(
     };
   }
 
-  if (statusCode === 429 || graphCode === 4 || graphCode === 17 || graphCode === 32 || graphCode === 613) {
+  if (
+    statusCode === 429 ||
+    graphCode === 4 ||
+    graphCode === 17 ||
+    graphCode === 32 ||
+    graphCode === 613
+  ) {
     return {
       errorCategory: 'rate_limited',
       retryable: true,
@@ -131,13 +145,20 @@ export function classifyMetaGraphError(
     };
   }
 
-  if (statusCode === 401 || statusCode === 403 || graphCode === 190 || graphCode === 200 || graphCode === 10) {
+  if (
+    statusCode === 401 ||
+    statusCode === 403 ||
+    graphCode === 190 ||
+    graphCode === 200 ||
+    graphCode === 10
+  ) {
     return {
       errorCategory: 'auth_failed',
       retryable: false,
       graphCode,
       graphSubcode,
-      errorMessage: errorMessage || `Meta Graph API authentication/permission failure (HTTP ${statusCode})`,
+      errorMessage:
+        errorMessage || `Meta Graph API authentication/permission failure (HTTP ${statusCode})`,
     };
   }
 
@@ -145,7 +166,10 @@ export function classifyMetaGraphError(
     graphCode === 551 ||
     graphSubcode === 2018109 ||
     graphSubcode === 2018001 ||
-    (statusCode >= 400 && statusCode < 500 && typeof errorMessage === 'string' && /not available|cannot receive|recipient/i.test(errorMessage))
+    (statusCode >= 400 &&
+      statusCode < 500 &&
+      typeof errorMessage === 'string' &&
+      /not available|cannot receive|recipient/i.test(errorMessage))
   ) {
     return {
       errorCategory: 'recipient_unavailable',
@@ -364,15 +388,19 @@ export class MetaInstagramBotService {
 
   private isAwaitingReshareChoice(reel: SavedReel): boolean {
     const deadline = Date.parse(reel.awaiting_reminder_choice_until ?? '');
-    return reel.watch_status === 'watch_later' &&
+    return (
+      reel.watch_status === 'watch_later' &&
       deadline > Date.now() &&
-      this.reshareChoiceDeadlines.get(reel.id) === deadline;
+      this.reshareChoiceDeadlines.get(reel.id) === deadline
+    );
   }
 
   private recordLastConfirmedAddition(senderId: string, reelId: string): void {
     if (this.lastConfirmedAdditionReelId.has(senderId)) {
       this.lastConfirmedAdditionReelId.delete(senderId);
-    } else if (this.lastConfirmedAdditionReelId.size >= MetaInstagramBotService.MAX_RECENT_ADDITIONS) {
+    } else if (
+      this.lastConfirmedAdditionReelId.size >= MetaInstagramBotService.MAX_RECENT_ADDITIONS
+    ) {
       const oldest = this.lastConfirmedAdditionReelId.keys().next().value;
       if (oldest) this.lastConfirmedAdditionReelId.delete(oldest);
     }
@@ -418,7 +446,9 @@ export class MetaInstagramBotService {
     this.shareDebounceDelayMs =
       options?.shareDebounceDelayMs !== undefined
         ? options.shareDebounceDelayMs
-        : (process.env.NODE_ENV === 'test' ? 0 : 1200);
+        : process.env.NODE_ENV === 'test'
+          ? 0
+          : 1200;
     this.adminUserId =
       options?.adminUserId ||
       process.env.ADMIN_SENDER_ID ||
@@ -455,13 +485,19 @@ export class MetaInstagramBotService {
           !isSameInstant(freshItem.next_reminder_at, pending.reel.next_reminder_at)) ||
         (pending.reel.awaiting_reminder_choice_until &&
           (!freshItem.awaiting_reminder_choice_until ||
-            !isSameInstant(freshItem.awaiting_reminder_choice_until, pending.reel.awaiting_reminder_choice_until) ||
+            !isSameInstant(
+              freshItem.awaiting_reminder_choice_until,
+              pending.reel.awaiting_reminder_choice_until,
+            ) ||
             new Date(freshItem.awaiting_reminder_choice_until).getTime() <= Date.now()))
       ) {
         isStillPending = false;
       }
     } catch (lookupErr) {
-      console.warn(`[MetaIG] Pre-flush status check failed for reel ${pending.reel.id}; keeping prompt retryable:`, lookupErr);
+      console.warn(
+        `[MetaIG] Pre-flush status check failed for reel ${pending.reel.id}; keeping prompt retryable:`,
+        lookupErr,
+      );
       if (pending.opId) {
         this.recordPendingWebhookReplies(
           pending.opId,
@@ -471,7 +507,7 @@ export class MetaInstagramBotService {
           pending.reel.id,
           pending.reel.awaiting_reminder_choice_until,
           pending.isAlreadyInWatchLater,
-          pending.reel.next_reminder_at
+          pending.reel.next_reminder_at,
         );
         this.scheduleWebhookRetry(pending.opId, 0, () =>
           this.dispatchWebhookMessage(
@@ -481,8 +517,8 @@ export class MetaInstagramBotService {
             undefined,
             'deferred_share_prompt_retry',
             1,
-            pending.opId
-          )
+            pending.opId,
+          ),
         );
       }
       return;
@@ -505,7 +541,7 @@ export class MetaInstagramBotService {
         pending.reel.id,
         pending.reel.awaiting_reminder_choice_until,
         pending.isAlreadyInWatchLater,
-        pending.reel.next_reminder_at
+        pending.reel.next_reminder_at,
       );
       this.scheduleWebhookRetry(pending.opId, 0, () =>
         this.dispatchWebhookMessage(
@@ -515,8 +551,8 @@ export class MetaInstagramBotService {
           undefined,
           'deferred_share_prompt_retry',
           1,
-          pending.opId
-        )
+          pending.opId,
+        ),
       );
     }
   }
@@ -542,7 +578,7 @@ export class MetaInstagramBotService {
 
   private recordRecentDurationHint(
     senderId: string,
-    duration: NonNullable<ReturnType<typeof parseDuration>>
+    duration: NonNullable<ReturnType<typeof parseDuration>>,
   ): void {
     const now = Date.now();
     for (const [id, hint] of this.recentDurationHints.entries()) {
@@ -581,12 +617,17 @@ export class MetaInstagramBotService {
   verifySignature(rawBody: Buffer | string | undefined, signatureHeader?: string): boolean {
     if (!this.appSecret) {
       // Insecure bypass is strictly opt-in and forbidden in production or hosted environments
-      const allowInsecure = process.env.ALLOW_INSECURE_WEBHOOK === 'true' && !isHostedOrProductionEnvironment();
+      const allowInsecure =
+        process.env.ALLOW_INSECURE_WEBHOOK === 'true' && !isHostedOrProductionEnvironment();
       if (allowInsecure) {
-        console.warn('[MetaBot] WARNING: Webhook signature verification bypassed via ALLOW_INSECURE_WEBHOOK=true in local development.');
+        console.warn(
+          '[MetaBot] WARNING: Webhook signature verification bypassed via ALLOW_INSECURE_WEBHOOK=true in local development.',
+        );
         return true;
       }
-      console.error('[MetaBot] Webhook rejected: META_APP_SECRET is not configured. Set META_APP_SECRET or explicit ALLOW_INSECURE_WEBHOOK=true for local dev.');
+      console.error(
+        '[MetaBot] Webhook rejected: META_APP_SECRET is not configured. Set META_APP_SECRET or explicit ALLOW_INSECURE_WEBHOOK=true for local dev.',
+      );
       return false;
     }
 
@@ -611,7 +652,7 @@ export class MetaInstagramBotService {
     try {
       return crypto.timingSafeEqual(
         Buffer.from(providedSignature, 'hex'),
-        Buffer.from(expectedSignature, 'hex')
+        Buffer.from(expectedSignature, 'hex'),
       );
     } catch {
       return false;
@@ -730,7 +771,7 @@ export class MetaInstagramBotService {
     targetReelId?: string,
     expectedAwaitingUntil?: string | null,
     isStatusReply?: boolean,
-    expectedNextReminderAt?: string | null
+    expectedNextReminderAt?: string | null,
   ): void {
     const now = Date.now();
     if (this.pendingRepliesByMid.size >= WEBHOOK_PENDING_REPLY_MAX_ENTRIES) {
@@ -764,11 +805,7 @@ export class MetaInstagramBotService {
    * Schedules a bounded internal retry for transient post-200 webhook processing or DM failures.
    * Uses unref'd timers so pending retries never block graceful shutdown.
    */
-  private scheduleWebhookRetry(
-    retryKey: string,
-    attempt: number,
-    task: () => Promise<void>
-  ): void {
+  private scheduleWebhookRetry(retryKey: string, attempt: number, task: () => Promise<void>): void {
     if (attempt >= this.retryDelaysMs.length) return;
     if (this.scheduledRetries.has(retryKey)) return;
     if (this.scheduledRetries.size >= WEBHOOK_MAX_SCHEDULED_RETRIES) return;
@@ -803,9 +840,7 @@ export class MetaInstagramBotService {
   private formatDisambiguationPillTitle(reel: SavedReel, index: number): string {
     const prefix = `Post ${index + 1}: `;
     const rawCaption = (reel.caption || '').replace(/\s+/g, ' ').trim();
-    const firstPart = rawCaption
-      ? rawCaption.split(/[.!?\n]/)[0].trim()
-      : 'saved post';
+    const firstPart = rawCaption ? rawCaption.split(/[.!?\n]/)[0].trim() : 'saved post';
     const maxSnippetLen = Math.max(3, 20 - prefix.length);
     const snippet =
       firstPart.length > maxSnippetLen
@@ -815,7 +850,7 @@ export class MetaInstagramBotService {
   }
 
   private parseDisambiguationPickPayload(
-    text: string
+    text: string,
   ): { reelId: string; seconds: number; targetIso: string } | null {
     const trimmed = String(text || '').trim();
     const match = trimmed.match(/^REEL_PICK:([a-zA-Z0-9_-]+):(\d+):([^\s]+)$/);
@@ -841,14 +876,15 @@ export class MetaInstagramBotService {
     recipientId: string,
     reelId: string,
     timezone = 'UTC',
-    delivery?: WebhookDeliveryContext
+    delivery?: WebhookDeliveryContext,
   ): Promise<boolean> {
     if (!this.isConfigured || !recipientId || Date.now() < this.notificationOptInBlockedUntil) {
       return false;
     }
-    const existing = await Repository.getActiveNotificationTokenForSender(recipientId, reelId).catch(
-      () => null
-    );
+    const existing = await Repository.getActiveNotificationTokenForSender(
+      recipientId,
+      reelId,
+    ).catch(() => null);
     if (existing) {
       return false;
     }
@@ -887,7 +923,7 @@ export class MetaInstagramBotService {
   async handleNotificationOptIn(
     senderId: string,
     optin: Record<string, any>,
-    eventCreatedAt?: string
+    eventCreatedAt?: string,
   ): Promise<boolean> {
     const cleanSender = String(senderId || '').trim();
     if (!cleanSender || !optin || typeof optin !== 'object') return false;
@@ -900,8 +936,7 @@ export class MetaInstagramBotService {
     const token = rawNotifToken || rawOtnToken;
     if (!token) return false;
 
-    const tokenType =
-      rawOtnToken && !rawNotifToken ? 'one_time_notif' : 'notification_messages';
+    const tokenType = rawOtnToken && !rawNotifToken ? 'one_time_notif' : 'notification_messages';
     const userStatus = String(optin.user_token_status || 'ACTIVE').toUpperCase();
     const status = userStatus === 'ACTIVE' ? 'ACTIVE' : 'REVOKED';
 
@@ -937,7 +972,7 @@ export class MetaInstagramBotService {
   private async deliverReply(
     recipientId: string,
     text: string,
-    delivery?: WebhookDeliveryContext
+    delivery?: WebhookDeliveryContext,
   ): Promise<boolean> {
     const hasCustomWrapper =
       this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
@@ -970,7 +1005,7 @@ export class MetaInstagramBotService {
             recipient: redactSenderId(recipientId),
             opId: delivery.opId,
             errorCategory: result.errorCategory,
-          })
+          }),
         );
         // Do not enqueue ambiguous replies for automatic retry to prevent duplicate DMs.
         return false;
@@ -993,7 +1028,7 @@ export class MetaInstagramBotService {
     if (!configuredToken) {
       if (isHostedOrProductionEnvironment()) {
         console.error(
-          '[MetaBot] Webhook verification rejected: META_WEBHOOK_VERIFY_TOKEN must be configured in hosted or production environments.'
+          '[MetaBot] Webhook verification rejected: META_WEBHOOK_VERIFY_TOKEN must be configured in hosted or production environments.',
         );
         return null;
       }
@@ -1019,7 +1054,7 @@ export class MetaInstagramBotService {
   async sendDirectMessageWithResult(
     recipientId: string,
     text: string,
-    options?: DirectMessageSendOptions
+    options?: DirectMessageSendOptions,
   ): Promise<DirectMessageDeliveryResult> {
     const graphApiVersion = getMetaGraphApiVersion();
     if (!this.accessToken) {
@@ -1049,7 +1084,12 @@ export class MetaInstagramBotService {
       const messagePayload: Record<string, unknown> = options?.attachment
         ? { attachment: options.attachment }
         : { text: chunk };
-      if (!options?.attachment && isLastChunk && options?.quickReplies && options.quickReplies.length > 0) {
+      if (
+        !options?.attachment &&
+        isLastChunk &&
+        options?.quickReplies &&
+        options.quickReplies.length > 0
+      ) {
         messagePayload.quick_replies = options.quickReplies.slice(0, 13).map((qr) => ({
           content_type: qr.content_type || 'text',
           title: String(qr.title || '').slice(0, 20),
@@ -1086,7 +1126,7 @@ export class MetaInstagramBotService {
               graphCode: classified.graphCode,
               graphSubcode: classified.graphSubcode,
               retryable: classified.retryable,
-            })
+            }),
           );
           return {
             delivered: false,
@@ -1113,7 +1153,7 @@ export class MetaInstagramBotService {
               graphApiVersion,
               statusCode: res.status,
               errorCategory: category,
-            })
+            }),
           );
           return {
             delivered: false,
@@ -1122,7 +1162,8 @@ export class MetaInstagramBotService {
             statusCode: res.status,
             graphCode: classified.graphCode,
             graphSubcode: classified.graphSubcode,
-            errorMessage: classified.errorMessage || 'Unexpected or malformed response from Meta Graph API',
+            errorMessage:
+              classified.errorMessage || 'Unexpected or malformed response from Meta Graph API',
             graphApiVersion,
           };
         }
@@ -1136,7 +1177,7 @@ export class MetaInstagramBotService {
               recipient: redactSenderId(recipientId),
               graphApiVersion,
               statusCode: res.status,
-            })
+            }),
           );
           return {
             delivered: false,
@@ -1161,7 +1202,7 @@ export class MetaInstagramBotService {
             errorCategory: 'transient',
             ambiguous: isTimeout,
             errorMessage: e?.message || String(e),
-          })
+          }),
         );
         return {
           delivered: false,
@@ -1225,12 +1266,17 @@ export class MetaInstagramBotService {
       if (splitIdx > 0 && splitIdx < remaining.length) {
         const prevCode = remaining.charCodeAt(splitIdx - 1);
         const currCode = remaining.charCodeAt(splitIdx);
-        if (prevCode >= 0xD800 && prevCode <= 0xDBFF && currCode >= 0xDC00 && currCode <= 0xDFFF) {
+        if (prevCode >= 0xd800 && prevCode <= 0xdbff && currCode >= 0xdc00 && currCode <= 0xdfff) {
           splitIdx--;
         }
       }
       if (splitIdx <= 0) {
-        splitIdx = (remaining.length >= 2 && remaining.charCodeAt(0) >= 0xD800 && remaining.charCodeAt(0) <= 0xDBFF) ? 2 : 1;
+        splitIdx =
+          remaining.length >= 2 &&
+          remaining.charCodeAt(0) >= 0xd800 &&
+          remaining.charCodeAt(0) <= 0xdbff
+            ? 2
+            : 1;
       }
 
       const chunk = remaining.slice(0, splitIdx).trim();
@@ -1338,7 +1384,7 @@ export class MetaInstagramBotService {
       activeWebhookEventId?: string;
       activeClaimToken?: string;
       eventCreatedAt?: string;
-    }
+    },
   ): Promise<void> {
     let reelUrl: string | null = null;
     let attachmentType: string | null = null;
@@ -1373,7 +1419,8 @@ export class MetaInstagramBotService {
 
         // Meta dedicated ig_post attachment format (payload.ig_post_media_id)
         const igPostMediaId =
-          (typeof att?.payload?.ig_post_media_id === 'string' && att.payload.ig_post_media_id.trim()) ||
+          (typeof att?.payload?.ig_post_media_id === 'string' &&
+            att.payload.ig_post_media_id.trim()) ||
           (typeof att?.payload?.media_id === 'string' && att.payload.media_id.trim()) ||
           null;
         if (igPostMediaId) {
@@ -1471,12 +1518,15 @@ export class MetaInstagramBotService {
           if (
             !freshItem ||
             freshItem.watch_status !== 'watch_later' ||
-            (pending.isStatusReply && !isSameInstant(freshItem.next_reminder_at, pending.expectedNextReminderAt)) ||
-            (!pending.isStatusReply && (
-              !freshItem.awaiting_reminder_choice_until ||
-              !isSameInstant(freshItem.awaiting_reminder_choice_until, pending.expectedAwaitingUntil) ||
-              new Date(freshItem.awaiting_reminder_choice_until).getTime() <= Date.now()
-            ))
+            (pending.isStatusReply &&
+              !isSameInstant(freshItem.next_reminder_at, pending.expectedNextReminderAt)) ||
+            (!pending.isStatusReply &&
+              (!freshItem.awaiting_reminder_choice_until ||
+                !isSameInstant(
+                  freshItem.awaiting_reminder_choice_until,
+                  pending.expectedAwaitingUntil,
+                ) ||
+                new Date(freshItem.awaiting_reminder_choice_until).getTime() <= Date.now()))
           ) {
             // Choice already settled, deadline expired, status superseded, or item cancelled/watched; discard stale prompt replay.
             this.markWebhookMidCompleted(opId);
@@ -1538,7 +1588,7 @@ export class MetaInstagramBotService {
           pending.targetReelId,
           pending.expectedAwaitingUntil,
           pending.isStatusReply,
-          pending.expectedNextReminderAt
+          pending.expectedNextReminderAt,
         );
         if (!pending.otpCode) {
           if (persistInInboxMode) {
@@ -1547,7 +1597,7 @@ export class MetaInstagramBotService {
               senderId,
               pendingPayload,
               15 * 60 * 1000,
-              opStartDeletionGen
+              opStartDeletionGen,
             );
           } else {
             await Repository.saveWebhookOperationPendingReplies(
@@ -1555,7 +1605,7 @@ export class MetaInstagramBotService {
               senderId,
               pendingPayload,
               15 * 60 * 1000,
-              opStartDeletionGen
+              opStartDeletionGen,
             ).catch(() => {});
           }
         }
@@ -1593,7 +1643,7 @@ export class MetaInstagramBotService {
             opId,
             senderId,
             opStartDeletionGen,
-            options?.eventCreatedAt
+            options?.eventCreatedAt,
           );
           if (!allowed) {
             this.markWebhookMidCompleted(opId);
@@ -1613,7 +1663,7 @@ export class MetaInstagramBotService {
           attachmentTitle,
           delivery,
           hasShareAttachment,
-          attachmentThumbnailUrl
+          attachmentThumbnailUrl,
         );
 
         const deletedDuringOp =
@@ -1629,14 +1679,14 @@ export class MetaInstagramBotService {
               opId,
               senderId,
               opStartDeletionGen,
-              options?.eventCreatedAt
+              options?.eventCreatedAt,
             );
           } else {
             await Repository.markWebhookOperationMutationCommitted(
               opId,
               senderId,
               opStartDeletionGen,
-              options?.eventCreatedAt
+              options?.eventCreatedAt,
             ).catch(() => {});
           }
         }
@@ -1656,13 +1706,15 @@ export class MetaInstagramBotService {
           if (delivery.stateMutated && delivery.unsentMessages.length > 0 && !deletedDuringOp) {
             const isStatusReply = Boolean(
               delivery.retryState.expectedNextReminderAt ||
-              delivery.retryState.pinnedDurationUpdatesReshare
+              delivery.retryState.pinnedDurationUpdatesReshare,
             );
             const pendingPayload = {
               recipientId: senderId,
               messages: delivery.unsentMessages,
               targetReelId: delivery.retryState.pinnedDurationTargetReel?.id,
-              expectedAwaitingUntil: isStatusReply ? null : delivery.retryState.expectedAwaitingReminderChoiceUntil,
+              expectedAwaitingUntil: isStatusReply
+                ? null
+                : delivery.retryState.expectedAwaitingReminderChoiceUntil,
               isStatusReply,
               expectedNextReminderAt: delivery.retryState.expectedNextReminderAt,
             };
@@ -1674,7 +1726,7 @@ export class MetaInstagramBotService {
               delivery.retryState.pinnedDurationTargetReel?.id,
               isStatusReply ? null : delivery.retryState.expectedAwaitingReminderChoiceUntil,
               isStatusReply,
-              delivery.retryState.expectedNextReminderAt
+              delivery.retryState.expectedNextReminderAt,
             );
             if (!delivery.issuedOtpCode) {
               if (persistInInboxMode) {
@@ -1684,7 +1736,7 @@ export class MetaInstagramBotService {
                   pendingPayload,
                   15 * 60 * 1000,
                   opStartDeletionGen,
-                  options?.eventCreatedAt
+                  options?.eventCreatedAt,
                 );
               } else {
                 await Repository.saveWebhookOperationPendingReplies(
@@ -1693,7 +1745,7 @@ export class MetaInstagramBotService {
                   pendingPayload,
                   15 * 60 * 1000,
                   opStartDeletionGen,
-                  options?.eventCreatedAt
+                  options?.eventCreatedAt,
                 ).catch(() => {});
               }
             }
@@ -1705,7 +1757,12 @@ export class MetaInstagramBotService {
         }
       }
     } catch (error: any) {
-      console.error('[MetaIG] Failed to process %s event for sender %s:', sourceLabel, senderId, error);
+      console.error(
+        '[MetaIG] Failed to process %s event for sender %s:',
+        sourceLabel,
+        senderId,
+        error,
+      );
       // The route already sent 200 before dispatch; schedule a bounded internal retry after releasing claim.
       shouldScheduleRetry = true;
       deferredFailureError = error instanceof Error ? error : new Error(String(error));
@@ -1721,14 +1778,16 @@ export class MetaInstagramBotService {
             sourceLabel,
             attempt + 1,
             opId,
-            retryState
-          )
+            retryState,
+          ),
         );
       }
     }
 
     if (shouldScheduleRetry && persistInInboxMode) {
-      throw deferredFailureError || new Error(`Webhook processing requires durable retry for ${opId}`);
+      throw (
+        deferredFailureError || new Error(`Webhook processing requires durable retry for ${opId}`)
+      );
     }
   }
 
@@ -1751,7 +1810,10 @@ export class MetaInstagramBotService {
     }
     const obj = body as Record<string, any>;
     if (obj.object !== 'instagram' && obj.object !== 'page') {
-      return { valid: false, reason: `Unsupported webhook object: ${String(obj.object || 'missing')}` };
+      return {
+        valid: false,
+        reason: `Unsupported webhook object: ${String(obj.object || 'missing')}`,
+      };
     }
     if (!Array.isArray(obj.entry)) {
       return { valid: false, reason: 'Webhook payload entry must be an array' };
@@ -1824,7 +1886,11 @@ export class MetaInstagramBotService {
     }
     const obj = body as Record<string, any>;
     if (obj.object !== 'instagram' && obj.object !== 'page') {
-      return { valid: false, reason: `Unsupported webhook object: ${String(obj.object || 'missing')}`, events: [] };
+      return {
+        valid: false,
+        reason: `Unsupported webhook object: ${String(obj.object || 'missing')}`,
+        events: [],
+      };
     }
     if (!Array.isArray(obj.entry)) {
       return { valid: false, reason: 'Webhook payload entry must be an array', events: [] };
@@ -1849,14 +1915,26 @@ export class MetaInstagramBotService {
         for (let msgIdx = 0; msgIdx < entry.messaging.length; msgIdx++) {
           const evt = entry.messaging[msgIdx];
           if (!evt || typeof evt !== 'object') continue;
-          const senderId = typeof evt.sender?.id === 'string' && evt.sender.id.trim() ? evt.sender.id.trim() : null;
+          const senderId =
+            typeof evt.sender?.id === 'string' && evt.sender.id.trim()
+              ? evt.sender.id.trim()
+              : null;
           const rawMid = evt.message?.mid ?? evt.postback?.mid;
           const mid = typeof rawMid === 'string' && rawMid.trim() ? rawMid.trim() : null;
           const singlePayload = { object: obj.object, entry: [{ ...entryBase, messaging: [evt] }] };
           const eventKey = mid
             ? `mid:${mid}`
-            : `sha256:${crypto.createHash('sha256').update(JSON.stringify({ entryIdx, channel: 'm', msgIdx, singlePayload })).digest('hex')}`;
-          events.push({ eventKey, objectType: obj.object, senderId, messageId: mid, payload: singlePayload });
+            : `sha256:${crypto
+                .createHash('sha256')
+                .update(JSON.stringify({ entryIdx, channel: 'm', msgIdx, singlePayload }))
+                .digest('hex')}`;
+          events.push({
+            eventKey,
+            objectType: obj.object,
+            senderId,
+            messageId: mid,
+            payload: singlePayload,
+          });
         }
       }
 
@@ -1866,23 +1944,42 @@ export class MetaInstagramBotService {
           if (!ch || typeof ch !== 'object') continue;
           const val = ch?.value;
           const senderId =
-            val && typeof val === 'object' && typeof val.sender?.id === 'string' && val.sender.id.trim()
+            val &&
+            typeof val === 'object' &&
+            typeof val.sender?.id === 'string' &&
+            val.sender.id.trim()
               ? val.sender.id.trim()
               : null;
-          const rawMid = val && typeof val === 'object' ? (val.message?.mid ?? val.postback?.mid) : undefined;
+          const rawMid =
+            val && typeof val === 'object' ? (val.message?.mid ?? val.postback?.mid) : undefined;
           const mid = typeof rawMid === 'string' && rawMid.trim() ? rawMid.trim() : null;
           const singlePayload = { object: obj.object, entry: [{ ...entryBase, changes: [ch] }] };
           const eventKey = mid
             ? `mid:${mid}`
-            : `sha256:${crypto.createHash('sha256').update(JSON.stringify({ entryIdx, channel: 'c', chIdx, singlePayload })).digest('hex')}`;
-          events.push({ eventKey, objectType: obj.object, senderId, messageId: mid, payload: singlePayload });
+            : `sha256:${crypto
+                .createHash('sha256')
+                .update(JSON.stringify({ entryIdx, channel: 'c', chIdx, singlePayload }))
+                .digest('hex')}`;
+          events.push({
+            eventKey,
+            objectType: obj.object,
+            senderId,
+            messageId: mid,
+            payload: singlePayload,
+          });
         }
       }
     }
 
     if (events.length === 0) {
       const eventKey = `sha256:${crypto.createHash('sha256').update(JSON.stringify(obj)).digest('hex')}`;
-      events.push({ eventKey, objectType: obj.object, senderId: null, messageId: null, payload: obj });
+      events.push({
+        eventKey,
+        objectType: obj.object,
+        senderId: null,
+        messageId: null,
+        payload: obj,
+      });
     }
 
     return { valid: true, events };
@@ -1906,7 +2003,9 @@ export class MetaInstagramBotService {
     }
 
     if (isHostedOrProductionEnvironment() && !isSupabaseConfigured()) {
-      throw new Error('Cannot durably persist webhook event in hosted/production environment without Supabase configured');
+      throw new Error(
+        'Cannot durably persist webhook event in hosted/production environment without Supabase configured',
+      );
     }
 
     let anyInserted = false;
@@ -1928,7 +2027,7 @@ export class MetaInstagramBotService {
           eventKey: record.event_key,
           objectType: record.object_type,
           sender: record.sender_id ? redactSenderId(record.sender_id) : null,
-        })
+        }),
       );
     }
 
@@ -1976,14 +2075,14 @@ export class MetaInstagramBotService {
               sender: evt.sender_id ? redactSenderId(evt.sender_id) : null,
               attempt: evt.attempts,
               durationMs: Date.now() - startMs,
-            })
+            }),
           );
         } catch (err: any) {
           failed++;
           const outcome = await Repository.markWebhookEventFailed(
             evt.id,
             evt.claim_token,
-            err?.message || String(err)
+            err?.message || String(err),
           ).catch(() => 'not_owner' as const);
           console.error(
             JSON.stringify({
@@ -1997,7 +2096,7 @@ export class MetaInstagramBotService {
               outcome,
               errorMessage: err?.message || String(err),
               durationMs: Date.now() - startMs,
-            })
+            }),
           );
         }
       }
@@ -2025,7 +2124,7 @@ export class MetaInstagramBotService {
       activeWebhookEventId?: string;
       activeClaimToken?: string;
       eventCreatedAt?: string;
-    }
+    },
   ): Promise<void> {
     const persistInInboxMode = Boolean(options?.throwOnRetryableFailure);
     const fallbackPrefix = options?.fallbackOpIdPrefix;
@@ -2034,18 +2133,24 @@ export class MetaInstagramBotService {
     const eventCreatedAt = options?.eventCreatedAt;
     if (isHostedOrProductionEnvironment()) {
       const entryCount = Array.isArray(body?.entry) ? body.entry.length : 0;
-      console.log(`[MetaIG] Webhook received event object="${body?.object || 'unknown'}" entries=${entryCount}`);
+      console.log(
+        `[MetaIG] Webhook received event object="${body?.object || 'unknown'}" entries=${entryCount}`,
+      );
     } else {
       console.log('[MetaIG] Webhook received body:', JSON.stringify(body, null, 2));
     }
 
     // Retry path for scrubbed "delete my data" confirmation DM (retains zero personal payload)
-    if (body?._reeler_deletion_confirm?.recipientId && (!Array.isArray(body.entry) || body.entry.length === 0)) {
+    if (
+      body?._reeler_deletion_confirm?.recipientId &&
+      (!Array.isArray(body.entry) || body.entry.length === 0)
+    ) {
       const recipientId = String(body._reeler_deletion_confirm.recipientId);
       const confirmText =
         `🗑️ Your data deletion request has been processed.\n\n` +
         `Permanently removed your saved item(s) and cleared your user records from our systems.`;
-      const hasCustomWrapper = this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
+      const hasCustomWrapper =
+        this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
       let ok: boolean;
       if (hasCustomWrapper) {
         try {
@@ -2058,7 +2163,9 @@ export class MetaInstagramBotService {
         ok = Boolean(result.delivered || result.ambiguous);
       }
       if (!ok && persistInInboxMode) {
-        throw new Error(`Deletion confirmation DM retry failed for event ${activeWebhookEventId || 'unknown'}`);
+        throw new Error(
+          `Deletion confirmation DM retry failed for event ${activeWebhookEventId || 'unknown'}`,
+        );
       }
       return;
     }
@@ -2097,11 +2204,13 @@ export class MetaInstagramBotService {
             {},
             {
               persistInInboxMode,
-              fallbackOpId: fallbackPrefix ? `${fallbackPrefix}:e${entryIdx}:m${msgIdx}` : undefined,
+              fallbackOpId: fallbackPrefix
+                ? `${fallbackPrefix}:e${entryIdx}:m${msgIdx}`
+                : undefined,
               activeWebhookEventId,
               activeClaimToken,
               eventCreatedAt,
-            }
+            },
           );
         }
 
@@ -2109,11 +2218,22 @@ export class MetaInstagramBotService {
         const changes = entry.changes || [];
         for (let chIdx = 0; chIdx < changes.length; chIdx++) {
           const change = changes[chIdx];
-          if (change.field === 'messaging_optins' && change.value?.sender?.id && change.value?.optin) {
-            await this.handleNotificationOptIn(change.value.sender.id, change.value.optin, eventCreatedAt);
+          if (
+            change.field === 'messaging_optins' &&
+            change.value?.sender?.id &&
+            change.value?.optin
+          ) {
+            await this.handleNotificationOptIn(
+              change.value.sender.id,
+              change.value.optin,
+              eventCreatedAt,
+            );
             continue;
           }
-          if ((change.field === 'messages' || change.field === 'messaging_postbacks') && change.value) {
+          if (
+            (change.field === 'messages' || change.field === 'messaging_postbacks') &&
+            change.value
+          ) {
             const val = change.value;
             const senderId = val.sender?.id;
             if (!senderId || val.message?.is_echo) continue;
@@ -2136,11 +2256,13 @@ export class MetaInstagramBotService {
               {},
               {
                 persistInInboxMode,
-                fallbackOpId: fallbackPrefix ? `${fallbackPrefix}:e${entryIdx}:c${chIdx}` : undefined,
+                fallbackOpId: fallbackPrefix
+                  ? `${fallbackPrefix}:e${entryIdx}:c${chIdx}`
+                  : undefined,
                 activeWebhookEventId,
                 activeClaimToken,
                 eventCreatedAt,
-              }
+              },
             );
           }
         }
@@ -2158,10 +2280,12 @@ export class MetaInstagramBotService {
     attachmentTitle?: string | null,
     delivery?: WebhookDeliveryContext,
     hasShareAttachment: boolean = false,
-    attachmentThumbnailUrl?: string | null
+    attachmentThumbnailUrl?: string | null,
   ): Promise<void> {
     if (isHostedOrProductionEnvironment()) {
-      console.log(`[MetaIG] Incoming DM from Instagram user ${senderId}: [${text ? text.length : 0} chars redacted]`);
+      console.log(
+        `[MetaIG] Incoming DM from Instagram user ${senderId}: [${text ? text.length : 0} chars redacted]`,
+      );
     } else {
       console.log(`[MetaIG] Incoming DM from Instagram user ${senderId}: "${text}"`);
     }
@@ -2172,12 +2296,12 @@ export class MetaInstagramBotService {
     if (!mediaLink && hasShareAttachment) {
       const loggedText = isHostedOrProductionEnvironment() ? '[REDACTED]' : text;
       console.warn(
-        `[MetaIG] Inbound share attachment from ${senderId} had no resolvable media link (text="${loggedText}", attachmentType="${attachmentType}")`
+        `[MetaIG] Inbound share attachment from ${senderId} had no resolvable media link (text="${loggedText}", attachmentType="${attachmentType}")`,
       );
       await this.deliverReply(
         senderId,
         `ℹ️ I couldn't access that shared item. Make sure it's a public Reel or Post!`,
-        delivery
+        delivery,
       );
       return;
     }
@@ -2192,435 +2316,491 @@ export class MetaInstagramBotService {
       this.inFlightShares.set(senderId, shareCtx);
       try {
         const { shortcode, pathType, matchedText } = mediaLink;
-      const remaining = text.replace(matchedText, '').trim();
-      const isRetryAttempt = delivery && 'pinnedShareDuration' in delivery.retryState;
-      let customDuration =
-        isRetryAttempt
+        const remaining = text.replace(matchedText, '').trim();
+        const isRetryAttempt = delivery && 'pinnedShareDuration' in delivery.retryState;
+        let customDuration = isRetryAttempt
           ? delivery.retryState.pinnedShareDuration
           : parseDuration(remaining, new Date(), senderTz);
 
-      if (!customDuration && !isRetryAttempt) {
-        const hint = this.takeRecentDurationHint(senderId);
-        if (hint) {
-          customDuration = hint;
-          shareCtx.acceptedDuration = customDuration;
+        if (!customDuration && !isRetryAttempt) {
+          const hint = this.takeRecentDurationHint(senderId);
+          if (hint) {
+            customDuration = hint;
+            shareCtx.acceptedDuration = customDuration;
+          }
         }
-      }
-      if (delivery && !isRetryAttempt) {
-        delivery.retryState.pinnedShareDuration = customDuration;
-      }
-
-      // Fetch public metadata (probe /p/ first for post links, /reel/ first for reel/tv links)
-      const preferredPath = pathType === 'p' ? 'p' : 'reel';
-      const [meta, existingItem] = await Promise.all([
-        fetchReelMetadata(shortcode, undefined, preferredPath),
-        Repository.getSavedItemByShortcode(shortcode, senderId),
-      ]);
-
-      // If duration text arrived while metadata was fetching:
-      // Keep duration matched to active share until it finishes (no short expiry on active share)
-      if (!customDuration && shareCtx.acceptedDuration) {
-        customDuration = shareCtx.acceptedDuration;
-        if (delivery) {
+        if (delivery && !isRetryAttempt) {
           delivery.retryState.pinnedShareDuration = customDuration;
         }
-      } else if (!customDuration) {
-        const hint = this.takeRecentDurationHint(senderId);
-        if (hint) {
-          customDuration = hint;
-          shareCtx.acceptedDuration = customDuration;
+
+        // Fetch public metadata (probe /p/ first for post links, /reel/ first for reel/tv links)
+        const preferredPath = pathType === 'p' ? 'p' : 'reel';
+        const [meta, existingItem] = await Promise.all([
+          fetchReelMetadata(shortcode, undefined, preferredPath),
+          Repository.getSavedItemByShortcode(shortcode, senderId),
+        ]);
+
+        // If duration text arrived while metadata was fetching:
+        // Keep duration matched to active share until it finishes (no short expiry on active share)
+        if (!customDuration && shareCtx.acceptedDuration) {
+          customDuration = shareCtx.acceptedDuration;
+          if (delivery) {
+            delivery.retryState.pinnedShareDuration = customDuration;
+          }
+        } else if (!customDuration) {
+          const hint = this.takeRecentDurationHint(senderId);
+          if (hint) {
+            customDuration = hint;
+            shareCtx.acceptedDuration = customDuration;
+            if (delivery) {
+              delivery.retryState.pinnedShareDuration = customDuration;
+            }
+          }
+        }
+
+        // Read-only metadata reuse from another row with the same shortcode if this sender has no row yet
+        const metadataFallbackItem = existingItem
+          ? null
+          : await Repository.getSavedItemByShortcode(shortcode);
+        const metadataSeed = existingItem || metadataFallbackItem;
+
+        const { mediaType, canonicalUrl } = resolveInboundMediaClassification({
+          shortcode,
+          pathType,
+          matchedText,
+          isClips: meta.isClips,
+          mediaKind: meta.mediaKind,
+          attachmentType,
+          existing: metadataSeed,
+        });
+
+        const activeOwner = String(existingItem?.instagram_sender_id || '').trim();
+        if (
+          existingItem &&
+          existingItem.watch_status === 'watch_later' &&
+          activeOwner !== senderId
+        ) {
+          console.warn(
+            `[MetaIG] Rejected Watch Later update for ${shortcode} from sender ${senderId}: active reminder already exists (${activeOwner ? 'another sender' : 'unattributed admin/UI'}).`,
+          );
+          await this.deliverReply(
+            senderId,
+            formatSenderConflictRejectionMessage(mediaType),
+            delivery,
+          );
+          return;
+        }
+
+        const validHandle = extractPublicCreatorUsername({ username: meta.username || '' });
+        const existingCreator = metadataSeed?.creator;
+        const existingHandle = extractPublicCreatorUsername(existingCreator);
+        const explicitMentionMatch =
+          remaining.match(/(?:^|\s)@([a-zA-Z0-9._]+)/) || text.match(/(?:^|\s)@([a-zA-Z0-9._]+)/);
+        const mentionHandle = explicitMentionMatch
+          ? extractCreatorQuery(`@${explicitMentionMatch[1]}`)
+          : null;
+
+        let creator: NonNullable<typeof existingCreator>;
+        if (!validHandle && !meta.displayName && existingCreator && !mentionHandle) {
+          creator = existingCreator;
+        } else {
+          const resolvedHandle = validHandle || existingHandle || mentionHandle;
+          const matchesExistingHandle = Boolean(
+            resolvedHandle &&
+            existingHandle &&
+            resolvedHandle.toLowerCase() === existingHandle.toLowerCase(),
+          );
+          const reuseExistingCreatorId =
+            matchesExistingHandle || (!validHandle && !mentionHandle && Boolean(existingCreator));
+          const creatorExternalId = reuseExistingCreatorId
+            ? existingCreator!.instagram_user_id
+            : resolvedHandle
+              ? `creator_${resolvedHandle}`
+              : `creator_unattributed_${shortcode}`;
+
+          creator = await Repository.upsertCreator({
+            instagram_user_id: creatorExternalId,
+            username: resolvedHandle || existingCreator?.username || 'Instagram Creator',
+            display_name:
+              meta.displayName ||
+              existingCreator?.display_name ||
+              resolvedHandle ||
+              'Instagram Creator',
+            profile_picture_url: existingCreator?.profile_picture_url || meta.thumbnailUrl || null,
+          });
+        }
+
+        const instagramMediaId = existingItem?.instagram_media_id || `dm_${senderId}_${shortcode}`;
+        const cleanAttachmentTitle = attachmentTitle?.trim() || null;
+        const caption =
+          meta.caption ||
+          cleanAttachmentTitle ||
+          existingItem?.caption ||
+          metadataFallbackItem?.caption ||
+          null;
+        const thumbnailUrl =
+          meta.thumbnailUrl ||
+          attachmentThumbnailUrl ||
+          existingItem?.thumbnail_url ||
+          metadataFallbackItem?.thumbnail_url ||
+          null;
+        const nowIso = new Date().toISOString();
+        const takenAt = existingItem?.taken_at || nowIso;
+        // Preserve native IG membership/save date for existing IG items; new DM shares live under "Sent to Bot" (false, saved_at=null)
+        const isSavedOnInstagram = existingItem
+          ? existingItem.is_saved_on_instagram !== false
+          : false;
+        const savedAt = existingItem ? (existingItem.saved_at ?? null) : null;
+        const firstDetectedAt = existingItem?.first_detected_at || nowIso;
+        const saveOrderRank = existingItem?.save_order_rank ?? 1;
+
+        const creatorLine = formatAddedToWatchLaterCreatorBlock({
+          username: creator.username,
+          display_name: creator.display_name,
+        });
+
+        const isAlreadyInWatchLater =
+          delivery?.retryState?.pinnedIsAlreadyInWatchLater !== undefined
+            ? delivery.retryState.pinnedIsAlreadyInWatchLater
+            : Boolean(existingItem && existingItem.watch_status === 'watch_later');
+
+        if (delivery && delivery.retryState.pinnedIsAlreadyInWatchLater === undefined) {
+          delivery.retryState.pinnedIsAlreadyInWatchLater = isAlreadyInWatchLater;
+        }
+
+        const addedHeading = isAlreadyInWatchLater
+          ? mediaType === 'post'
+            ? '🖼️ Already added to your Watch Later!'
+            : '🎬 Already added to your Watch Later!'
+          : mediaType === 'post'
+            ? '🖼️ Added post to your Watch Later!'
+            : '🎬 Added to your Watch Later!';
+
+        // Final check: if duration arrived while creator was being upserted
+        if (shareCtx.acceptedDuration) {
+          customDuration = shareCtx.acceptedDuration;
           if (delivery) {
             delivery.retryState.pinnedShareDuration = customDuration;
           }
         }
-      }
 
-      // Read-only metadata reuse from another row with the same shortcode if this sender has no row yet
-      const metadataFallbackItem = existingItem
-        ? null
-        : await Repository.getSavedItemByShortcode(shortcode);
-      const metadataSeed = existingItem || metadataFallbackItem;
-
-      const { mediaType, canonicalUrl } = resolveInboundMediaClassification({
-        shortcode,
-        pathType,
-        matchedText,
-        isClips: meta.isClips,
-        mediaKind: meta.mediaKind,
-        attachmentType,
-        existing: metadataSeed,
-      });
-
-      const activeOwner = String(existingItem?.instagram_sender_id || '').trim();
-      if (
-        existingItem &&
-        existingItem.watch_status === 'watch_later' &&
-        activeOwner !== senderId
-      ) {
-        console.warn(
-          `[MetaIG] Rejected Watch Later update for ${shortcode} from sender ${senderId}: active reminder already exists (${activeOwner ? 'another sender' : 'unattributed admin/UI'}).`
-        );
-        await this.deliverReply(senderId, formatSenderConflictRejectionMessage(mediaType), delivery);
-        return;
-      }
-
-      const validHandle = extractPublicCreatorUsername({ username: meta.username });
-      const existingCreator = metadataSeed?.creator;
-      const existingHandle = extractPublicCreatorUsername(existingCreator);
-      const explicitMentionMatch =
-        remaining.match(/(?:^|\s)@([a-zA-Z0-9._]+)/) || text.match(/(?:^|\s)@([a-zA-Z0-9._]+)/);
-      const mentionHandle = explicitMentionMatch
-        ? extractCreatorQuery(`@${explicitMentionMatch[1]}`)
-        : null;
-
-      let creator: NonNullable<typeof existingCreator>;
-      if (!validHandle && !meta.displayName && existingCreator && !mentionHandle) {
-        creator = existingCreator;
-      } else {
-        const resolvedHandle = validHandle || existingHandle || mentionHandle;
-        const matchesExistingHandle =
-          Boolean(resolvedHandle && existingHandle && resolvedHandle.toLowerCase() === existingHandle.toLowerCase());
-        const reuseExistingCreatorId = matchesExistingHandle || (!validHandle && !mentionHandle && Boolean(existingCreator));
-        const creatorExternalId = reuseExistingCreatorId
-          ? existingCreator!.instagram_user_id
-          : resolvedHandle
-            ? `creator_${resolvedHandle}`
-            : `creator_unattributed_${shortcode}`;
-
-        creator = await Repository.upsertCreator({
-          instagram_user_id: creatorExternalId,
-          username: resolvedHandle || existingCreator?.username || 'Instagram Creator',
-          display_name: meta.displayName || existingCreator?.display_name || resolvedHandle || 'Instagram Creator',
-          profile_picture_url: existingCreator?.profile_picture_url || meta.thumbnailUrl || null,
-        });
-      }
-
-      const instagramMediaId = existingItem?.instagram_media_id || `dm_${senderId}_${shortcode}`;
-      const cleanAttachmentTitle = attachmentTitle?.trim() || null;
-      const caption =
-        meta.caption ||
-        cleanAttachmentTitle ||
-        existingItem?.caption ||
-        metadataFallbackItem?.caption ||
-        null;
-      const thumbnailUrl =
-        meta.thumbnailUrl ||
-        attachmentThumbnailUrl ||
-        existingItem?.thumbnail_url ||
-        metadataFallbackItem?.thumbnail_url ||
-        null;
-      const nowIso = new Date().toISOString();
-      const takenAt = existingItem?.taken_at || nowIso;
-      // Preserve native IG membership/save date for existing IG items; new DM shares live under "Sent to Bot" (false, saved_at=null)
-      const isSavedOnInstagram = existingItem ? existingItem.is_saved_on_instagram !== false : false;
-      const savedAt = existingItem ? (existingItem.saved_at ?? null) : null;
-      const firstDetectedAt = existingItem?.first_detected_at || nowIso;
-      const saveOrderRank = existingItem?.save_order_rank ?? 1;
-
-      const creatorLine = formatAddedToWatchLaterCreatorBlock({
-        username: creator.username,
-        display_name: creator.display_name,
-      });
-
-      const isAlreadyInWatchLater =
-        delivery?.retryState?.pinnedIsAlreadyInWatchLater !== undefined
-          ? delivery.retryState.pinnedIsAlreadyInWatchLater
-          : Boolean(existingItem && existingItem.watch_status === 'watch_later');
-
-      if (delivery && delivery.retryState.pinnedIsAlreadyInWatchLater === undefined) {
-        delivery.retryState.pinnedIsAlreadyInWatchLater = isAlreadyInWatchLater;
-      }
-
-      const addedHeading = isAlreadyInWatchLater
-        ? (mediaType === 'post' ? '🖼️ Already added to your Watch Later!' : '🎬 Already added to your Watch Later!')
-        : (mediaType === 'post' ? '🖼️ Added post to your Watch Later!' : '🎬 Added to your Watch Later!');
-
-      // Final check: if duration arrived while creator was being upserted
-      if (shareCtx.acceptedDuration) {
-        customDuration = shareCtx.acceptedDuration;
-        if (delivery) {
-          delivery.retryState.pinnedShareDuration = customDuration;
-        }
-      }
-
-      const nextReminder = customDuration
-        ? customDuration.targetDate.toISOString()
-        : (isAlreadyInWatchLater && existingItem ? (existingItem.next_reminder_at ?? null) : null);
-      const reminderIntervalSeconds = customDuration
-        ? customDuration.seconds
-        : (isAlreadyInWatchLater && existingItem ? (existingItem.reminder_interval_seconds ?? null) : null);
-      const awaitingUntil = customDuration
-        ? null
-        : (isAlreadyInWatchLater && existingItem
+        const nextReminder = customDuration
+          ? customDuration.targetDate.toISOString()
+          : isAlreadyInWatchLater && existingItem
+            ? (existingItem.next_reminder_at ?? null)
+            : null;
+        const reminderIntervalSeconds = customDuration
+          ? customDuration.seconds
+          : isAlreadyInWatchLater && existingItem
+            ? (existingItem.reminder_interval_seconds ?? null)
+            : null;
+        const awaitingUntil = customDuration
+          ? null
+          : isAlreadyInWatchLater && existingItem
             ? (existingItem.awaiting_reminder_choice_until ?? null)
-            : new Date(Date.now() + 10 * 60 * 1000).toISOString());
+            : new Date(Date.now() + 10 * 60 * 1000).toISOString();
 
-      let savedReel: SavedReel | null = null;
-      try {
-        if (delivery?.retryState?.savedReelId) {
-          savedReel = await Repository.getSavedItemById(delivery.retryState.savedReelId);
+        let savedReel: SavedReel | null = null;
+        try {
+          if (delivery?.retryState?.savedReelId) {
+            savedReel = await Repository.getSavedItemById(delivery.retryState.savedReelId);
+            if (!savedReel) {
+              console.warn(
+                `[MetaIG] Retry of share for ${shortcode} was undone/cancelled; aborting re-insertion.`,
+              );
+              if (delivery.opId) this.markWebhookMidCompleted(delivery.opId);
+              return;
+            }
+          }
           if (!savedReel) {
-            console.warn(
-              `[MetaIG] Retry of share for ${shortcode} was undone/cancelled; aborting re-insertion.`
+            savedReel = await Repository.upsertSavedReel(
+              {
+                instagram_media_id: instagramMediaId,
+                shortcode,
+                reel_url: canonicalUrl,
+                media_type: mediaType,
+                creator_id: creator.id,
+                caption,
+                thumbnail_url: thumbnailUrl,
+                taken_at: takenAt,
+                saved_at: savedAt,
+                first_detected_at: firstDetectedAt,
+                save_order_rank: saveOrderRank,
+                watch_status: 'watch_later',
+                reminder_interval_seconds: reminderIntervalSeconds,
+                next_reminder_at: nextReminder,
+                awaiting_reminder_choice_until: awaitingUntil,
+                is_saved_on_instagram: isSavedOnInstagram,
+                instagram_sender_id: senderId,
+              },
+              {
+                preserveExistingSchedule: Boolean(isAlreadyInWatchLater && !customDuration),
+                resolveCreator: async () => {
+                  const refreshed = await Repository.upsertCreator({
+                    instagram_user_id: creator.instagram_user_id,
+                    username: creator.username,
+                    display_name: creator.display_name,
+                  });
+                  return refreshed.id;
+                },
+              },
             );
-            if (delivery.opId) this.markWebhookMidCompleted(delivery.opId);
+            if (savedReel && delivery) {
+              delivery.retryState.savedReelId = savedReel.id;
+            }
+          }
+          shareCtx.savedReel = savedReel ?? undefined;
+          shareCtx.saveCompleted = true;
+          if (savedReel) {
+            this.recordLastConfirmedAddition(senderId, savedReel.id);
+          }
+          const lateDurationCandidate =
+            shareCtx.acceptedDuration ?? delivery?.retryState?.pinnedLateDuration ?? null;
+
+          if (lateDurationCandidate && savedReel) {
+            const targetDuration = lateDurationCandidate;
+            if (delivery) {
+              delivery.retryState.pinnedLateDuration = targetDuration;
+              if (!delivery.retryState.pinnedLateScheduleSnapshot) {
+                delivery.retryState.pinnedLateScheduleSnapshot = {
+                  expectedNextReminderAt: savedReel.next_reminder_at ?? null,
+                  expectedIntervalSeconds: savedReel.reminder_interval_seconds ?? null,
+                  expectedAwaitingUntil: savedReel.awaiting_reminder_choice_until ?? null,
+                  expectedWatchStatus: savedReel.watch_status,
+                };
+              }
+            }
+
+            let applied = Boolean(delivery?.retryState?.lateDurationWriteCommitted);
+            if (!applied) {
+              const requestedNextIso = targetDuration.targetDate.toISOString();
+              if (savedReel.next_reminder_at === requestedNextIso) {
+                applied = true;
+              } else {
+                const snap = delivery?.retryState?.pinnedLateScheduleSnapshot;
+                applied = await Repository.updateReminderSchedule(
+                  savedReel.id,
+                  requestedNextIso,
+                  targetDuration.seconds,
+                  {
+                    expectedNextReminderAt: snap
+                      ? snap.expectedNextReminderAt
+                      : (savedReel.next_reminder_at ?? null),
+                    expectedIntervalSeconds: snap
+                      ? snap.expectedIntervalSeconds
+                      : (savedReel.reminder_interval_seconds ?? null),
+                    expectedAwaitingReminderChoiceUntil: snap
+                      ? snap.expectedAwaitingUntil
+                      : (savedReel.awaiting_reminder_choice_until ?? null),
+                    ...(snap?.expectedWatchStatus
+                      ? { expectedWatchStatus: snap.expectedWatchStatus }
+                      : savedReel.watch_status
+                        ? { expectedWatchStatus: savedReel.watch_status }
+                        : {}),
+                  },
+                );
+              }
+              if (applied && delivery) {
+                delivery.retryState.lateDurationWriteCommitted = true;
+              }
+            }
+
+            if (applied) {
+              customDuration = targetDuration;
+              if (delivery) {
+                delivery.retryState.pinnedShareDuration = customDuration;
+              }
+            } else {
+              customDuration = null;
+            }
+          }
+          if (delivery) {
+            delivery.stateMutated = true;
+            if (savedReel) {
+              delivery.retryState.pinnedDurationTargetReel = savedReel;
+              delivery.retryState.expectedNextReminderAt = savedReel.next_reminder_at ?? null;
+              delivery.retryState.pinnedDurationUpdatesReshare = true;
+            }
+            if (delivery.opId) {
+              this.markWebhookMutationCommitted(delivery.opId);
+            }
+          }
+        } catch (error) {
+          if (error instanceof SenderReminderConflictError) {
+            console.warn(
+              `[MetaIG] Concurrent Watch Later conflict for ${shortcode} from sender ${senderId}; existing reminder preserved.`,
+            );
+            await this.deliverReply(
+              senderId,
+              formatSenderConflictRejectionMessage(mediaType),
+              delivery,
+            );
             return;
           }
-        }
-        if (!savedReel) {
-          savedReel = await Repository.upsertSavedReel({
-            instagram_media_id: instagramMediaId,
-            shortcode,
-            reel_url: canonicalUrl,
-            media_type: mediaType,
-            creator_id: creator.id,
-            caption,
-            thumbnail_url: thumbnailUrl,
-            taken_at: takenAt,
-            saved_at: savedAt,
-            first_detected_at: firstDetectedAt,
-            save_order_rank: saveOrderRank,
-            watch_status: 'watch_later',
-            reminder_interval_seconds: reminderIntervalSeconds,
-            next_reminder_at: nextReminder,
-            awaiting_reminder_choice_until: awaitingUntil,
-            is_saved_on_instagram: isSavedOnInstagram,
-            instagram_sender_id: senderId,
-          }, {
-            preserveExistingSchedule: Boolean(isAlreadyInWatchLater && !customDuration),
-          });
-          if (savedReel && delivery) {
-            delivery.retryState.savedReelId = savedReel.id;
+          if (error instanceof SenderDeletionBarrierError) {
+            console.warn(
+              `[MetaIG] Reel save rejected for sender ${senderId}: deletion barrier active.`,
+            );
+            await this.deliverReply(
+              senderId,
+              `⏳ Your account data was recently deleted. Please wait 60 seconds before sharing new reels.`,
+              delivery,
+            );
+            return;
           }
+          throw error;
         }
-        shareCtx.savedReel = savedReel;
-        shareCtx.saveCompleted = true;
-        if (savedReel) {
-          this.recordLastConfirmedAddition(senderId, savedReel.id);
-        }
-        const lateDurationCandidate = shareCtx.acceptedDuration ?? delivery?.retryState?.pinnedLateDuration ?? null;
 
-        if (lateDurationCandidate && savedReel) {
-          const targetDuration = lateDurationCandidate;
-          if (delivery) {
-            delivery.retryState.pinnedLateDuration = targetDuration;
-            if (!delivery.retryState.pinnedLateScheduleSnapshot) {
-              delivery.retryState.pinnedLateScheduleSnapshot = {
-                expectedNextReminderAt: savedReel.next_reminder_at ?? null,
-                expectedIntervalSeconds: savedReel.reminder_interval_seconds ?? null,
-                expectedAwaitingUntil: savedReel.awaiting_reminder_choice_until ?? null,
-                expectedWatchStatus: savedReel.watch_status,
-              };
-            }
+        if (customDuration) {
+          // User provided a specific time along with the item or right before it!
+          const isBeyond24 = isScheduleBeyond24Hours(customDuration.targetDate);
+          const reminderActionLabel = isAlreadyInWatchLater
+            ? 'Reminder updated for:'
+            : 'Reminder set for:';
+          let reply = `${addedHeading}${creatorLine}\n\n⏰ ${reminderActionLabel} ${customDuration.label} (${customDuration.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
+          if (isBeyond24) {
+            reply += `\n\n${format24HourWindowNotice()}`;
           }
-
-          let applied = Boolean(delivery?.retryState?.lateDurationWriteCommitted);
-          if (!applied) {
-            const requestedNextIso = targetDuration.targetDate.toISOString();
-            if (savedReel.next_reminder_at === requestedNextIso) {
-              applied = true;
-            } else {
-              const snap = delivery?.retryState?.pinnedLateScheduleSnapshot;
-              applied = await Repository.updateReminderSchedule(
-                savedReel.id,
-                requestedNextIso,
-                targetDuration.seconds,
-                {
-                  expectedNextReminderAt: snap ? snap.expectedNextReminderAt : (savedReel.next_reminder_at ?? null),
-                  expectedIntervalSeconds: snap ? snap.expectedIntervalSeconds : (savedReel.reminder_interval_seconds ?? null),
-                  expectedAwaitingReminderChoiceUntil: snap ? snap.expectedAwaitingUntil : (savedReel.awaiting_reminder_choice_until ?? null),
-                  ...(snap?.expectedWatchStatus ? { expectedWatchStatus: snap.expectedWatchStatus } : (savedReel.watch_status ? { expectedWatchStatus: savedReel.watch_status } : {})),
-                }
-              );
-            }
-            if (applied && delivery) {
-              delivery.retryState.lateDurationWriteCommitted = true;
-            }
+          if (senderTz === 'UTC') {
+            reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
           }
-
-          if (applied) {
-            customDuration = targetDuration;
-            if (delivery) {
-              delivery.retryState.pinnedShareDuration = customDuration;
-            }
-          } else {
-            customDuration = null;
+          await this.deliverReply(senderId, reply, delivery);
+          if (isBeyond24 && savedReel) {
+            await this.maybeSendNotificationOptInPrompt(senderId, savedReel.id, senderTz, delivery);
           }
-        }
-        if (delivery) {
-          delivery.stateMutated = true;
+        } else if (isAlreadyInWatchLater) {
           if (savedReel) {
-            delivery.retryState.pinnedDurationTargetReel = savedReel;
-            delivery.retryState.expectedNextReminderAt = savedReel.next_reminder_at ?? null;
-            delivery.retryState.pinnedDurationUpdatesReshare = true;
+            this.recordLastConfirmedAddition(senderId, savedReel.id);
+            this.recordReshareInteraction(savedReel.id);
           }
-          if (delivery.opId) {
-            this.markWebhookMutationCommitted(delivery.opId);
+          const activeNextReminder = savedReel
+            ? savedReel.next_reminder_at
+            : existingItem?.next_reminder_at;
+          let reply = `${addedHeading}${creatorLine}\n\n`;
+          if (activeNextReminder) {
+            const scheduledTimeStr = formatTargetTime(
+              new Date(activeNextReminder),
+              new Date(),
+              senderTz,
+            );
+            reply += `⏰ Reminder is currently set for: ${scheduledTimeStr}.\n\nReply with a new time (e.g. "30m", "2h", "tomorrow at 5pm") to update it, or "watched" when done!`;
+          } else {
+            reply += `⏰ No active reminder is set for this item.\n\nReply with a time (e.g. "30m", "2h", "tomorrow at 5pm") to set one, or "watched" when done!`;
           }
-        }
-      } catch (error) {
-        if (error instanceof SenderReminderConflictError) {
-          console.warn(
-            `[MetaIG] Concurrent Watch Later conflict for ${shortcode} from sender ${senderId}; existing reminder preserved.`
-          );
-          await this.deliverReply(senderId, formatSenderConflictRejectionMessage(mediaType), delivery);
-          return;
-        }
-        if (error instanceof SenderDeletionBarrierError) {
-          console.warn(
-            `[MetaIG] Reel save rejected for sender ${senderId}: deletion barrier active.`
-          );
-          await this.deliverReply(
-            senderId,
-            `⏳ Your account data was recently deleted. Please wait 60 seconds before sharing new reels.`,
-            delivery
-          );
-          return;
-        }
-        throw error;
-      }
+          if (senderTz === 'UTC') {
+            reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz London" or "tz IST") to set your local timezone.`;
+          }
 
-      if (customDuration) {
-        // User provided a specific time along with the item or right before it!
-        const isBeyond24 = isScheduleBeyond24Hours(customDuration.targetDate);
-        const reminderActionLabel = isAlreadyInWatchLater ? 'Reminder updated for:' : 'Reminder set for:';
-        let reply = `${addedHeading}${creatorLine}\n\n⏰ ${reminderActionLabel} ${customDuration.label} (${customDuration.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
-        if (isBeyond24) {
-          reply += `\n\n${format24HourWindowNotice()}`;
-        }
-        if (senderTz === 'UTC') {
-          reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
-        }
-        await this.deliverReply(senderId, reply, delivery);
-        if (isBeyond24 && savedReel) {
-          await this.maybeSendNotificationOptInPrompt(senderId, savedReel.id, senderTz, delivery);
-        }
-      } else if (isAlreadyInWatchLater) {
-        if (savedReel) {
-          this.recordLastConfirmedAddition(senderId, savedReel.id);
-          this.recordReshareInteraction(savedReel.id);
-        }
-        const activeNextReminder = savedReel ? savedReel.next_reminder_at : existingItem?.next_reminder_at;
-        let reply = `${addedHeading}${creatorLine}\n\n`;
-        if (activeNextReminder) {
-          const scheduledTimeStr = formatTargetTime(new Date(activeNextReminder), new Date(), senderTz);
-          reply += `⏰ Reminder is currently set for: ${scheduledTimeStr}.\n\nReply with a new time (e.g. "30m", "2h", "tomorrow at 5pm") to update it, or "watched" when done!`;
+          if (this.pendingSharePrompts.has(senderId)) {
+            await this.flushPendingSharePrompt(senderId);
+          }
+
+          if (hasShareAttachment && this.shareDebounceDelayMs > 0 && !getWorkerWaitUntil()) {
+            await this.serializePromptOperation(senderId, async () => {
+              if (customDuration || shareCtx.acceptedDuration) return;
+              const promptReel = savedReel
+                ? { ...savedReel, creator }
+                : await Repository.getSavedItemByShortcode(shortcode, senderId);
+              if (promptReel) {
+                const promptOpId = delivery?.opId;
+                const promptRawMid = delivery?.rawMid;
+                if (delivery) {
+                  delivery.isDeferredReply = true;
+                }
+
+                const shareId = shareCtx.shareId;
+                const timer = setTimeout(async () => {
+                  await this.flushPendingSharePrompt(senderId, shareId);
+                }, this.shareDebounceDelayMs);
+
+                this.pendingSharePrompts.set(senderId, {
+                  timer,
+                  reel: promptReel,
+                  delivery,
+                  promptText: reply,
+                  addedHeading,
+                  creatorLine,
+                  defaultReminderFormatted: '',
+                  senderTz,
+                  opId: promptOpId,
+                  rawMid: promptRawMid,
+                  shareId,
+                  isAlreadyInWatchLater: true,
+                });
+              }
+            });
+            return;
+          }
+
+          await this.deliverReply(senderId, reply, delivery);
         } else {
-          reply += `⏰ No active reminder is set for this item.\n\nReply with a time (e.g. "30m", "2h", "tomorrow at 5pm") to set one, or "watched" when done!`;
-        }
-        if (senderTz === 'UTC') {
-          reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz London" or "tz IST") to set your local timezone.`;
-        }
+          // No time provided; wait up to 10 minutes for user choice before defaulting to 10 hours
+          if (savedReel) this.recordShareChoice(savedReel, false);
+          const defaultTriggerDate = new Date(Date.now() + (10 * 60 + 10 * 3600) * 1000);
+          const defaultTriggerStr = formatTargetTime(defaultTriggerDate, new Date(), senderTz);
+          const promptQuestion =
+            mediaType === 'post'
+              ? '⏰ When should I remind you to view this?'
+              : '⏰ When should I remind you to watch this?';
 
-        if (this.pendingSharePrompts.has(senderId)) {
-          await this.flushPendingSharePrompt(senderId);
-        }
+          let reply = `${addedHeading}${creatorLine}\n\n${promptQuestion}\nReply with a time (e.g. "30m", "2h", "tomorrow at 5pm", or "remind me in 5 days").\n\n⏳ If you don't reply within 10 mins, I'll automatically set a reminder for 10 hours from now (${defaultTriggerStr})!`;
+          if (senderTz === 'UTC') {
+            reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz London" or "tz IST") to set your local timezone.`;
+          }
 
-        if (hasShareAttachment && this.shareDebounceDelayMs > 0 && !getWorkerWaitUntil()) {
-          await this.serializePromptOperation(senderId, async () => {
-            if (customDuration || shareCtx.acceptedDuration) return;
-            const promptReel = savedReel
-              ? { ...savedReel, creator }
-              : await Repository.getSavedItemByShortcode(shortcode, senderId);
-            if (promptReel) {
-              const promptOpId = delivery?.opId;
-              const promptRawMid = delivery?.rawMid;
-              if (delivery) {
-                delivery.isDeferredReply = true;
+          if (this.pendingSharePrompts.has(senderId)) {
+            await this.flushPendingSharePrompt(senderId);
+          }
+
+          if (hasShareAttachment && this.shareDebounceDelayMs > 0 && !getWorkerWaitUntil()) {
+            await this.serializePromptOperation(senderId, async () => {
+              if (customDuration || shareCtx.acceptedDuration) return;
+              const promptReel = savedReel
+                ? { ...savedReel, creator }
+                : await Repository.getSavedItemByShortcode(shortcode, senderId);
+              if (promptReel) {
+                if (promptReel.next_reminder_at && !promptReel.awaiting_reminder_choice_until) {
+                  return;
+                }
+                const promptOpId = delivery?.opId;
+                const promptRawMid = delivery?.rawMid;
+                if (delivery) {
+                  delivery.isDeferredReply = true;
+                }
+
+                const shareId = shareCtx.shareId;
+                const timer = setTimeout(async () => {
+                  await this.flushPendingSharePrompt(senderId, shareId);
+                }, this.shareDebounceDelayMs);
+
+                this.pendingSharePrompts.set(senderId, {
+                  timer,
+                  reel: promptReel,
+                  delivery,
+                  promptText: reply,
+                  addedHeading,
+                  creatorLine,
+                  defaultReminderFormatted: defaultTriggerStr,
+                  senderTz,
+                  opId: promptOpId,
+                  rawMid: promptRawMid,
+                  shareId,
+                  isAlreadyInWatchLater: false,
+                });
               }
+            });
+            return;
+          }
 
-              const shareId = shareCtx.shareId;
-              const timer = setTimeout(async () => {
-                await this.flushPendingSharePrompt(senderId, shareId);
-              }, this.shareDebounceDelayMs);
-
-              this.pendingSharePrompts.set(senderId, {
-                timer,
-                reel: promptReel,
-                delivery,
-                promptText: reply,
-                addedHeading,
-                creatorLine,
-                defaultReminderFormatted: '',
-                senderTz,
-                opId: promptOpId,
-                rawMid: promptRawMid,
-                shareId,
-                isAlreadyInWatchLater: true,
-              });
-            }
-          });
-          return;
+          await this.deliverReply(senderId, reply, delivery);
         }
-
-        await this.deliverReply(senderId, reply, delivery);
-      } else {
-        // No time provided; wait up to 10 minutes for user choice before defaulting to 10 hours
-        if (savedReel) this.recordShareChoice(savedReel, false);
-        const defaultTriggerDate = new Date(Date.now() + (10 * 60 + 10 * 3600) * 1000);
-        const defaultTriggerStr = formatTargetTime(defaultTriggerDate, new Date(), senderTz);
-        const promptQuestion = mediaType === 'post'
-          ? '⏰ When should I remind you to view this?'
-          : '⏰ When should I remind you to watch this?';
-
-        let reply = `${addedHeading}${creatorLine}\n\n${promptQuestion}\nReply with a time (e.g. "30m", "2h", "tomorrow at 5pm", or "remind me in 5 days").\n\n⏳ If you don't reply within 10 mins, I'll automatically set a reminder for 10 hours from now (${defaultTriggerStr})!`;
-        if (senderTz === 'UTC') {
-          reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz London" or "tz IST") to set your local timezone.`;
+      } finally {
+        if (this.inFlightShares.get(senderId)?.shareId === currentShareId) {
+          this.inFlightShares.delete(senderId);
         }
-
-        if (this.pendingSharePrompts.has(senderId)) {
-          await this.flushPendingSharePrompt(senderId);
-        }
-
-        if (hasShareAttachment && this.shareDebounceDelayMs > 0 && !getWorkerWaitUntil()) {
-          await this.serializePromptOperation(senderId, async () => {
-            if (customDuration || shareCtx.acceptedDuration) return;
-            const promptReel = savedReel
-              ? { ...savedReel, creator }
-              : await Repository.getSavedItemByShortcode(shortcode, senderId);
-            if (promptReel) {
-              if (promptReel.next_reminder_at && !promptReel.awaiting_reminder_choice_until) {
-                return;
-              }
-              const promptOpId = delivery?.opId;
-              const promptRawMid = delivery?.rawMid;
-              if (delivery) {
-                delivery.isDeferredReply = true;
-              }
-
-              const shareId = shareCtx.shareId;
-              const timer = setTimeout(async () => {
-                await this.flushPendingSharePrompt(senderId, shareId);
-              }, this.shareDebounceDelayMs);
-
-              this.pendingSharePrompts.set(senderId, {
-                timer,
-                reel: promptReel,
-                delivery,
-                promptText: reply,
-                addedHeading,
-                creatorLine,
-                defaultReminderFormatted: defaultTriggerStr,
-                senderTz,
-                opId: promptOpId,
-                rawMid: promptRawMid,
-                shareId,
-                isAlreadyInWatchLater: false,
-              });
-            }
-          });
-          return;
-        }
-
-        await this.deliverReply(senderId, reply, delivery);
       }
-    } finally {
-      if (this.inFlightShares.get(senderId)?.shareId === currentShareId) {
-        this.inFlightShares.delete(senderId);
-      }
+      return;
     }
-    return;
-  }
 
     // 0a. If this is an internal retry of a deferred share prompt duration command, process it directly
     // using the pinned deferred prompt context across retries so completion and conflict handling match.
@@ -2639,7 +2819,7 @@ export class MetaInstagramBotService {
             expectedIntervalSeconds: targetReel.reminder_interval_seconds ?? null,
             expectedAwaitingReminderChoiceUntil: targetReel.awaiting_reminder_choice_until ?? null,
             ...(targetReel.watch_status ? { expectedWatchStatus: targetReel.watch_status } : {}),
-          }
+          },
         );
         if (!applied) {
           // A newer reminder schedule or watch-status change already updated this Reel before this retry ran.
@@ -2659,7 +2839,9 @@ export class MetaInstagramBotService {
         if (promptInfo.opId) this.markWebhookMidCompleted(promptInfo.opId);
 
         const isBeyond24 = isScheduleBeyond24Hours(effectiveDur.targetDate);
-        const reminderActionLabel = promptInfo.isAlreadyInWatchLater ? 'Reminder updated for:' : 'Reminder set for:';
+        const reminderActionLabel = promptInfo.isAlreadyInWatchLater
+          ? 'Reminder updated for:'
+          : 'Reminder set for:';
         let reply = `${promptInfo.addedHeading}${promptInfo.creatorLine}\n\n⏰ ${reminderActionLabel} ${effectiveDur.label} (${effectiveDur.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
         if (isBeyond24) {
           reply += `\n\n${format24HourWindowNotice()}`;
@@ -2693,7 +2875,7 @@ export class MetaInstagramBotService {
             expectedAwaitingReminderChoiceUntil: targetReel.awaiting_reminder_choice_until ?? null,
             ...(targetReel.watch_status ? { expectedWatchStatus: targetReel.watch_status } : {}),
             ...(pendingCreator ? { newCreatorId: pendingCreator.id } : {}),
-          }
+          },
         );
         if (!applied) {
           // A newer reminder schedule or watch-status change already updated this Reel before this retry ran.
@@ -2716,7 +2898,7 @@ export class MetaInstagramBotService {
           effectiveDur.label,
           effectiveDur.formattedTarget,
           delivery.retryState.pinnedDurationUpdatesReshare,
-          isBeyond24
+          isBeyond24,
         );
         if (senderTz === 'UTC') {
           reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
@@ -2737,16 +2919,20 @@ export class MetaInstagramBotService {
         await this.deliverReply(
           senderId,
           '⏰ That reminder time has already passed. Please reply with a new time (e.g. "2h" or "tomorrow 9am").',
-          delivery
+          delivery,
         );
         return;
       }
       const pickedReel = await Repository.getSavedItemById(disambiguationPick.reelId);
-      if (!pickedReel || pickedReel.instagram_sender_id !== senderId || pickedReel.watch_status !== 'watch_later') {
+      if (
+        !pickedReel ||
+        pickedReel.instagram_sender_id !== senderId ||
+        pickedReel.watch_status !== 'watch_later'
+      ) {
         await this.deliverReply(
           senderId,
           'ℹ️ That post is no longer in your active Watch Later queue.',
-          delivery
+          delivery,
         );
         return;
       }
@@ -2759,13 +2945,13 @@ export class MetaInstagramBotService {
           expectedIntervalSeconds: pickedReel.reminder_interval_seconds ?? null,
           expectedAwaitingReminderChoiceUntil: pickedReel.awaiting_reminder_choice_until ?? null,
           ...(pickedReel.watch_status ? { expectedWatchStatus: pickedReel.watch_status } : {}),
-        }
+        },
       );
       if (!applied) {
         await this.deliverReply(
           senderId,
           'ℹ️ Reminder schedule for that post was already updated by a newer command.',
-          delivery
+          delivery,
         );
         return;
       }
@@ -2791,7 +2977,11 @@ export class MetaInstagramBotService {
       const pendingCancel = parseCancelCommand(text);
 
       if (pendingCancel) {
-        if (pendingCancel.isCancelAddition && !pendingCancel.targetCreator && !pendingCancel.invalidCreatorTarget) {
+        if (
+          pendingCancel.isCancelAddition &&
+          !pendingCancel.targetCreator &&
+          !pendingCancel.invalidCreatorTarget
+        ) {
           // Only untargeted cancel shortcuts to recent addition deletion
           let targetReelId = delivery?.retryState?.pinnedCancelTargetReelId;
           const latestConfirmed = this.lastConfirmedAdditionReelId.get(senderId);
@@ -2809,15 +2999,23 @@ export class MetaInstagramBotService {
           }
 
           // Cancellation write may fail if DB is unavailable; keep prompt and timer active across retries
-          const cancelled = await Repository.cancelRecentAdditionForSender(senderId, { targetReelId });
+          const cancelled = await Repository.cancelRecentAdditionForSender(senderId, {
+            targetReelId,
+          });
 
-          if (cancelled && this.pendingSharePrompts.get(senderId)?.reel.id === cancelled.cancelledReel.id) {
+          if (
+            cancelled &&
+            this.pendingSharePrompts.get(senderId)?.reel.id === cancelled.cancelledReel.id
+          ) {
             const currentPending = this.pendingSharePrompts.get(senderId)!;
             clearTimeout(currentPending.timer);
             this.pendingSharePrompts.delete(senderId);
             if (currentPending.opId) this.markWebhookMidCompleted(currentPending.opId);
           }
-          if (cancelled && this.lastConfirmedAdditionReelId.get(senderId) === cancelled.cancelledReel.id) {
+          if (
+            cancelled &&
+            this.lastConfirmedAdditionReelId.get(senderId) === cancelled.cancelledReel.id
+          ) {
             this.lastConfirmedAdditionReelId.delete(senderId);
           }
           if (delivery) delivery.stateMutated = true;
@@ -2835,9 +3033,19 @@ export class MetaInstagramBotService {
         const targetedWatched = parseTargetedWatchedCommand(text);
         const { isCommand: isWatchedCmd } = parseWatchedStopCommand(text);
         const isCreatorQuery = Boolean(extractCreatorQuery(text));
-        const targetedReminderUpdate = parseTargetedReminderUpdateCommand(text, new Date(), senderTz);
+        const targetedReminderUpdate = parseTargetedReminderUpdateCommand(
+          text,
+          new Date(),
+          senderTz,
+        );
         const isQueueCmd = parseQueueCommand(text);
-        if (targetedWatched || isWatchedCmd || isCreatorQuery || targetedReminderUpdate || isQueueCmd) {
+        if (
+          targetedWatched ||
+          isWatchedCmd ||
+          isCreatorQuery ||
+          targetedReminderUpdate ||
+          isQueueCmd
+        ) {
           // Watched command, stop command, creator search, targeted reminder update, or queue command: flush prompt and fall through
           await this.flushPendingSharePrompt(senderId);
         } else if (this.inFlightShares.has(senderId)) {
@@ -2873,9 +3081,12 @@ export class MetaInstagramBotService {
               {
                 expectedNextReminderAt: targetReel.next_reminder_at ?? null,
                 expectedIntervalSeconds: targetReel.reminder_interval_seconds ?? null,
-                expectedAwaitingReminderChoiceUntil: targetReel.awaiting_reminder_choice_until ?? null,
-                ...(targetReel.watch_status ? { expectedWatchStatus: targetReel.watch_status } : {}),
-              }
+                expectedAwaitingReminderChoiceUntil:
+                  targetReel.awaiting_reminder_choice_until ?? null,
+                ...(targetReel.watch_status
+                  ? { expectedWatchStatus: targetReel.watch_status }
+                  : {}),
+              },
             );
             if (this.pendingSharePrompts.get(senderId)?.shareId === pending.shareId) {
               clearTimeout(pending.timer);
@@ -2895,7 +3106,9 @@ export class MetaInstagramBotService {
             if (pending.opId) this.markWebhookMidCompleted(pending.opId);
 
             const isBeyond24 = isScheduleBeyond24Hours(effectiveDur.targetDate);
-            const reminderActionLabel = pending.isAlreadyInWatchLater ? 'Reminder updated for:' : 'Reminder set for:';
+            const reminderActionLabel = pending.isAlreadyInWatchLater
+              ? 'Reminder updated for:'
+              : 'Reminder set for:';
             let reply = `${pending.addedHeading}${pending.creatorLine}\n\n⏰ ${reminderActionLabel} ${effectiveDur.label} (${effectiveDur.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
             if (isBeyond24) {
               reply += `\n\n${format24HourWindowNotice()}`;
@@ -2905,7 +3118,12 @@ export class MetaInstagramBotService {
             }
             await this.deliverReply(senderId, reply, delivery);
             if (isBeyond24) {
-              await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
+              await this.maybeSendNotificationOptInPrompt(
+                senderId,
+                targetReel.id,
+                senderTz,
+                delivery,
+              );
             }
             return;
           } else {
@@ -2920,11 +3138,13 @@ export class MetaInstagramBotService {
     const cancelCmd = parseCancelCommand(text);
     if (cancelCmd) {
       if (cancelCmd.invalidCreatorTarget) {
-        const example = cancelCmd.isCancelAddition ? 'clear @[creator]' : 'cancel reminder for @[creator]';
+        const example = cancelCmd.isCancelAddition
+          ? 'clear @[creator]'
+          : 'cancel reminder for @[creator]';
         await this.deliverReply(
           senderId,
           `ℹ️ Could not find a valid creator handle in "${cancelCmd.invalidCreatorTarget}". Reply e.g. "${example}".`,
-          delivery
+          delivery,
         );
         return;
       }
@@ -2939,7 +3159,7 @@ export class MetaInstagramBotService {
           await this.deliverReply(
             senderId,
             `⏰ Reminder cancelled for ${label}. It will remain saved in your Watch Later list without alerts.`,
-            delivery
+            delivery,
           );
         } else {
           await this.deliverReply(senderId, `ℹ️ No active reminder found to cancel.`, delivery);
@@ -2958,25 +3178,29 @@ export class MetaInstagramBotService {
               revertedIds: [],
             };
           }
-          const result = await Repository.clearWatchLaterForCreator(senderId, cancelCmd.targetCreator, {
-            pinnedState: delivery?.retryState.pinnedClearCreatorState,
-            onPartialProgress: (mutated) => {
-              if (delivery && mutated) delivery.stateMutated = true;
+          const result = await Repository.clearWatchLaterForCreator(
+            senderId,
+            cancelCmd.targetCreator,
+            {
+              pinnedState: delivery?.retryState.pinnedClearCreatorState,
+              onPartialProgress: (mutated) => {
+                if (delivery && mutated) delivery.stateMutated = true;
+              },
             },
-          });
+          );
           if (delivery) delivery.stateMutated = true;
           if (result.clearedReels.length > 0) {
             this.lastConfirmedAdditionReelId.delete(senderId);
             await this.deliverReply(
               senderId,
               `❌ Cleared ${result.clearedReels.length} item(s) by @${cancelCmd.targetCreator} from your Watch Later.`,
-              delivery
+              delivery,
             );
           } else {
             await this.deliverReply(
               senderId,
               `ℹ️ No Watch Later items found from @${cancelCmd.targetCreator}.`,
-              delivery
+              delivery,
             );
           }
           return;
@@ -3010,10 +3234,14 @@ export class MetaInstagramBotService {
           await this.deliverReply(
             senderId,
             `❌ Cancelled! Removed ${label} from your Watch Later.`,
-            delivery
+            delivery,
           );
         } else {
-          await this.deliverReply(senderId, `ℹ️ No recent item found in your Watch Later to cancel.`, delivery);
+          await this.deliverReply(
+            senderId,
+            `ℹ️ No recent item found in your Watch Later to cancel.`,
+            delivery,
+          );
         }
         return;
       }
@@ -3026,38 +3254,48 @@ export class MetaInstagramBotService {
         await this.deliverReply(
           senderId,
           `ℹ️ Could not find a valid creator username in "${targetedWatched.invalidCreatorTarget}". To mark items by creator, use e.g. "watched @[creator]".`,
-          delivery
+          delivery,
         );
         return;
       }
       if (targetedWatched.targetCreator) {
         if (delivery && delivery.retryState.pinnedWatchedCreatorTargetIds === undefined) {
           delivery.retryState.pinnedWatchedCreatorTargetIds =
-            await Repository.selectWatchLaterTargetIdsForCreator(senderId, targetedWatched.targetCreator);
+            await Repository.selectWatchLaterTargetIdsForCreator(
+              senderId,
+              targetedWatched.targetCreator,
+            );
         }
         if (delivery && delivery.retryState.pinnedWatchedCreatorCompletedIds === undefined) {
           delivery.retryState.pinnedWatchedCreatorCompletedIds = [];
         }
-        const result = await Repository.markWatchedForCreator(senderId, targetedWatched.targetCreator, {
-          targetReelIds: delivery?.retryState.pinnedWatchedCreatorTargetIds,
-          completedReelIds: delivery?.retryState.pinnedWatchedCreatorCompletedIds,
-          onPartialProgress: (mutated) => {
-            if (delivery && mutated) delivery.stateMutated = true;
+        const result = await Repository.markWatchedForCreator(
+          senderId,
+          targetedWatched.targetCreator,
+          {
+            targetReelIds: delivery?.retryState.pinnedWatchedCreatorTargetIds,
+            completedReelIds: delivery?.retryState.pinnedWatchedCreatorCompletedIds,
+            onPartialProgress: (mutated) => {
+              if (delivery && mutated) delivery.stateMutated = true;
+            },
           },
-        });
+        );
         if (delivery) delivery.stateMutated = true;
-        const totalCount = delivery?.retryState.pinnedWatchedCreatorCompletedIds?.length || result.totalMarkedCount || result.updatedReels.length;
+        const totalCount =
+          delivery?.retryState.pinnedWatchedCreatorCompletedIds?.length ||
+          result.totalMarkedCount ||
+          result.updatedReels.length;
         if (totalCount > 0) {
           await this.deliverReply(
             senderId,
             `✅ Marked ${totalCount} item(s) by @${targetedWatched.targetCreator} as watched! Reminders stopped.`,
-            delivery
+            delivery,
           );
         } else {
           await this.deliverReply(
             senderId,
             `ℹ️ No Watch Later items found from @${targetedWatched.targetCreator}.`,
-            delivery
+            delivery,
           );
         }
         return;
@@ -3094,29 +3332,42 @@ export class MetaInstagramBotService {
       let targetReelIds: string[] | undefined;
       if (delivery) {
         if (delivery.retryState.pinnedWatchedTargetIds === undefined) {
-          delivery.retryState.pinnedWatchedTargetIds = await Repository.selectWatchLaterTargetIdsForSender(
-            senderId,
-            { markAll }
-          );
+          delivery.retryState.pinnedWatchedTargetIds =
+            await Repository.selectWatchLaterTargetIdsForSender(senderId, { markAll });
         }
         targetReelIds = delivery.retryState.pinnedWatchedTargetIds;
       }
-      const { updatedReels, remainingCount, remainingReels } = await Repository.markWatchedForInstagramSender(senderId, {
-        markAll,
-        ...(targetReelIds !== undefined ? { targetReelIds } : {}),
-      });
+      const { updatedReels, remainingCount, remainingReels } =
+        await Repository.markWatchedForInstagramSender(senderId, {
+          markAll,
+          ...(targetReelIds !== undefined ? { targetReelIds } : {}),
+        });
       if (delivery) delivery.stateMutated = true;
       if (updatedReels.length > 0) {
         this.lastConfirmedAdditionReelId.delete(senderId);
       }
-      const reply = formatWatchedConfirmationMessage(updatedReels, remainingCount, markAll, remainingReels);
+      const reply = formatWatchedConfirmationMessage(
+        updatedReels,
+        remainingCount,
+        markAll,
+        remainingReels,
+      );
       await this.deliverReply(senderId, reply, delivery);
       return;
     }
 
     // 1b. User data deletion command (e.g. "delete my data", "delete account", "purge data", "erase my data")
     const normalizedText = text.trim().toLowerCase();
-    if (['delete my data', 'delete account', 'purge data', 'purge my data', 'erase my data', 'delete all my data'].includes(normalizedText)) {
+    if (
+      [
+        'delete my data',
+        'delete account',
+        'purge data',
+        'purge my data',
+        'erase my data',
+        'delete all my data',
+      ].includes(normalizedText)
+    ) {
       try {
         const isSenderAdmin = Boolean(this.adminUserId && senderId === this.adminUserId);
         const deletedCount = await Repository.deleteUserDataForSender(senderId, {
@@ -3138,7 +3389,7 @@ export class MetaInstagramBotService {
         await this.deliverReply(
           senderId,
           `⚠️ We encountered an issue processing your data deletion request. Please try again or email saurabhk0205@gmail.com for manual assistance.`,
-          delivery
+          delivery,
         );
       }
       return;
@@ -3147,9 +3398,15 @@ export class MetaInstagramBotService {
     // 2. Personal Vault / Web library link request (e.g. "vault", "library", "web", "dashboard", "link")
     if (['vault', 'library', 'web', 'dashboard', 'link', 'my vault'].includes(normalizedText)) {
       const isSenderAdmin = Boolean(this.adminUserId && senderId === this.adminUserId);
-      const session = isSenderAdmin ? { role: 'admin' as const } : { role: 'user' as const, senderId };
+      const session = isSenderAdmin
+        ? { role: 'admin' as const }
+        : { role: 'user' as const, senderId };
       const { token } = await createMagicTokenDurable(session);
-      const baseUrl = process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || 'https://reeler.er-reeler.workers.dev';
+      const baseUrl =
+        process.env.APP_URL ||
+        process.env.RENDER_EXTERNAL_URL ||
+        process.env.PUBLIC_URL ||
+        'https://reeler.er-reeler.workers.dev';
       const vaultUrl = `${baseUrl.replace(/\/+$/, '')}/vault/unlock?token=${encodeURIComponent(token)}`;
 
       const reply =
@@ -3164,7 +3421,9 @@ export class MetaInstagramBotService {
     // 2b. 6-Digit Login Code request for PC / Laptop browser vault access (e.g. "code", "otp", "login")
     if (['code', 'otp', 'login', 'login code', 'get code', 'passcode'].includes(normalizedText)) {
       const isSenderAdmin = Boolean(this.adminUserId && senderId === this.adminUserId);
-      const session = isSenderAdmin ? { role: 'admin' as const } : { role: 'user' as const, senderId };
+      const session = isSenderAdmin
+        ? { role: 'admin' as const }
+        : { role: 'user' as const, senderId };
       let otpCode: string;
       try {
         const created = await createOtpDurable(session);
@@ -3174,7 +3433,7 @@ export class MetaInstagramBotService {
           await this.deliverReply(
             senderId,
             `⏳ Too many login codes are active right now. Please try again in a minute.`,
-            delivery
+            delivery,
           );
           return;
         }
@@ -3193,7 +3452,11 @@ export class MetaInstagramBotService {
     }
 
     // 2c. Timezone check command (e.g. "tz", "timezone", "my timezone", "what is my timezone")
-    if (['tz', 'timezone', 'my timezone', 'what is my timezone', 'time zone', 'my time'].includes(normalizedText)) {
+    if (
+      ['tz', 'timezone', 'my timezone', 'what is my timezone', 'time zone', 'my time'].includes(
+        normalizedText,
+      )
+    ) {
       const tzSummary = getTimeZoneSummary(senderTz);
       const isDefault = senderTz === 'UTC';
       const reply =
@@ -3219,8 +3482,7 @@ export class MetaInstagramBotService {
     }
 
     if (rawInput) {
-      const cmdSeq =
-        delivery?.retryState.timezoneCommandSeq ?? ++this.timezoneCommandSeq;
+      const cmdSeq = delivery?.retryState.timezoneCommandSeq ?? ++this.timezoneCommandSeq;
       if (delivery && delivery.retryState.timezoneCommandSeq === undefined) {
         delivery.retryState.timezoneCommandSeq = cmdSeq;
       }
@@ -3255,7 +3517,7 @@ export class MetaInstagramBotService {
         await this.deliverReply(
           senderId,
           `ℹ️ Could not find a valid creator handle in "${targetedUpdate.invalidCreatorTarget}". Reply e.g. "update reminder for @[creator] to 2h".`,
-          delivery
+          delivery,
         );
         return;
       }
@@ -3263,7 +3525,7 @@ export class MetaInstagramBotService {
         await this.deliverReply(
           senderId,
           `ℹ️ Could not understand reminder time "${targetedUpdate.invalidDurationText}". Reply with a valid time (e.g. "30m", "2h", "tomorrow at 5pm").`,
-          delivery
+          delivery,
         );
         return;
       }
@@ -3279,7 +3541,7 @@ export class MetaInstagramBotService {
               includeUnattributedFallback: isSenderAdmin,
               fallbackToUnattributedItem: true,
               preferredReelId: this.lastConfirmedAdditionReelId.get(senderId),
-            }
+            },
           );
           if (targetReel && delivery) {
             delivery.retryState.pinnedDurationTargetReel = targetReel;
@@ -3303,10 +3565,11 @@ export class MetaInstagramBotService {
             {
               expectedNextReminderAt: targetReel.next_reminder_at ?? null,
               expectedIntervalSeconds: targetReel.reminder_interval_seconds ?? null,
-              expectedAwaitingReminderChoiceUntil: targetReel.awaiting_reminder_choice_until ?? null,
+              expectedAwaitingReminderChoiceUntil:
+                targetReel.awaiting_reminder_choice_until ?? null,
               ...(targetReel.watch_status ? { expectedWatchStatus: targetReel.watch_status } : {}),
               ...(pendingCreator ? { newCreatorId: pendingCreator.id } : {}),
-            }
+            },
           );
           if (applied) {
             if (pendingCreator) {
@@ -3321,21 +3584,34 @@ export class MetaInstagramBotService {
               delivery.retryState.pinnedDurationUpdatesReshare = true;
             }
             const isBeyond24 = isScheduleBeyond24Hours(effectiveDur.targetDate);
-            let reply = formatReminderSetMessage(targetReel, effectiveDur.label, effectiveDur.formattedTarget, true, isBeyond24);
+            let reply = formatReminderSetMessage(
+              targetReel,
+              effectiveDur.label,
+              effectiveDur.formattedTarget,
+              true,
+              isBeyond24,
+            );
             if (senderTz === 'UTC') {
               reply += `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`;
             }
             await this.deliverReply(senderId, reply, delivery);
             if (isBeyond24) {
-              await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
+              await this.maybeSendNotificationOptInPrompt(
+                senderId,
+                targetReel.id,
+                senderTz,
+                delivery,
+              );
             }
             return;
           } else {
-            const creatorDisplay = formatCreatorDisplayLabel(targetReel.creator, { includeProfileUrl: false }) || `@${targetedUpdate.targetCreator}`;
+            const creatorDisplay =
+              formatCreatorDisplayLabel(targetReel.creator, { includeProfileUrl: false }) ||
+              `@${targetedUpdate.targetCreator}`;
             await this.deliverReply(
               senderId,
               `ℹ️ Reminder schedule for ${creatorDisplay} was updated by a newer command.`,
-              delivery
+              delivery,
             );
             return;
           }
@@ -3343,7 +3619,7 @@ export class MetaInstagramBotService {
           await this.deliverReply(
             senderId,
             `ℹ️ Could not find an active Watch Later reel from @${targetedUpdate.targetCreator}. Share a reel from @${targetedUpdate.targetCreator} first to set a reminder!`,
-            delivery
+            delivery,
           );
           return;
         }
@@ -3390,7 +3666,8 @@ export class MetaInstagramBotService {
           if (delivery) {
             delivery.retryState.pinnedTargetReelId = targetReel.id;
             delivery.retryState.expectedNextReminderAt = targetReel.next_reminder_at ?? null;
-            delivery.retryState.expectedAwaitingReminderChoiceUntil = targetReel.awaiting_reminder_choice_until ?? null;
+            delivery.retryState.expectedAwaitingReminderChoiceUntil =
+              targetReel.awaiting_reminder_choice_until ?? null;
             delivery.retryState.pinnedDuration = customDuration;
             if (!delivery.retryState.pinnedScheduleExpectation) {
               delivery.retryState.pinnedScheduleExpectation = {
@@ -3434,7 +3711,7 @@ export class MetaInstagramBotService {
               expectedIntervalSeconds,
               expectedAwaitingReminderChoiceUntil,
               ...(expectedWatchStatus ? { expectedWatchStatus } : {}),
-            }
+            },
           );
           if (applied) {
             if (delivery) {
@@ -3445,7 +3722,10 @@ export class MetaInstagramBotService {
             }
             if (this.pendingSharePrompts.has(senderId)) {
               const pending = this.pendingSharePrompts.get(senderId)!;
-              if (pending.reel.id === targetReel.id || (activeShare && pending.shareId === activeShare.shareId)) {
+              if (
+                pending.reel.id === targetReel.id ||
+                (activeShare && pending.shareId === activeShare.shareId)
+              ) {
                 clearTimeout(pending.timer);
                 this.pendingSharePrompts.delete(senderId);
                 if (pending.opId) this.markWebhookMidCompleted(pending.opId);
@@ -3457,18 +3737,24 @@ export class MetaInstagramBotService {
               customDuration.label,
               customDuration.formattedTarget,
               false,
-              isBeyond24
+              isBeyond24,
             );
             if (senderTz === 'UTC') {
               reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <your city>" to use your local time.`;
             }
             await this.deliverReply(senderId, reply, delivery);
             if (isBeyond24) {
-              await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
+              await this.maybeSendNotificationOptInPrompt(
+                senderId,
+                targetReel.id,
+                senderTz,
+                delivery,
+              );
             }
             return;
           }
-          const effectivePinnedTargetId = pinnedTargetId || delivery?.retryState?.pinnedTargetReelId;
+          const effectivePinnedTargetId =
+            pinnedTargetId || delivery?.retryState?.pinnedTargetReelId;
           if (effectivePinnedTargetId) {
             // CAS failed on targeted/pinned reel; do not fall through to generic selector
             if (delivery?.opId) this.markWebhookMidCompleted(delivery.opId);
@@ -3487,7 +3773,11 @@ export class MetaInstagramBotService {
         let resolved: SavedReel | null = null;
         if (lastConfirmedId && this.isRecentReshare(lastConfirmedId)) {
           const candidate = await Repository.getSavedItemById(lastConfirmedId);
-          if (candidate && candidate.watch_status === 'watch_later' && candidate.instagram_sender_id === senderId) {
+          if (
+            candidate &&
+            candidate.watch_status === 'watch_later' &&
+            candidate.instagram_sender_id === senderId
+          ) {
             resolved = candidate;
           }
         }
@@ -3495,14 +3785,19 @@ export class MetaInstagramBotService {
         // Milestone 3: If no attributed recent reshare is active and multiple unattributed posts
         // are awaiting a reminder choice, ask the user via interactive quick-reply pills.
         if (!resolved || isPlaceholderCreator(resolved.creator)) {
-          const unattributedAwaiting = await Repository.getUnattributedAwaitingReelsForSender(senderId, 5);
+          const unattributedAwaiting = await Repository.getUnattributedAwaitingReelsForSender(
+            senderId,
+            5,
+          );
           if (unattributedAwaiting.length >= 2) {
             const targetIso = customDuration.targetDate.toISOString();
-            const quickReplies: DirectMessageQuickReply[] = unattributedAwaiting.map((item, idx) => ({
-              content_type: 'text',
-              title: this.formatDisambiguationPillTitle(item, idx),
-              payload: `REEL_PICK:${item.id}:${customDuration.seconds}:${targetIso}`,
-            }));
+            const quickReplies: DirectMessageQuickReply[] = unattributedAwaiting.map(
+              (item, idx) => ({
+                content_type: 'text',
+                title: this.formatDisambiguationPillTitle(item, idx),
+                payload: `REEL_PICK:${item.id}:${customDuration.seconds}:${targetIso}`,
+              }),
+            );
             const promptText = 'Which post would you like to set a reminder for?';
             const hasCustomWrapper =
               this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
@@ -3528,7 +3823,11 @@ export class MetaInstagramBotService {
         }
         if (!resolved && lastConfirmedId) {
           const candidate = await Repository.getSavedItemById(lastConfirmedId);
-          if (candidate && candidate.watch_status === 'watch_later' && candidate.instagram_sender_id === senderId) {
+          if (
+            candidate &&
+            candidate.watch_status === 'watch_later' &&
+            candidate.instagram_sender_id === senderId
+          ) {
             resolved = candidate;
           }
         }
@@ -3542,7 +3841,8 @@ export class MetaInstagramBotService {
       }
 
       if (targetReel) {
-        const updatesReshare = this.isRecentReshare(targetReel.id) || this.isAwaitingReshareChoice(targetReel);
+        const updatesReshare =
+          this.isRecentReshare(targetReel.id) || this.isAwaitingReshareChoice(targetReel);
         if (delivery) delivery.retryState.pinnedDurationUpdatesReshare = updatesReshare;
         const nextDate = customDuration.targetDate.toISOString();
         const applied = await Repository.updateReminderSchedule(
@@ -3556,7 +3856,7 @@ export class MetaInstagramBotService {
             expectedIntervalSeconds: targetReel.reminder_interval_seconds ?? null,
             expectedAwaitingReminderChoiceUntil: targetReel.awaiting_reminder_choice_until ?? null,
             ...(targetReel.watch_status ? { expectedWatchStatus: targetReel.watch_status } : {}),
-          }
+          },
         );
         if (!applied) {
           // A newer reminder schedule or watch-status change already updated this Reel before this retry ran.
@@ -3570,7 +3870,13 @@ export class MetaInstagramBotService {
           delivery.retryState.pinnedDurationUpdatesReshare = true;
         }
         const isBeyond24 = isScheduleBeyond24Hours(customDuration.targetDate);
-        let reply = formatReminderSetMessage(targetReel, customDuration.label, customDuration.formattedTarget, updatesReshare, isBeyond24);
+        let reply = formatReminderSetMessage(
+          targetReel,
+          customDuration.label,
+          customDuration.formattedTarget,
+          updatesReshare,
+          isBeyond24,
+        );
         if (senderTz === 'UTC') {
           reply += `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`;
         }
@@ -3590,17 +3896,22 @@ export class MetaInstagramBotService {
           await this.deliverReply(
             senderId,
             `ℹ️ You don't have any saved Reels or Posts to reschedule yet. Share one here first!`,
-            delivery
+            delivery,
           );
           return;
         }
         const nextDate = customDuration.targetDate.toISOString();
-        const applied = await Repository.updateReminderSchedule(latestReel.id, nextDate, customDuration.seconds, {
-          expectedNextReminderAt: latestReel.next_reminder_at ?? null,
-          expectedIntervalSeconds: latestReel.reminder_interval_seconds ?? null,
-          expectedAwaitingReminderChoiceUntil: latestReel.awaiting_reminder_choice_until ?? null,
-          ...(latestReel.watch_status ? { expectedWatchStatus: latestReel.watch_status } : {}),
-        });
+        const applied = await Repository.updateReminderSchedule(
+          latestReel.id,
+          nextDate,
+          customDuration.seconds,
+          {
+            expectedNextReminderAt: latestReel.next_reminder_at ?? null,
+            expectedIntervalSeconds: latestReel.reminder_interval_seconds ?? null,
+            expectedAwaitingReminderChoiceUntil: latestReel.awaiting_reminder_choice_until ?? null,
+            ...(latestReel.watch_status ? { expectedWatchStatus: latestReel.watch_status } : {}),
+          },
+        );
         if (!applied) {
           return;
         }
@@ -3616,7 +3927,7 @@ export class MetaInstagramBotService {
           customDuration.label,
           customDuration.formattedTarget,
           true,
-          isBeyond24
+          isBeyond24,
         );
         if (senderTz === 'UTC') {
           reply += `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`;
@@ -3644,24 +3955,23 @@ export class MetaInstagramBotService {
     const creatorQuery = extractCreatorQueryWithFilter(text);
     if (creatorQuery) {
       const isSenderAdmin = Boolean(this.adminUserId && senderId === this.adminUserId);
-      const { creator, reels, totalReelsCount, totalPostsCount } = await Repository.getReelsByCreatorUsername(
-        creatorQuery.username,
-        {
+      const { creator, reels, totalReelsCount, totalPostsCount } =
+        await Repository.getReelsByCreatorUsername(creatorQuery.username, {
           mediaType: creatorQuery.mediaFilter,
           instagramSenderId: isSenderAdmin ? undefined : senderId,
-        }
-      );
+        });
       const cleanHandle = creatorQuery.username.replace(/^@/, '').trim();
       const resolvedUsername = creator?.username || cleanHandle;
 
       const reelItems = reels.filter(
-        (r) => classifySavedMediaType({ mediaType: r.media_type, reelUrl: r.reel_url }) === 'reel'
+        (r) => classifySavedMediaType({ mediaType: r.media_type, reelUrl: r.reel_url }) === 'reel',
       );
       const postItems = reels.filter(
-        (r) => classifySavedMediaType({ mediaType: r.media_type, reelUrl: r.reel_url }) === 'post'
+        (r) => classifySavedMediaType({ mediaType: r.media_type, reelUrl: r.reel_url }) === 'post',
       );
 
-      const isMixed = creatorQuery.mediaFilter === 'all' && totalReelsCount > 0 && totalPostsCount > 0;
+      const isMixed =
+        creatorQuery.mediaFilter === 'all' && totalReelsCount > 0 && totalPostsCount > 0;
       const reelsToSend = isMixed
         ? reelItems.slice(0, 3)
         : creatorQuery.mediaFilter === 'post'
@@ -3734,7 +4044,7 @@ export class MetaInstagramBotService {
       await this.deliverReply(
         senderId,
         `ℹ️ I didn't recognize that command. Reply "help" to see available commands, or share a Reel or Post anytime!`,
-        delivery
+        delivery,
       );
     } else {
       await this.deliverReply(senderId, formatBotGreetingMessage(), delivery);

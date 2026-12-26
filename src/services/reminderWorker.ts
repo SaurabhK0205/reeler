@@ -1,9 +1,13 @@
 import { loadConfig, getMetaGraphApiVersion } from '../config.ts';
+import type { SavedReel, SenderNotificationToken } from '../types.ts';
 import { Repository } from '../db/repository.ts';
 import { isSupabaseConfigured } from '../db/client.ts';
 import { InstagramActionClient } from './instagramActionClient.ts';
 import type { InboundMessage } from './instagramActionClient.ts';
-import { MetaInstagramBotService, type DirectMessageDeliveryResult } from './metaInstagramBotService.ts';
+import {
+  MetaInstagramBotService,
+  type DirectMessageDeliveryResult,
+} from './metaInstagramBotService.ts';
 import { formatTargetTime } from '../utils/duration.ts';
 import { classifySavedMediaType, formatCanonicalInstagramUrl } from '../utils/mediaType.ts';
 import {
@@ -43,7 +47,9 @@ export class ReminderWorker {
   }> = [];
 
   private enqueuePendingAdminConfirmationReply(reply: string) {
-    if (this.pendingAdminConfirmationReplies.length >= ReminderWorker.MAX_PENDING_CONFIRMATION_REPLIES) {
+    if (
+      this.pendingAdminConfirmationReplies.length >= ReminderWorker.MAX_PENDING_CONFIRMATION_REPLIES
+    ) {
       this.pendingAdminConfirmationReplies.shift();
     }
     this.pendingAdminConfirmationReplies.push({
@@ -80,10 +86,11 @@ export class ReminderWorker {
       expectedNextReminderAt: string | null;
       expectedIntervalSeconds?: number | null;
       expectedIntervalHours?: number | null;
+      claimToken?: string;
       deliveryTimestamp?: number;
       attempts?: number;
       nextRetryAt?: number;
-    }
+    },
   ) {
     if (this.deliveredPersistenceCheckpoints.size >= 1000) {
       let evictKey: string | null = null;
@@ -164,12 +171,16 @@ export class ReminderWorker {
     if (hasScraperAuth) {
       console.log('[ReminderWorker] Starting legacy DM listener for configured admin account...');
       void this.trackActiveTask(
-        this.pollInboundDMs().catch((err) => console.error('[ReminderWorker][scraper] DM poll error:', err?.message || err))
+        this.pollInboundDMs().catch((err) =>
+          console.error('[ReminderWorker][scraper] DM poll error:', err?.message || err),
+        ),
       );
       this.dmInterval = setInterval(() => {
         if (!this.isRunning) return;
         void this.trackActiveTask(
-          this.pollInboundDMs().catch((err) => console.error('[ReminderWorker][scraper] DM poll error:', err?.message || err))
+          this.pollInboundDMs().catch((err) =>
+            console.error('[ReminderWorker][scraper] DM poll error:', err?.message || err),
+          ),
         );
       }, config.reminders.dmPollingIntervalMs);
       this.dmInterval.unref();
@@ -183,17 +194,23 @@ export class ReminderWorker {
       const runReminderTick = () => {
         if (!this.isRunning) return;
         void this.trackActiveTask(
-          this.checkDueReminders().catch((err) => console.error('[ReminderWorker][reminders] Dispatch error:', err?.message || err))
+          this.checkDueReminders().catch((err) =>
+            console.error('[ReminderWorker][reminders] Dispatch error:', err?.message || err),
+          ),
         );
         void this.trackActiveTask(
-          this.checkAwaitingChoices().catch((err) => console.error('[ReminderWorker][choices] Check error:', err?.message || err))
+          this.checkAwaitingChoices().catch((err) =>
+            console.error('[ReminderWorker][choices] Check error:', err?.message || err),
+          ),
         );
       };
       runReminderTick();
       this.reminderInterval = setInterval(runReminderTick, 3000);
       this.reminderInterval.unref();
     } else {
-      console.log('[ReminderWorker] Outbound DM channels not configured; skipping reminder dispatch loop.');
+      console.log(
+        '[ReminderWorker] Outbound DM channels not configured; skipping reminder dispatch loop.',
+      );
     }
 
     // 3. Durable webhook inbox drain loop (independent of outbound DM credentials)
@@ -202,9 +219,12 @@ export class ReminderWorker {
       const runInboxTick = () => {
         if (!this.isRunning) return;
         void this.trackActiveTask(
-          this.metaBot.drainWebhookInbox().then(() => undefined).catch((err) =>
-            console.error('[ReminderWorker][webhook_inbox] Drain error:', err?.message || err)
-          )
+          this.metaBot
+            .drainWebhookInbox()
+            .then(() => undefined)
+            .catch((err) =>
+              console.error('[ReminderWorker][webhook_inbox] Drain error:', err?.message || err),
+            ),
         );
       };
       runInboxTick();
@@ -255,7 +275,9 @@ export class ReminderWorker {
         }
         this.adminThreadId = threadRes.data.threadId;
         this.adminUserId = threadRes.data.adminUserId;
-        console.log(`[ReminderWorker] Connected to Admin DM thread: ${this.adminThreadId} (Admin User ID: ${this.adminUserId})`);
+        console.log(
+          `[ReminderWorker] Connected to Admin DM thread: ${this.adminThreadId} (Admin User ID: ${this.adminUserId})`,
+        );
       }
 
       await this.drainPendingConfirmationReplies();
@@ -295,7 +317,7 @@ export class ReminderWorker {
           if (attempts >= ReminderWorker.MAX_ITEM_ATTEMPTS) {
             console.error(
               `[ReminderWorker] Permanent failure processing admin DM item ${msg.itemId} after ${attempts} attempts; marking processed:`,
-              err?.message || err
+              err?.message || err,
             );
             this.markItemProcessed(msg.itemId);
             this.failedItemAttempts.delete(msg.itemId);
@@ -303,7 +325,7 @@ export class ReminderWorker {
           } else {
             console.error(
               `[ReminderWorker] Failed to process admin DM item ${msg.itemId} (attempt ${attempts}/${ReminderWorker.MAX_ITEM_ATTEMPTS}):`,
-              err?.message || err
+              err?.message || err,
             );
             this.setFailedItemAttempts(msg.itemId, attempts);
           }
@@ -328,18 +350,26 @@ export class ReminderWorker {
 
     // Case 1: Reel or Post was shared!
     if (msg.reel) {
-      const { mediaId, shortcode, authorUsername, caption, thumbnailUrl, mediaType, reelUrl } = msg.reel;
-      const existingItem = shortcode ? await Repository.getSavedItemByShortcode(shortcode, null) : null;
+      const { mediaId, shortcode, authorUsername, caption, thumbnailUrl, mediaType, reelUrl } =
+        msg.reel;
+      const existingItem = shortcode
+        ? await Repository.getSavedItemByShortcode(shortcode, null)
+        : null;
       const isTextFallbackReel = !mediaId && mediaType === 'reel' && !/\/p\//i.test(reelUrl || '');
       const resolvedMediaType =
         isTextFallbackReel && existingItem
-          ? classifySavedMediaType({ mediaType: existingItem.media_type, reelUrl: existingItem.reel_url })
+          ? classifySavedMediaType({
+              mediaType: existingItem.media_type,
+              reelUrl: existingItem.reel_url,
+            })
           : classifySavedMediaType({ mediaType, reelUrl });
       const canonicalUrl =
         isTextFallbackReel && existingItem
           ? formatCanonicalInstagramUrl(shortcode, resolvedMediaType, existingItem.reel_url)
           : formatCanonicalInstagramUrl(shortcode, resolvedMediaType, reelUrl);
-      console.log(`[ReminderWorker] Detected shared ${resolvedMediaType} from admin: ${shortcode} (Media ID: ${mediaId})`);
+      console.log(
+        `[ReminderWorker] Detected shared ${resolvedMediaType} from admin: ${shortcode} (Media ID: ${mediaId})`,
+      );
 
       // 1. Save to native Instagram Saved collection
       let savedOnIg = false;
@@ -347,7 +377,9 @@ export class ReminderWorker {
         const saveRes = await this.actionClient.saveMedia(mediaId);
         savedOnIg = saveRes.success && saveRes.data;
         if (savedOnIg) {
-          console.log(`[ReminderWorker] Saved ${resolvedMediaType} ${mediaId} natively on Instagram!`);
+          console.log(
+            `[ReminderWorker] Saved ${resolvedMediaType} ${mediaId} natively on Instagram!`,
+          );
         }
       }
 
@@ -359,7 +391,8 @@ export class ReminderWorker {
         authorUsername.toLowerCase() === existingItem.creator.username.toLowerCase();
       const creator = await Repository.upsertCreator({
         instagram_user_id:
-          (sameCreatorHandle ? existingItem?.creator?.instagram_user_id : undefined) || creatorUsername,
+          (sameCreatorHandle ? existingItem?.creator?.instagram_user_id : undefined) ||
+          creatorUsername,
         username: creatorUsername,
         display_name:
           (sameCreatorHandle ? existingItem?.creator?.display_name : undefined) || creatorUsername,
@@ -368,27 +401,47 @@ export class ReminderWorker {
       // 3. Upsert item into Supabase with watch_status = 'watch_later'
       const nextReminderDate = new Date(Date.now() + intervalHours * 60 * 60 * 1000).toISOString();
       const nowIso = new Date().toISOString();
-      const isSavedOnInstagram = savedOnIg || (existingItem ? existingItem.is_saved_on_instagram !== false : false);
+      const isSavedOnInstagram =
+        savedOnIg || (existingItem ? existingItem.is_saved_on_instagram !== false : false);
       const savedAt = existingItem
-        ? (existingItem.saved_at ?? (savedOnIg && existingItem.is_saved_on_instagram === false ? nowIso : null))
-        : (savedOnIg ? nowIso : null);
-      const saved = await Repository.upsertSavedReel({
-        instagram_media_id: existingItem?.instagram_media_id || mediaId || `id_${shortcode}`,
-        shortcode,
-        reel_url: canonicalUrl,
-        media_type: resolvedMediaType,
-        creator_id: creator.id,
-        caption: caption || existingItem?.caption || null,
-        thumbnail_url: thumbnailUrl || existingItem?.thumbnail_url || null,
-        taken_at: existingItem?.taken_at || nowIso,
-        saved_at: savedAt,
-        first_detected_at: existingItem?.first_detected_at || nowIso,
-        save_order_rank: existingItem?.save_order_rank ?? 1,
-        watch_status: 'watch_later',
-        reminder_interval_hours: intervalHours,
-        next_reminder_at: nextReminderDate,
-        is_saved_on_instagram: isSavedOnInstagram,
-      });
+        ? (existingItem.saved_at ??
+          (savedOnIg && existingItem.is_saved_on_instagram === false ? nowIso : null))
+        : savedOnIg
+          ? nowIso
+          : null;
+      const saved = await Repository.upsertSavedReel(
+        {
+          instagram_media_id: existingItem?.instagram_media_id || mediaId || `id_${shortcode}`,
+          shortcode,
+          reel_url: canonicalUrl,
+          media_type: resolvedMediaType,
+          creator_id: creator.id,
+          caption: caption || existingItem?.caption || null,
+          thumbnail_url: thumbnailUrl || existingItem?.thumbnail_url || null,
+          taken_at: existingItem?.taken_at || nowIso,
+          saved_at: savedAt,
+          first_detected_at: existingItem?.first_detected_at || nowIso,
+          save_order_rank: existingItem?.save_order_rank ?? 1,
+          watch_status: 'watch_later',
+          reminder_interval_hours: intervalHours,
+          next_reminder_at: nextReminderDate,
+          is_saved_on_instagram: isSavedOnInstagram,
+        },
+        {
+          resolveCreator: async () => {
+            const refreshed = await Repository.upsertCreator({
+              instagram_user_id:
+                (sameCreatorHandle ? existingItem?.creator?.instagram_user_id : undefined) ||
+                creatorUsername,
+              username: creatorUsername,
+              display_name:
+                (sameCreatorHandle ? existingItem?.creator?.display_name : undefined) ||
+                creatorUsername,
+            });
+            return refreshed.id;
+          },
+        },
+      );
       if (saved) {
         this.latestAdminAdditionReelId = saved.id;
       }
@@ -397,12 +450,12 @@ export class ReminderWorker {
       if (this.adminUserId) {
         const creatorLine = formatAddedToWatchLaterCreatorBlock(creator);
         const itemHeading = savedOnIg
-          ? (resolvedMediaType === 'post'
+          ? resolvedMediaType === 'post'
             ? '🖼️ Post saved to Watch Later & bookmarked to your Instagram Saved!'
-            : '🎬 Saved to Watch Later & bookmarked to your Instagram Saved!')
-          : (resolvedMediaType === 'post'
+            : '🎬 Saved to Watch Later & bookmarked to your Instagram Saved!'
+          : resolvedMediaType === 'post'
             ? '🖼️ Post added to your Watch Later!'
-            : '🎬 Added to your Watch Later!');
+            : '🎬 Added to your Watch Later!';
         const confirmText = `${itemHeading}${creatorLine}\n\nI will remind you about this in ${intervalHours} hours ⏰\n(Reply "done" when you've watched it)`;
         await this.actionClient.sendDirectMessage(this.adminUserId, confirmText);
       }
@@ -415,9 +468,12 @@ export class ReminderWorker {
       if (cancelCmd) {
         if (this.adminUserId) {
           if (cancelCmd.invalidCreatorTarget) {
-            const example = cancelCmd.isCancelAddition ? 'clear @[creator]' : 'cancel reminder for @[creator]';
+            const example = cancelCmd.isCancelAddition
+              ? 'clear @[creator]'
+              : 'cancel reminder for @[creator]';
             const rawTarget = cancelCmd.invalidCreatorTarget;
-            const shownTarget = rawTarget.length > 100 ? `${rawTarget.slice(0, 100)}...` : rawTarget;
+            const shownTarget =
+              rawTarget.length > 100 ? `${rawTarget.slice(0, 100)}...` : rawTarget;
             const reply = `ℹ️ Could not find a valid creator handle in "${shownTarget}". Reply e.g. "${example}".`;
             const sendResult = await this.actionClient.sendDirectMessage(this.adminUserId, reply);
             if (!sendResult.success) {
@@ -429,24 +485,40 @@ export class ReminderWorker {
 
           if (cancelCmd.isCancelAddition) {
             if (cancelCmd.targetCreator) {
-              let pinnedState = msg.itemId ? this.pendingAdminClearStates.get(msg.itemId) : undefined;
+              let pinnedState = msg.itemId
+                ? this.pendingAdminClearStates.get(msg.itemId)
+                : undefined;
               if (!pinnedState && msg.itemId) {
-                pinnedState = { toDeleteIds: [], toRevertIds: [], reels: [], deletedIds: [], revertedIds: [] };
+                pinnedState = {
+                  toDeleteIds: [],
+                  toRevertIds: [],
+                  reels: [],
+                  deletedIds: [],
+                  revertedIds: [],
+                };
                 this.pendingAdminClearStates.set(msg.itemId, pinnedState);
               }
-              const result = await Repository.clearWatchLaterForCreator(this.adminUserId, cancelCmd.targetCreator, {
-                includeUnattributedFallback: true,
-                pinnedState,
-              });
+              const result = await Repository.clearWatchLaterForCreator(
+                this.adminUserId,
+                cancelCmd.targetCreator,
+                {
+                  includeUnattributedFallback: true,
+                  pinnedState,
+                },
+              );
               if (msg.itemId) {
                 this.pendingAdminClearStates.delete(msg.itemId);
               }
-              const reply = result.clearedReels.length > 0
-                ? `❌ Cleared ${result.clearedReels.length} item(s) by @${cancelCmd.targetCreator} from your Watch Later.`
-                : `ℹ️ No Watch Later items found from @${cancelCmd.targetCreator}.`;
+              const reply =
+                result.clearedReels.length > 0
+                  ? `❌ Cleared ${result.clearedReels.length} item(s) by @${cancelCmd.targetCreator} from your Watch Later.`
+                  : `ℹ️ No Watch Later items found from @${cancelCmd.targetCreator}.`;
               const sendResult = await this.actionClient.sendDirectMessage(this.adminUserId, reply);
               if (!sendResult.success) {
-                console.error('[ReminderWorker] Failed to send admin clear reply:', sendResult.error);
+                console.error(
+                  '[ReminderWorker] Failed to send admin clear reply:',
+                  sendResult.error,
+                );
                 this.enqueuePendingAdminConfirmationReply(reply);
               }
             } else {
@@ -463,7 +535,10 @@ export class ReminderWorker {
                 : `ℹ️ No recent item found in your Watch Later to cancel.`;
               const sendResult = await this.actionClient.sendDirectMessage(this.adminUserId, reply);
               if (!sendResult.success) {
-                console.error('[ReminderWorker] Failed to send admin cancel reply:', sendResult.error);
+                console.error(
+                  '[ReminderWorker] Failed to send admin cancel reply:',
+                  sendResult.error,
+                );
                 this.enqueuePendingAdminConfirmationReply(reply);
               }
             }
@@ -477,7 +552,10 @@ export class ReminderWorker {
               : `ℹ️ No active reminder found to cancel.`;
             const sendResult = await this.actionClient.sendDirectMessage(this.adminUserId, reply);
             if (!sendResult.success) {
-              console.error('[ReminderWorker] Failed to send admin cancel reminder reply:', sendResult.error);
+              console.error(
+                '[ReminderWorker] Failed to send admin cancel reminder reply:',
+                sendResult.error,
+              );
               this.enqueuePendingAdminConfirmationReply(reply);
             }
           }
@@ -487,12 +565,18 @@ export class ReminderWorker {
 
       const { isCommand, markAll } = parseWatchedStopCommand(msg.text);
       if (isCommand) {
-        const { updatedReels, remainingCount, remainingReels } = await Repository.markWatchedForInstagramSender(
-          this.adminUserId || '',
-          { markAll, includeUnattributedFallback: true }
-        );
+        const { updatedReels, remainingCount, remainingReels } =
+          await Repository.markWatchedForInstagramSender(this.adminUserId || '', {
+            markAll,
+            includeUnattributedFallback: true,
+          });
         if (this.adminUserId) {
-          const reply = formatWatchedConfirmationMessage(updatedReels, remainingCount, markAll, remainingReels);
+          const reply = formatWatchedConfirmationMessage(
+            updatedReels,
+            remainingCount,
+            markAll,
+            remainingReels,
+          );
           const sendResult = await this.actionClient.sendDirectMessage(this.adminUserId, reply);
           if (!sendResult.success) {
             console.error('[ReminderWorker] Failed to send admin watched reply:', sendResult.error);
@@ -502,7 +586,6 @@ export class ReminderWorker {
         return;
       }
     }
-
   }
 
   /**
@@ -541,12 +624,15 @@ export class ReminderWorker {
             });
           } else {
             console.error(
-              `[ReminderWorker] Dropping admin confirmation reply after 5 failed attempts: ${item.reply.slice(0, 50)}...`
+              `[ReminderWorker] Dropping admin confirmation reply after 5 failed attempts: ${item.reply.slice(0, 50)}...`,
             );
           }
         }
       } catch (err: any) {
-        console.error('[ReminderWorker] Transport error flushing admin confirmation reply:', err?.message || err);
+        console.error(
+          '[ReminderWorker] Transport error flushing admin confirmation reply:',
+          err?.message || err,
+        );
         const attempts = item.attempts + 1;
         if (attempts < 5) {
           retryQueue.push({
@@ -560,10 +646,10 @@ export class ReminderWorker {
         break;
       }
     }
-    this.pendingAdminConfirmationReplies = [
-      ...retryQueue,
-      ...unreadyItems,
-    ].slice(0, ReminderWorker.MAX_PENDING_CONFIRMATION_REPLIES);
+    this.pendingAdminConfirmationReplies = [...retryQueue, ...unreadyItems].slice(
+      0,
+      ReminderWorker.MAX_PENDING_CONFIRMATION_REPLIES,
+    );
   }
 
   /**
@@ -585,7 +671,10 @@ export class ReminderWorker {
         }
       }
 
-      const isSameInstant = (a: string | null | undefined, b: string | null | undefined): boolean => {
+      const isSameInstant = (
+        a: string | null | undefined,
+        b: string | null | undefined,
+      ): boolean => {
         const normA = a ?? null;
         const normB = b ?? null;
         if (normA === null || normB === null) return normA === normB;
@@ -607,12 +696,18 @@ export class ReminderWorker {
             fresh = await Repository.getSavedItemById(checkpoint.reelId);
           } catch (err) {
             lookupFailed = true;
-            console.warn(`[ReminderWorker] Checkpoint expiry lookup failed for reel ${checkpoint.reelId}; retaining checkpoint:`, err);
+            console.warn(
+              `[ReminderWorker] Checkpoint expiry lookup failed for reel ${checkpoint.reelId}; retaining checkpoint:`,
+              err,
+            );
             checkpoint.attempts = (checkpoint.attempts || 0) + 1;
-            checkpoint.nextRetryAt = now + Math.min(3600000, 60000 * Math.pow(2, checkpoint.attempts));
+            checkpoint.nextRetryAt =
+              now + Math.min(3600000, 60000 * Math.pow(2, checkpoint.attempts));
           }
           if (!lookupFailed) {
-            const isStillDue = fresh && fresh.watch_status === 'watch_later' &&
+            const isStillDue =
+              fresh &&
+              fresh.watch_status === 'watch_later' &&
               fresh.next_reminder_at &&
               (checkpoint.expectedNextReminderAt === null
                 ? false
@@ -632,9 +727,10 @@ export class ReminderWorker {
         checkpointRecoveries++;
         try {
           const fresh = await Repository.getSavedItemById(checkpoint.reelId);
-          const matchesExpectation = checkpoint.expectedNextReminderAt === null
-            ? (fresh?.next_reminder_at ?? null) === null
-            : isSameInstant(fresh?.next_reminder_at, checkpoint.expectedNextReminderAt);
+          const matchesExpectation =
+            checkpoint.expectedNextReminderAt === null
+              ? (fresh?.next_reminder_at ?? null) === null
+              : isSameInstant(fresh?.next_reminder_at, checkpoint.expectedNextReminderAt);
           if (!fresh || !matchesExpectation) {
             this.deliveredPersistenceCheckpoints.delete(key);
             continue;
@@ -648,7 +744,8 @@ export class ReminderWorker {
           this.deliveredPersistenceCheckpoints.delete(key);
         } catch {
           checkpoint.attempts = (checkpoint.attempts || 0) + 1;
-          checkpoint.nextRetryAt = now + Math.min(3600000, 60000 * Math.pow(2, checkpoint.attempts));
+          checkpoint.nextRetryAt =
+            now + Math.min(3600000, 60000 * Math.pow(2, checkpoint.attempts));
         }
       }
 
@@ -658,7 +755,10 @@ export class ReminderWorker {
       // Filter out temporarily suppressed reminders and delivered checkpoints so we never re-send DMs
       const eligibleReels = allDueReels.filter((r) => {
         const suppressionKey = `${r.id}:${r.next_reminder_at || ''}`;
-        return !this.failedReelSuppression.has(suppressionKey) && !this.deliveredPersistenceCheckpoints.has(suppressionKey);
+        return (
+          !this.failedReelSuppression.has(suppressionKey) &&
+          !this.deliveredPersistenceCheckpoints.has(suppressionKey)
+        );
       });
       if (eligibleReels.length === 0) return;
 
@@ -669,7 +769,9 @@ export class ReminderWorker {
       const config = loadConfig();
       const intervalHours = config.reminders.defaultIntervalHours;
 
-      console.log(`[ReminderWorker] Found ${allDueReels.length} Reel(s) due for reminder (dispatching batch of ${dueReels.length}).`);
+      console.log(
+        `[ReminderWorker] Found ${allDueReels.length} Reel(s) due for reminder (dispatching batch of ${dueReels.length}).`,
+      );
 
       for (const reel of dueReels) {
         if (!reel.next_reminder_at) continue;
@@ -681,7 +783,7 @@ export class ReminderWorker {
           claim = await Repository.claimDueReminder(
             reel.id,
             reel.next_reminder_at,
-            ReminderWorker.REMINDER_CLAIM_LEASE_SECONDS
+            ReminderWorker.REMINDER_CLAIM_LEASE_SECONDS,
           );
         } catch (err: any) {
           console.error(
@@ -692,9 +794,12 @@ export class ReminderWorker {
               reminderId: reel.id,
               shortcode: reel.shortcode,
               errorMessage: err.message || String(err),
-            })
+            }),
           );
-          this.failedReelSuppression.set(`${reel.id}:${reel.next_reminder_at || ''}`, Date.now() + 5 * 60 * 1000);
+          this.failedReelSuppression.set(
+            `${reel.id}:${reel.next_reminder_at || ''}`,
+            Date.now() + 5 * 60 * 1000,
+          );
           continue;
         }
 
@@ -713,12 +818,16 @@ export class ReminderWorker {
           new Date(freshReel.next_reminder_at).getTime() > Date.now() ||
           String(freshReel.instagram_sender_id || '') !== String(reel.instagram_sender_id || '')
         ) {
-          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', { decrementAttempt: true }).catch(() => {});
+          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', {
+            decrementAttempt: true,
+          }).catch(() => {});
           continue;
         }
 
         const recipientSenderId = freshReel.instagram_sender_id;
-        const hasRecipient = Boolean(recipientSenderId || (this.adminUserId && config.instagram.isConfigured));
+        const hasRecipient = Boolean(
+          recipientSenderId || (this.adminUserId && config.instagram.isConfigured),
+        );
         if (!hasRecipient) {
           console.warn(
             JSON.stringify({
@@ -728,10 +837,15 @@ export class ReminderWorker {
               reminderId: freshReel.id,
               shortcode: freshReel.shortcode,
               attempt: attemptNumber,
-            })
+            }),
           );
-          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', { decrementAttempt: true }).catch(() => {});
-          this.failedReelSuppression.set(`${freshReel.id}:${freshReel.next_reminder_at || ''}`, Date.now() + 5 * 60 * 1000);
+          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', {
+            decrementAttempt: true,
+          }).catch(() => {});
+          this.failedReelSuppression.set(
+            `${freshReel.id}:${freshReel.next_reminder_at || ''}`,
+            Date.now() + 5 * 60 * 1000,
+          );
           continue;
         }
 
@@ -750,10 +864,15 @@ export class ReminderWorker {
               reminderId: freshReel.id,
               shortcode: freshReel.shortcode,
               errorMessage: lookupErr?.message || String(lookupErr),
-            })
+            }),
           );
-          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', { decrementAttempt: true }).catch(() => {});
-          this.failedReelSuppression.set(`${freshReel.id}:${freshReel.next_reminder_at || ''}`, Date.now() + 60 * 1000);
+          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', {
+            decrementAttempt: true,
+          }).catch(() => {});
+          this.failedReelSuppression.set(
+            `${freshReel.id}:${freshReel.next_reminder_at || ''}`,
+            Date.now() + 60 * 1000,
+          );
           continue;
         }
         if (
@@ -762,7 +881,9 @@ export class ReminderWorker {
           latestBeforeSend.reminder_claim_token !== claimToken ||
           !isSameInstant(latestBeforeSend.next_reminder_at, freshReel.next_reminder_at)
         ) {
-          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', { decrementAttempt: true }).catch(() => {});
+          await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', {
+            decrementAttempt: true,
+          }).catch(() => {});
           continue;
         }
 
@@ -779,7 +900,8 @@ export class ReminderWorker {
         try {
           if (recipientSenderId && this.metaBot.isConfigured) {
             const hasCustomSendWrapper =
-              this.metaBot.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
+              this.metaBot.sendDirectMessage !==
+              MetaInstagramBotService.prototype.sendDirectMessage;
             if (hasCustomSendWrapper) {
               const ok = await this.metaBot.sendDirectMessage(recipientSenderId, reminderText);
               deliveryResult = {
@@ -790,14 +912,17 @@ export class ReminderWorker {
                 graphApiVersion,
               };
             } else {
-              deliveryResult = await this.metaBot.sendDirectMessageWithResult(recipientSenderId, reminderText);
+              deliveryResult = await this.metaBot.sendDirectMessageWithResult(
+                recipientSenderId,
+                reminderText,
+              );
               if (!deliveryResult.delivered && deliveryResult.errorCategory === 'window_expired') {
-                let activeToken = null;
+                let activeToken: SenderNotificationToken | null = null;
                 let tokenLookupFailed = false;
                 try {
                   activeToken = await Repository.getActiveNotificationTokenForSender(
                     recipientSenderId,
-                    freshReel.id
+                    freshReel.id,
                   );
                 } catch (tokenErr: any) {
                   tokenLookupFailed = true;
@@ -816,9 +941,9 @@ export class ReminderWorker {
                     const recheckedReel = await Repository.getSavedItemById(freshReel.id);
                     stillOwned = Boolean(
                       recheckedReel &&
-                        recheckedReel.watch_status === 'watch_later' &&
-                        recheckedReel.reminder_claim_token === claimToken &&
-                        recheckedReel.next_reminder_at === freshReel.next_reminder_at
+                      recheckedReel.watch_status === 'watch_later' &&
+                      recheckedReel.reminder_claim_token === claimToken &&
+                      recheckedReel.next_reminder_at === freshReel.next_reminder_at,
                     );
                   } catch (recheckErr: any) {
                     stillOwned = false;
@@ -832,7 +957,9 @@ export class ReminderWorker {
                   }
                   if (!stillOwned) {
                     if (!deliveryResult.retryable) {
-                      await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', { decrementAttempt: true }).catch(() => {});
+                      await Repository.releaseReminderClaim(freshReel.id, claimToken, 'scheduled', {
+                        decrementAttempt: true,
+                      }).catch(() => {});
                       continue;
                     }
                   } else {
@@ -861,7 +988,7 @@ export class ReminderWorker {
                             token: activeToken.token,
                             type: activeToken.token_type,
                           },
-                        }
+                        },
                       );
                       deliveryResult = tokenResult;
                       if (tokenResult.delivered) {
@@ -877,7 +1004,10 @@ export class ReminderWorker {
                         tokenResult.errorCategory === 'auth_failed' ||
                         tokenResult.errorCategory === 'recipient_unavailable'
                       ) {
-                        await Repository.markNotificationTokenStatus(activeToken.id, 'EXPIRED').catch(() => {});
+                        await Repository.markNotificationTokenStatus(
+                          activeToken.id,
+                          'EXPIRED',
+                        ).catch(() => {});
                       } else if (isOneTime && tokenResult.retryable && !tokenResult.ambiguous) {
                         await Repository.markNotificationTokenStatus(activeToken.id, 'ACTIVE', {
                           expectedStatus: 'USED',
@@ -889,13 +1019,20 @@ export class ReminderWorker {
               }
             }
           } else if (!recipientSenderId && this.adminUserId && config.instagram.isConfigured) {
-            const sendResult = await this.actionClient.sendDirectMessage(this.adminUserId, reminderText);
+            const sendResult = await this.actionClient.sendDirectMessage(
+              this.adminUserId,
+              reminderText,
+            );
             const ok = sendResult.success && sendResult.data === true;
             deliveryResult = {
               delivered: ok,
               errorCategory: ok ? 'none' : 'transient',
               retryable: !ok,
-              errorMessage: ok ? undefined : (sendResult.success ? 'Admin DM failed' : sendResult.error.message),
+              errorMessage: ok
+                ? undefined
+                : sendResult.success
+                  ? 'Admin DM failed'
+                  : sendResult.error.message,
               graphApiVersion,
             };
           }
@@ -926,16 +1063,19 @@ export class ReminderWorker {
               attempt: attemptNumber,
               graphApiVersion: deliveryResult.graphApiVersion,
               durationMs,
-            })
+            }),
           );
 
           // Calculate next reminder date only after confirmed delivery:
           // Short intervals (< 1 hour) are one-time reminders (next_reminder_at = null)
           // Longer intervals (>= 1 hour) repeat with a gentle 24-hour cadence
-          const intervalSec = freshReel.reminder_interval_seconds ?? (freshReel.reminder_interval_hours ? freshReel.reminder_interval_hours * 3600 : intervalHours * 3600);
-          const nextDate: string | null = intervalSec >= 3600
-            ? new Date(Date.now() + 24 * 3600 * 1000).toISOString()
-            : null;
+          const intervalSec =
+            freshReel.reminder_interval_seconds ??
+            (freshReel.reminder_interval_hours
+              ? freshReel.reminder_interval_hours * 3600
+              : intervalHours * 3600);
+          const nextDate: string | null =
+            intervalSec >= 3600 ? new Date(Date.now() + 24 * 3600 * 1000).toISOString() : null;
 
           try {
             await Repository.recordReminderSent(freshReel.id, nextDate, {
@@ -945,7 +1085,10 @@ export class ReminderWorker {
               claimToken,
             });
           } catch (err: any) {
-            console.error(`[ReminderWorker] Failed to record reminder for reel ${freshReel.shortcode}:`, err.message || err);
+            console.error(
+              `[ReminderWorker] Failed to record reminder for reel ${freshReel.shortcode}:`,
+              err.message || err,
+            );
             const suppressionKey = `${freshReel.id}:${freshReel.next_reminder_at || ''}`;
             if (this.failedReelSuppression.size >= 1000) {
               const firstKey = this.failedReelSuppression.keys().next().value;
@@ -972,7 +1115,7 @@ export class ReminderWorker {
                   expectedIntervalSeconds: freshReel.reminder_interval_seconds ?? null,
                   expectedIntervalHours: freshReel.reminder_interval_hours ?? null,
                   expectedClaimToken: claimToken,
-                }
+                },
               );
               const existingCheckpoint = this.deliveredPersistenceCheckpoints.get(suppressionKey);
               if (fallbackUpdated && existingCheckpoint) {
@@ -982,7 +1125,10 @@ export class ReminderWorker {
                 existingCheckpoint.claimToken = undefined;
               }
             } catch (fallbackErr: any) {
-              console.error(`[ReminderWorker] Fallback schedule update failed for reel ${freshReel.shortcode}:`, fallbackErr.message || fallbackErr);
+              console.error(
+                `[ReminderWorker] Fallback schedule update failed for reel ${freshReel.shortcode}:`,
+                fallbackErr.message || fallbackErr,
+              );
             }
           }
         } else if (deliveryResult.errorCategory === 'window_expired') {
@@ -998,7 +1144,7 @@ export class ReminderWorker {
               graphApiVersion: deliveryResult.graphApiVersion,
               errorCategory: deliveryResult.errorCategory,
               durationMs,
-            })
+            }),
           );
           try {
             await Repository.recordReminderDeliveryOutcome(freshReel.id, claimToken, {
@@ -1008,7 +1154,10 @@ export class ReminderWorker {
               expectedNextReminderAt: freshReel.next_reminder_at,
             });
           } catch (err: any) {
-            console.error(`[ReminderWorker] Failed to record window_blocked outcome for ${freshReel.shortcode}:`, err.message || err);
+            console.error(
+              `[ReminderWorker] Failed to record window_blocked outcome for ${freshReel.shortcode}:`,
+              err.message || err,
+            );
           }
         } else if (deliveryResult.ambiguous) {
           console.warn(
@@ -1023,7 +1172,7 @@ export class ReminderWorker {
               graphApiVersion: deliveryResult.graphApiVersion,
               errorCategory: deliveryResult.errorCategory,
               durationMs,
-            })
+            }),
           );
           try {
             await Repository.recordReminderDeliveryOutcome(freshReel.id, claimToken, {
@@ -1033,13 +1182,19 @@ export class ReminderWorker {
               expectedNextReminderAt: freshReel.next_reminder_at,
             });
           } catch (err: any) {
-            console.error(`[ReminderWorker] Failed to record ambiguous outcome for ${freshReel.shortcode}:`, err.message || err);
+            console.error(
+              `[ReminderWorker] Failed to record ambiguous outcome for ${freshReel.shortcode}:`,
+              err.message || err,
+            );
           }
         } else if (
           (deliveryResult.retryable || deliveryResult.errorCategory === 'not_configured') &&
           attemptNumber < ReminderWorker.MAX_REMINDER_DELIVERY_ATTEMPTS
         ) {
-          const backoffMs = Math.min(60 * 60 * 1000, 5 * 60 * 1000 * Math.pow(2, Math.max(0, attemptNumber - 1)));
+          const backoffMs = Math.min(
+            60 * 60 * 1000,
+            5 * 60 * 1000 * Math.pow(2, Math.max(0, attemptNumber - 1)),
+          );
           const retryDate = new Date(Date.now() + backoffMs).toISOString();
           console.warn(
             JSON.stringify({
@@ -1054,7 +1209,7 @@ export class ReminderWorker {
               errorCategory: deliveryResult.errorCategory,
               nextRetryAt: retryDate,
               durationMs,
-            })
+            }),
           );
           try {
             await Repository.recordReminderDeliveryOutcome(freshReel.id, claimToken, {
@@ -1065,7 +1220,10 @@ export class ReminderWorker {
               expectedNextReminderAt: freshReel.next_reminder_at,
             });
           } catch (err: any) {
-            console.error(`[ReminderWorker] Failed to schedule retry for reel ${freshReel.shortcode}:`, err.message || err);
+            console.error(
+              `[ReminderWorker] Failed to schedule retry for reel ${freshReel.shortcode}:`,
+              err.message || err,
+            );
           }
         } else {
           console.error(
@@ -1080,7 +1238,7 @@ export class ReminderWorker {
               graphApiVersion: deliveryResult.graphApiVersion,
               errorCategory: deliveryResult.errorCategory,
               durationMs,
-            })
+            }),
           );
           try {
             await Repository.recordReminderDeliveryOutcome(freshReel.id, claimToken, {
@@ -1090,7 +1248,10 @@ export class ReminderWorker {
               expectedNextReminderAt: freshReel.next_reminder_at,
             });
           } catch (err: any) {
-            console.error(`[ReminderWorker] Failed to record permanent failure for ${freshReel.shortcode}:`, err.message || err);
+            console.error(
+              `[ReminderWorker] Failed to record permanent failure for ${freshReel.shortcode}:`,
+              err.message || err,
+            );
           }
         }
       }
@@ -1125,7 +1286,7 @@ export class ReminderWorker {
         const { reel: activatedReel, targetTime } = await Repository.activateDefaultReminder(
           reel.id,
           reel.awaiting_reminder_choice_until,
-          defaultHours
+          defaultHours,
         );
         if (!activatedReel) {
           // CAS race lost or deadline refreshed: another tick or worker handled this reel, or sender re-shared it
@@ -1139,7 +1300,9 @@ export class ReminderWorker {
 
         const defaultNotice = formatDefaultReminderNotice(activatedReel, defaultHours, targetStr);
 
-        console.log(`[ReminderWorker] ⏰ 10-minute wait expired for reel ${activatedReel.shortcode}. Set default ${defaultHours}h reminder (${targetStr}).`);
+        console.log(
+          `[ReminderWorker] ⏰ 10-minute wait expired for reel ${activatedReel.shortcode}. Set default ${defaultHours}h reminder (${targetStr}).`,
+        );
 
         if (activatedReel.instagram_sender_id && this.metaBot.isConfigured) {
           await this.metaBot.sendDirectMessage(activatedReel.instagram_sender_id, defaultNotice);

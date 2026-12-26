@@ -11,12 +11,12 @@
   <div class="legal-container">
     <header class="legal-header">
       <h1 class="legal-title">User Data Deletion Instructions</h1>
-      <div class="legal-meta">In compliance with Meta Platform Policy &bull; Last updated: November 15, 2026</div>
+      <div class="legal-meta">In compliance with Meta Platform Policy &bull; Last updated: December 25, 2026</div>
     </header>
 
     <main>
       <section class="legal-section">
-        <h2>Data Privacy & Control</h2>
+        <h2>Data Privacy &amp; Control</h2>
         <p>Reeler, operated by <strong>SAURABH'S</strong>, values your data autonomy. You can request the permanent deletion of your user account, stored Reels, reminder history, and all associated metadata at any time. We offer two simple ways to initiate data deletion.</p>
       </section>
 
@@ -32,9 +32,9 @@
         </div>
         <div class="card-step">
           <h3>Step 3: Immediate Purge</h3>
-          <p>The bot immediately purges all your saved reels, reminder queue entries, and user records from the database and confirms permanent deletion in the chat.</p>
+          <p>The bot immediately purges all your saved reels, reminder queue entries, notification tokens, Vault PINs, and user records from the database and confirms permanent deletion in the chat.</p>
         </div>
-        <p><small class="legal-note">Note: To only dismiss active reminders without erasing your saved library, you can alternatively send <code>stop all</code> or <code>clear all</code>.</small></p>
+        <p><small class="legal-note">Note: Marking an item as <code>watched</code> or sending <code>stop all</code> / <code>clear all</code> only updates its reminder and watch status without erasing your saved library.</small></p>
       </section>
 
       <section class="legal-section">
@@ -49,14 +49,14 @@
       </section>
 
       <section class="legal-section">
-        <h2>What Gets Deleted</h2>
+        <h2>What Gets Deleted &amp; Security Tombstones</h2>
         <p>Upon receiving a deletion request, the following records are permanently removed from our storage systems:</p>
         <ul>
-          <li>Your Instagram Scoped User ID (IGSID) mapping.</li>
-          <li>All saved Reel URLs, titles, and cached metadata associated with your account.</li>
-          <li>All pending and completed reminder records.</li>
-          <li>All active vault authentication keys and one-time passcodes.</li>
+          <li>All saved Reel/Post URLs, captions, client-encrypted note ciphertexts, and orphaned creator records no longer referenced by any other user.</li>
+          <li>All pending and completed reminder records, timezone preferences, and Meta notification tokens.</li>
+          <li>All hashed Vault PINs, active magic links, one-time passcodes, and webhook event payloads.</li>
         </ul>
+        <p><small class="legal-note">Minimal pseudonymous deletion tombstones and token-revocation cutoff timestamps remain stored without personal content to prevent stale webhook resurrection and replay of previously issued tokens.</small></p>
       </section>
     </main>
 

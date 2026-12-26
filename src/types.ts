@@ -29,6 +29,7 @@ export interface WebhookEventRecord {
   claim_token?: string | null;
   last_error?: string | null;
   processed_at?: string | null;
+  seq?: number;
   created_at: string;
   updated_at: string;
 }
@@ -129,15 +130,7 @@ export interface SavedReel {
 }
 
 export type DateFilterPreset =
-  | 'all'
-  | 'today'
-  | 'yesterday'
-  | '7d'
-  | '30d'
-  | '3m'
-  | '6m'
-  | 'year'
-  | 'custom';
+  'all' | 'today' | 'yesterday' | '7d' | '30d' | '3m' | '6m' | 'year' | 'custom';
 
 export interface ReelQueryFilters {
   creatorId?: string;
@@ -196,9 +189,7 @@ export interface RawInstagramSavedItem {
   };
 }
 
-export type Result<T, E = Error> = 
-  | { success: true; data: T } 
-  | { success: false; error: E };
+export type Result<T, E = Error> = { success: true; data: T } | { success: false; error: E };
 
 export type NotificationTokenType = 'notification_messages' | 'one_time_notif';
 export type NotificationTokenStatus = 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED';

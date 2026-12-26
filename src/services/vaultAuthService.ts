@@ -2,7 +2,12 @@ import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { loadConfig } from '../config.ts';
 import { getSupabase, isSupabaseConfigured } from '../db/client.ts';
-import { createRateLimiter, getClientIp, safeStringEqual, setResponseHeader } from '../middleware/security.ts';
+import {
+  createRateLimiter,
+  getClientIp,
+  safeStringEqual,
+  setResponseHeader,
+} from '../middleware/security.ts';
 
 export interface VaultUserSession {
   role: 'admin' | 'user';
@@ -30,7 +35,10 @@ export class OtpCapacityError extends Error {
 const pendingOtps = new Map<string, PendingOtp>();
 const principalToOtp = new Map<string, string>();
 const principalOtpHistory = new Map<string, PendingOtp[]>();
-const pendingMagicTokens = new Map<string, { role: 'admin' | 'user'; senderId?: string; createdAt: number; expiresAt: number }>();
+const pendingMagicTokens = new Map<
+  string,
+  { role: 'admin' | 'user'; senderId?: string; createdAt: number; expiresAt: number }
+>();
 const memoryVaultPins = new Map<string, string>();
 const memoryDeletedPinPrincipals = new Set<string>();
 const MAX_PENDING_OTPS = 500;
@@ -114,7 +122,9 @@ export function createOtp(session: VaultUserSession, ttlMs: number = OTP_DEFAULT
     }
   } while (
     pendingOtps.has(code) ||
-    Array.from(principalOtpHistory.values()).some((stack) => stack.some((entry) => entry.code === code))
+    Array.from(principalOtpHistory.values()).some((stack) =>
+      stack.some((entry) => entry.code === code),
+    )
   );
 
   const now = Date.now();
@@ -137,7 +147,11 @@ export function createOtp(session: VaultUserSession, ttlMs: number = OTP_DEFAULT
  * Verifies and consumes a 6-digit login OTP, returning the session and full vault key.
  * One-time use: invalidates the OTP immediately upon successful verification.
  */
-export function verifyOtp(code: string): { valid: boolean; session?: VaultUserSession; vaultKey?: string } {
+export function verifyOtp(code: string): {
+  valid: boolean;
+  session?: VaultUserSession;
+  vaultKey?: string;
+} {
   cleanupExpiredOtps();
 
   if (!code || typeof code !== 'string') {
@@ -174,9 +188,10 @@ export function verifyOtp(code: string): { valid: boolean; session?: VaultUserSe
     ...(record.senderId ? { senderId: record.senderId } : {}),
   };
 
-  const vaultKey = session.role === 'admin'
-    ? getAdminVaultKey()
-    : generateUserVaultKey(session.senderId!);
+  const vaultKey =
+    session.role === 'admin'
+      ? getAdminVaultKey()
+      : generateUserVaultKey(session.senderId!, Date.now());
 
   return {
     valid: true,
@@ -208,7 +223,7 @@ export interface RollbackOtpResult {
  */
 export async function createOtpDurable(
   session: VaultUserSession,
-  ttlMs: number = OTP_DEFAULT_TTL_MS
+  ttlMs: number = OTP_DEFAULT_TTL_MS,
 ): Promise<{ code: string; principalKey: string; issuanceId: string }> {
   const principalKey = resolveOtpPrincipalKey(session);
   if (!isSupabaseConfigured()) {
@@ -252,7 +267,7 @@ export async function createOtpDurable(
  */
 export async function rollbackOtpDurable(
   principalKey: string,
-  issuanceId: string
+  issuanceId: string,
 ): Promise<RollbackOtpResult> {
   if (!isSupabaseConfigured()) {
     const currentCode = principalToOtp.get(principalKey);
@@ -299,7 +314,7 @@ export async function rollbackOtpDurable(
  * Atomically verifies and consumes a 6-digit OTP across instances via `consume_vault_otp`.
  */
 export async function verifyOtpDurable(
-  code: string
+  code: string,
 ): Promise<{ valid: boolean; session?: VaultUserSession; vaultKey?: string }> {
   if (!isSupabaseConfigured()) {
     return verifyOtp(code);
@@ -337,7 +352,7 @@ export async function verifyOtpDurable(
       const msg = revErr instanceof Error ? revErr.message : 'database unavailable';
       throw new Error(
         `Login code was consumed, but session revocation state could not be verified (${msg}). Please request a new login code and try again.`,
-        { cause: revErr }
+        { cause: revErr },
       );
     }
     if (revoked) {
@@ -403,9 +418,113 @@ export function clearOtpsForTesting(): void {
 }
 
 const MAX_OTP_VERIFY_ATTEMPTS = 5;
+const MAX_OTP_SUBNET_ATTEMPTS = 25;
+const MAX_OTP_CODE_GUESS_ATTEMPTS = 3;
 const OTP_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+const MAX_PIN_PRINCIPAL_ATTEMPTS = 5;
+const MAX_PIN_IP_ATTEMPTS = 10;
+const PIN_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const MAX_TRACKED_OTP_IPS = 2000;
 const otpIpAttempts = new Map<string, { count: number; resetAt: number }>();
+const pinMemoryAttempts = new Map<string, { count: number; resetAt: number }>();
+
+/**
+ * Extracts a coarse network prefix (/24 IPv4, /48 IPv6) for distributed brute-force resistance
+ * without causing a global lockout across unrelated networks.
+ */
+export function getClientSubnet(ip: string): string {
+  const clean = String(ip || '')
+    .trim()
+    .toLowerCase();
+  const ipv4 = clean.replace(/^::ffff:/, '');
+  const v4Parts = ipv4.split('.');
+  if (v4Parts.length === 4 && v4Parts.every((p) => /^\d{1,3}$/.test(p))) {
+    return `v4:${v4Parts[0]}.${v4Parts[1]}.${v4Parts[2]}.0/24`;
+  }
+  if (clean.includes(':')) {
+    const v6Parts = clean.split(':').filter((p) => p.length > 0);
+    return `v6:${v6Parts.slice(0, 3).join(':')}::/48`;
+  }
+  return `raw:${clean || 'unknown'}`;
+}
+
+function checkMemoryBucket(
+  map: Map<string, { count: number; resetAt: number }>,
+  key: string,
+  windowMs: number,
+  maxAttempts: number,
+  increment: boolean,
+): { allowed: boolean; retryAfterSec: number; count: number } {
+  const now = Date.now();
+  const rec = map.get(key);
+  if (rec && rec.resetAt > now) {
+    if (rec.count >= maxAttempts) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((rec.resetAt - now) / 1000)),
+        count: rec.count,
+      };
+    }
+    if (increment) rec.count++;
+    return { allowed: true, retryAfterSec: 0, count: rec.count };
+  }
+  if (rec) map.delete(key);
+  if (map.size >= MAX_TRACKED_OTP_IPS) {
+    for (const [k, v] of map.entries()) {
+      if (v.resetAt <= now) map.delete(k);
+    }
+    if (map.size >= MAX_TRACKED_OTP_IPS) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+  }
+  const nextCount = increment ? 1 : 0;
+  map.set(key, { count: nextCount, resetAt: now + windowMs });
+  return { allowed: true, retryAfterSec: 0, count: nextCount };
+}
+
+async function reserveDurableBucketAttempt(
+  bucketKey: string,
+  windowSeconds: number,
+  maxAttempts: number,
+): Promise<{ allowed: boolean; attemptId?: string; attemptCount: number; retryAfterSec: number }> {
+  const supabase = getSupabase();
+  const { data, error } = await supabase.rpc('reserve_rate_limit_attempt', {
+    p_bucket_key: bucketKey,
+    p_window_seconds: windowSeconds,
+    p_max_attempts: maxAttempts,
+  });
+  if (error) {
+    throw new Error(
+      `Failed to reserve durable rate-limit attempt for ${bucketKey}: ${error.message}`,
+    );
+  }
+  const row = Array.isArray(data) ? data[0] : data;
+  const typedRow = row as
+    | {
+        allowed?: boolean;
+        attempt_id?: string | null;
+        attempt_count?: number;
+        reset_at?: string | null;
+      }
+    | undefined;
+  const resetMs = typedRow?.reset_at ? Date.parse(typedRow.reset_at) : NaN;
+  const attemptCount = Number(typedRow?.attempt_count || 0);
+  const windowRemainingSec = Number.isFinite(resetMs)
+    ? Math.max(1, Math.ceil((resetMs - Date.now()) / 1000))
+    : windowSeconds;
+  // Progressive backoff ceiling capped at remaining window
+  const backoffSec =
+    attemptCount > maxAttempts
+      ? Math.min(windowRemainingSec, 15 * Math.pow(2, Math.min(6, attemptCount - maxAttempts)))
+      : windowRemainingSec;
+  return {
+    allowed: Boolean(typedRow?.allowed),
+    attemptId: typedRow?.attempt_id || undefined,
+    attemptCount,
+    retryAfterSec: Math.max(windowRemainingSec, backoffSec),
+  };
+}
 
 let lastOtpPruneAt = 0;
 function pruneExpiredOtpAttempts(now: number, force = false): void {
@@ -437,65 +556,58 @@ export const otpRequestRateLimiter = otpRequestLimiter.middleware;
  */
 export function otpVerifyRateLimiter(req: Request, res: Response, next: NextFunction): void {
   const ip = getClientIp(req);
+  const subnet = getClientSubnet(ip);
   if (!isSupabaseConfigured()) {
-    const now = Date.now();
-    const record = otpIpAttempts.get(ip);
-    if (record && record.resetAt > now) {
-      if (record.count >= MAX_OTP_VERIFY_ATTEMPTS) {
-        const retryAfterSec = Math.ceil((record.resetAt - now) / 1000);
-        setResponseHeader(res, 'Retry-After', String(retryAfterSec));
-        res.status(429).json({
-          error: 'TOO_MANY_ATTEMPTS',
-          message: `Too many failed verification attempts. Please wait ${retryAfterSec} seconds before trying again.`,
-        });
-        return;
-      }
-    } else {
-      if (record) {
-        otpIpAttempts.delete(ip);
-      }
-      if (otpIpAttempts.size >= MAX_TRACKED_OTP_IPS) {
-        pruneExpiredOtpAttempts(now, true);
-      }
-      if (otpIpAttempts.size >= MAX_TRACKED_OTP_IPS) {
-        const oldestIp = otpIpAttempts.keys().next().value;
-        if (oldestIp !== undefined) {
-          otpIpAttempts.delete(oldestIp);
-        }
-      }
-      otpIpAttempts.set(ip, { count: 0, resetAt: now + OTP_RATE_LIMIT_WINDOW_MS });
+    const ipRes = checkMemoryBucket(
+      otpIpAttempts,
+      ip,
+      OTP_RATE_LIMIT_WINDOW_MS,
+      MAX_OTP_VERIFY_ATTEMPTS,
+      false,
+    );
+    if (!ipRes.allowed) {
+      setResponseHeader(res, 'Retry-After', String(ipRes.retryAfterSec));
+      res.status(429).json({
+        error: 'TOO_MANY_ATTEMPTS',
+        message: `Too many failed verification attempts. Please wait ${ipRes.retryAfterSec} seconds before trying again.`,
+      });
+      return;
+    }
+    const subnetRes = checkMemoryBucket(
+      otpIpAttempts,
+      `subnet:${subnet}`,
+      OTP_RATE_LIMIT_WINDOW_MS,
+      MAX_OTP_SUBNET_ATTEMPTS,
+      false,
+    );
+    if (!subnetRes.allowed) {
+      setResponseHeader(res, 'Retry-After', String(subnetRes.retryAfterSec));
+      res.status(429).json({
+        error: 'TOO_MANY_ATTEMPTS',
+        message: `Too many failed verification attempts from this network. Please wait ${subnetRes.retryAfterSec} seconds before trying again.`,
+      });
+      return;
     }
     next();
     return;
   }
 
-  const bucketKey = `otp_verify:${ip}`;
-  const supabase = getSupabase();
-  // Atomically reserve an attempt slot in the durable ledger before calling next()
-  supabase
-    .rpc('reserve_rate_limit_attempt', {
-      p_bucket_key: bucketKey,
-      p_window_seconds: Math.round(OTP_RATE_LIMIT_WINDOW_MS / 1000),
-      p_max_attempts: MAX_OTP_VERIFY_ATTEMPTS,
-    })
-    .then(({ data, error }) => {
-      if (error) {
-        console.error('[VaultAuth] Failed to check durable OTP rate limit:', error.message);
-        res.status(503).json({
-          error: 'AUTH_UNAVAILABLE',
-          message: 'Authentication service temporarily unavailable.',
-        });
-        return;
-      }
-      const row = Array.isArray(data) ? data[0] : data;
-      const typedRow = row as
-        | { allowed?: boolean; attempt_id?: string | null; attempt_count?: number; reset_at?: string | null }
-        | undefined;
-      if (!typedRow || !typedRow.allowed) {
-        const resetMs = typedRow?.reset_at ? Date.parse(typedRow.reset_at) : NaN;
-        const retryAfterSec = Number.isFinite(resetMs)
-          ? Math.max(1, Math.ceil((resetMs - Date.now()) / 1000))
-          : Math.round(OTP_RATE_LIMIT_WINDOW_MS / 1000);
+  const windowSec = Math.round(OTP_RATE_LIMIT_WINDOW_MS / 1000);
+  Promise.all([
+    reserveDurableBucketAttempt(`otp_verify:${ip}`, windowSec, MAX_OTP_VERIFY_ATTEMPTS),
+    reserveDurableBucketAttempt(`otp_verify_subnet:${subnet}`, windowSec, MAX_OTP_SUBNET_ATTEMPTS),
+  ])
+    .then(async ([ipRes, subnetRes]) => {
+      if (!ipRes.allowed || !subnetRes.allowed) {
+        await Promise.all([
+          ipRes.attemptId
+            ? releaseOtpAttemptDurable(ipRes.attemptId).catch(() => {})
+            : Promise.resolve(),
+          subnetRes.attemptId
+            ? releaseOtpAttemptDurable(subnetRes.attemptId).catch(() => {})
+            : Promise.resolve(),
+        ]);
+        const retryAfterSec = Math.max(ipRes.retryAfterSec, subnetRes.retryAfterSec, 1);
         setResponseHeader(res, 'Retry-After', String(retryAfterSec));
         res.status(429).json({
           error: 'TOO_MANY_ATTEMPTS',
@@ -503,9 +615,8 @@ export function otpVerifyRateLimiter(req: Request, res: Response, next: NextFunc
         });
         return;
       }
-      if (typedRow.attempt_id) {
-        req.otpRateLimitAttemptId = typedRow.attempt_id;
-      }
+      if (ipRes.attemptId) req.otpRateLimitAttemptId = ipRes.attemptId;
+      if (subnetRes.attemptId) req.otpSubnetRateLimitAttemptId = subnetRes.attemptId;
       next();
     })
     .catch((err) => {
@@ -515,6 +626,139 @@ export function otpVerifyRateLimiter(req: Request, res: Response, next: NextFunc
         message: 'Authentication service temporarily unavailable.',
       });
     });
+}
+
+/**
+ * Checks per-guessed-code rate limit to block distributed spraying of common 6-digit codes
+ * across unrelated IPs without introducing a global lockout for other users.
+ */
+export async function checkOtpCodeGuessAllowed(
+  rawCode: string,
+): Promise<{ allowed: boolean; attemptId?: string; retryAfterSec: number }> {
+  const normalized = String(rawCode || '')
+    .replace(/\D/g, '')
+    .slice(0, 6);
+  if (normalized.length !== 6) {
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  const codeDigest = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 24);
+  if (!isSupabaseConfigured()) {
+    return checkMemoryBucket(
+      otpIpAttempts,
+      `guess:${codeDigest}`,
+      OTP_RATE_LIMIT_WINDOW_MS,
+      MAX_OTP_CODE_GUESS_ATTEMPTS,
+      true,
+    );
+  }
+  return reserveDurableBucketAttempt(
+    `otp_guess:${codeDigest}`,
+    Math.round(OTP_RATE_LIMIT_WINDOW_MS / 1000),
+    MAX_OTP_CODE_GUESS_ATTEMPTS,
+  );
+}
+
+/**
+ * Durable per-principal + per-IP rate limiter for Vault PIN verification and removal.
+ */
+export function pinVerifyRateLimiter(req: Request, res: Response, next: NextFunction): void {
+  if (!req.vaultUser) {
+    res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+    return;
+  }
+  const principalKey = getPrincipalKeyForSession(req.vaultUser);
+  const ip = getClientIp(req);
+  const principalBucket = `pin_verify:principal:${principalKey}`;
+  const ipBucket = `pin_verify:ip:${ip}`;
+
+  if (!isSupabaseConfigured()) {
+    const pRes = checkMemoryBucket(
+      pinMemoryAttempts,
+      principalBucket,
+      PIN_RATE_LIMIT_WINDOW_MS,
+      MAX_PIN_PRINCIPAL_ATTEMPTS,
+      true,
+    );
+    if (!pRes.allowed) {
+      setResponseHeader(res, 'Retry-After', String(pRes.retryAfterSec));
+      res.status(429).json({
+        error: 'TOO_MANY_ATTEMPTS',
+        message: `Too many failed PIN attempts. Please wait ${pRes.retryAfterSec} seconds before trying again.`,
+      });
+      return;
+    }
+    const iRes = checkMemoryBucket(
+      pinMemoryAttempts,
+      ipBucket,
+      PIN_RATE_LIMIT_WINDOW_MS,
+      MAX_PIN_IP_ATTEMPTS,
+      true,
+    );
+    if (!iRes.allowed) {
+      setResponseHeader(res, 'Retry-After', String(iRes.retryAfterSec));
+      res.status(429).json({
+        error: 'TOO_MANY_ATTEMPTS',
+        message: `Too many failed PIN attempts. Please wait ${iRes.retryAfterSec} seconds before trying again.`,
+      });
+      return;
+    }
+    next();
+    return;
+  }
+
+  const windowSec = Math.round(PIN_RATE_LIMIT_WINDOW_MS / 1000);
+  Promise.all([
+    reserveDurableBucketAttempt(principalBucket, windowSec, MAX_PIN_PRINCIPAL_ATTEMPTS),
+    reserveDurableBucketAttempt(ipBucket, windowSec, MAX_PIN_IP_ATTEMPTS),
+  ])
+    .then(async ([pRes, iRes]) => {
+      if (!pRes.allowed || !iRes.allowed) {
+        await Promise.all([
+          pRes.attemptId
+            ? releaseOtpAttemptDurable(pRes.attemptId).catch(() => {})
+            : Promise.resolve(),
+          iRes.attemptId
+            ? releaseOtpAttemptDurable(iRes.attemptId).catch(() => {})
+            : Promise.resolve(),
+        ]);
+        const retryAfterSec = Math.max(pRes.retryAfterSec, iRes.retryAfterSec, 1);
+        setResponseHeader(res, 'Retry-After', String(retryAfterSec));
+        res.status(429).json({
+          error: 'TOO_MANY_ATTEMPTS',
+          message: `Too many failed PIN attempts. Please wait ${retryAfterSec} seconds before trying again.`,
+        });
+        return;
+      }
+      const ids: string[] = [];
+      if (pRes.attemptId) ids.push(pRes.attemptId);
+      if (iRes.attemptId) ids.push(iRes.attemptId);
+      req.pinRateLimitAttemptIds = ids;
+      next();
+    })
+    .catch((err) => {
+      console.error('[VaultAuth] Durable PIN rate limit error:', err?.message || err);
+      res.status(503).json({
+        error: 'AUTH_UNAVAILABLE',
+        message: 'Vault PIN verification temporarily unavailable.',
+      });
+    });
+}
+
+export async function resetPinAttemptsForSessionDurable(
+  session: VaultUserSession,
+  attemptIds?: string[],
+): Promise<void> {
+  const principalKey = getPrincipalKeyForSession(session);
+  pinMemoryAttempts.delete(`pin_verify:principal:${principalKey}`);
+  if (!isSupabaseConfigured()) return;
+  const supabase = getSupabase();
+  await Promise.all([
+    ...(attemptIds || []).map((id) => releaseOtpAttemptDurable(id).catch(() => {})),
+    supabase
+      .from('vault_rate_limit_attempts')
+      .delete()
+      .eq('bucket_key', `pin_verify:principal:${principalKey}`),
+  ]);
 }
 
 /**
@@ -596,6 +840,7 @@ export async function releaseOtpAttemptDurable(attemptId?: string): Promise<bool
  */
 export function clearOtpRateLimitsForTesting(): void {
   otpIpAttempts.clear();
+  pinMemoryAttempts.clear();
   otpRequestLimiter.resetForTesting();
 }
 
@@ -612,11 +857,13 @@ export interface RequestOtpResult {
 export async function requestOtpForUsername(
   usernameInput: string,
   sendDm: (recipientId: string, message: string) => Promise<boolean>,
-  adminSenderId?: string | null
+  adminSenderId?: string | null,
 ): Promise<RequestOtpResult> {
   const username = usernameInput.trim().replace(/^@/, '').toLowerCase();
   const config = loadConfig();
-  const adminUser = (config.instagram.adminUsername || process.env.ADMIN_USERNAME || 'admin').toLowerCase().replace(/^@/, '');
+  const adminUser = (config.instagram.adminUsername || process.env.ADMIN_USERNAME || 'admin')
+    .toLowerCase()
+    .replace(/^@/, '');
   const targetSenderId = adminSenderId || config.instagram.userId;
 
   if (username && username === adminUser && targetSenderId) {
@@ -654,7 +901,8 @@ export async function requestOtpForUsername(
       return {
         success: false,
         code: 'DELIVERY_FAILED',
-        message: 'Failed to deliver login code to Instagram DM. Please check messaging permissions.',
+        message:
+          'Failed to deliver login code to Instagram DM. Please check messaging permissions.',
       };
     }
     return {
@@ -666,7 +914,8 @@ export async function requestOtpForUsername(
   return {
     success: false,
     code: 'DM_THE_BOT_DIRECTLY',
-    message: 'To receive a 6-digit login code, simply message "code" or "login" to our bot on Instagram.',
+    message:
+      'To receive a 6-digit login code, simply message "code" or "login" to our bot on Instagram.',
   };
 }
 
@@ -675,6 +924,8 @@ declare global {
     interface Request {
       vaultUser?: VaultUserSession;
       otpRateLimitAttemptId?: string;
+      otpSubnetRateLimitAttemptId?: string;
+      pinRateLimitAttemptIds?: string[];
     }
   }
 }
@@ -703,7 +954,12 @@ export function isHostedOrProductionEnvironment(): boolean {
   const nodeEnv = (process.env.NODE_ENV || '').trim().toLowerCase();
   const appEnv = (process.env.APP_ENV || '').trim().toLowerCase();
 
-  if (nodeEnv === 'production' || nodeEnv === 'staging' || appEnv === 'production' || appEnv === 'staging') {
+  if (
+    nodeEnv === 'production' ||
+    nodeEnv === 'staging' ||
+    appEnv === 'production' ||
+    appEnv === 'staging'
+  ) {
     return true;
   }
 
@@ -717,7 +973,7 @@ export function isHostedOrProductionEnvironment(): boolean {
     process.env.VERCEL ||
     process.env.AWS_EXECUTION_ENV ||
     process.env.ECS_CONTAINER_METADATA_URI ||
-    process.env.KUBERNETES_SERVICE_HOST
+    process.env.KUBERNETES_SERVICE_HOST,
   );
 }
 
@@ -732,7 +988,7 @@ export function getVaultSecret(): string {
   }
   if (isHostedOrProductionEnvironment()) {
     throw new Error(
-      'Production and hosted environments require a non-blank VAULT_SECRET or SUPABASE_SERVICE_ROLE_KEY to sign vault tokens.'
+      'Production and hosted environments require a non-blank VAULT_SECRET or SUPABASE_SERVICE_ROLE_KEY to sign vault tokens.',
     );
   }
   return 'reeler-default-vault-secret-do-not-use-in-production';
@@ -749,7 +1005,11 @@ export function getAdminVaultKey(): string {
   const config = loadConfig();
   const adminIdentifier = config.instagram.adminUsername || config.instagram.userId || 'admin';
   const secret = getVaultSecret();
-  const signature = crypto.createHmac('sha256', secret).update(`admin:${adminIdentifier}`).digest('hex').slice(0, 24);
+  const signature = crypto
+    .createHmac('sha256', secret)
+    .update(`admin:${adminIdentifier}`)
+    .digest('hex')
+    .slice(0, 24);
   return Buffer.from(`admin.${adminIdentifier}.${signature}`).toString('base64url');
 }
 
@@ -775,12 +1035,18 @@ export function revokeTokensForSender(senderId: string): void {
  * Durably revokes all vault tokens for a sender in `vault_token_revocations` using a
  * monotonic PostgreSQL `GREATEST(...)` upsert so concurrent revocations never move backward.
  */
-export async function revokeTokensForSenderDurable(senderId: string, revokedAtMs?: number): Promise<number> {
+export async function revokeTokensForSenderDurable(
+  senderId: string,
+  revokedAtMs?: number,
+): Promise<number> {
   const trimmed = String(senderId || '').trim();
   if (!trimmed) return 0;
   const targetMs =
     typeof revokedAtMs === 'number' && Number.isFinite(revokedAtMs) ? revokedAtMs : Date.now();
-  revokedSenderTimestamps.set(trimmed, Math.max(revokedSenderTimestamps.get(trimmed) ?? 0, targetMs));
+  revokedSenderTimestamps.set(
+    trimmed,
+    Math.max(revokedSenderTimestamps.get(trimmed) ?? 0, targetMs),
+  );
 
   if (isSupabaseConfigured()) {
     const targetIso = new Date(targetMs).toISOString();
@@ -810,7 +1076,10 @@ export async function revokeTokensForSenderDurable(senderId: string, revokedAtMs
  * Checks whether tokens for a given sender have been revoked in durable storage.
  * Fails closed (throws) if Supabase is configured and the revocation check errors.
  */
-export async function isTokenRevokedForSenderDurable(senderId: string, issuedAt?: number): Promise<boolean> {
+export async function isTokenRevokedForSenderDurable(
+  senderId: string,
+  issuedAt?: number,
+): Promise<boolean> {
   if (isTokenRevokedForSender(senderId, issuedAt)) {
     return true;
   }
@@ -880,7 +1149,11 @@ export function generateUserVaultKey(senderId: string, issuedAt?: number): strin
       .slice(0, 24);
     return Buffer.from(`user.${trimmed}.${issuedAt}.${signature}`).toString('base64url');
   }
-  const signature = crypto.createHmac('sha256', secret).update(`user:${trimmed}`).digest('hex').slice(0, 24);
+  const signature = crypto
+    .createHmac('sha256', secret)
+    .update(`user:${trimmed}`)
+    .digest('hex')
+    .slice(0, 24);
   return Buffer.from(`user.${trimmed}.${signature}`).toString('base64url');
 }
 
@@ -911,7 +1184,11 @@ export function verifyVaultKey(key: string): { valid: boolean; session?: VaultUs
       const [, adminId, signature] = parts;
       if (!adminId) return { valid: false };
       const secret = getVaultSecret();
-      const expectedSig = crypto.createHmac('sha256', secret).update(`admin:${adminId}`).digest('hex').slice(0, 24);
+      const expectedSig = crypto
+        .createHmac('sha256', secret)
+        .update(`admin:${adminId}`)
+        .digest('hex')
+        .slice(0, 24);
       if (safeStringEqual(signature, expectedSig)) {
         return {
           valid: true,
@@ -950,8 +1227,19 @@ export function verifyVaultKey(key: string): { valid: boolean; session?: VaultUs
     }
 
     // 2c. Legacy non-timestamped user token: user.<senderId>.<signature>
+    // Rejected by default and in all hosted/production environments; requires explicit dev-only opt-in.
     if (parts.length === 3 && parts[0] === 'user') {
-      if (process.env.ALLOW_LEGACY_VAULT_TOKENS === 'false' || process.env.REQUIRE_TIMESTAMPED_VAULT_TOKENS === 'true') {
+      const nodeEnv = (process.env.NODE_ENV || '').trim().toLowerCase();
+      const isHostedEnv =
+        nodeEnv === 'production' ||
+        nodeEnv === 'staging' ||
+        Boolean(process.env.RENDER) ||
+        Boolean(process.env.CF_PAGES);
+      const legacyExplicitlyAllowed =
+        process.env.ALLOW_LEGACY_VAULT_TOKENS === 'true' &&
+        process.env.REQUIRE_TIMESTAMPED_VAULT_TOKENS !== 'true' &&
+        !isHostedEnv;
+      if (!legacyExplicitlyAllowed) {
         return { valid: false };
       }
       const [, senderId, signature] = parts;
@@ -960,7 +1248,11 @@ export function verifyVaultKey(key: string): { valid: boolean; session?: VaultUs
         return { valid: false };
       }
       const secret = getVaultSecret();
-      const expectedSig = crypto.createHmac('sha256', secret).update(`user:${senderId}`).digest('hex').slice(0, 24);
+      const expectedSig = crypto
+        .createHmac('sha256', secret)
+        .update(`user:${senderId}`)
+        .digest('hex')
+        .slice(0, 24);
       if (safeStringEqual(signature, expectedSig)) {
         return {
           valid: true,
@@ -978,7 +1270,9 @@ export function verifyVaultKey(key: string): { valid: boolean; session?: VaultUs
 /**
  * Verifies an incoming vault key asynchronously with durable revocation enforcement.
  */
-export async function verifyVaultKeyDurable(key: string): Promise<{ valid: boolean; session?: VaultUserSession }> {
+export async function verifyVaultKeyDurable(
+  key: string,
+): Promise<{ valid: boolean; session?: VaultUserSession }> {
   const syncResult = verifyVaultKey(key);
   if (!syncResult.valid || !syncResult.session) {
     return { valid: false };
@@ -1009,7 +1303,8 @@ export async function verifyVaultKeyDurable(key: string): Promise<{ valid: boole
 export function vaultAuthMiddleware(req: Request, res: Response, next: NextFunction): void {
   // Public bypass paths: Meta webhook, health check, reel metadata probe, and OTP endpoints
   const reqPath = req.path || '';
-  const normalizedOtpPath = reqPath.length > 1 && reqPath.endsWith('/') ? reqPath.slice(0, -1) : reqPath;
+  const normalizedOtpPath =
+    reqPath.length > 1 && reqPath.endsWith('/') ? reqPath.slice(0, -1) : reqPath;
   if (
     reqPath === '/health' ||
     reqPath === '/instagram/webhook' ||
@@ -1017,6 +1312,7 @@ export function vaultAuthMiddleware(req: Request, res: Response, next: NextFunct
     REEL_META_PATH_RE.test(reqPath) ||
     normalizedOtpPath === '/auth/otp/verify' ||
     normalizedOtpPath === '/auth/otp/request' ||
+    normalizedOtpPath === '/auth/key/exchange' ||
     normalizedOtpPath === '/auth/logout'
   ) {
     return next();
@@ -1027,7 +1323,12 @@ export function vaultAuthMiddleware(req: Request, res: Response, next: NextFunct
     req.headers['x-access-key'] ||
     req.query.key ||
     parseCookieValue(req.headers.cookie, VAULT_SESSION_COOKIE);
-  const keyString = typeof rawKey === 'string' ? rawKey.trim() : Array.isArray(rawKey) ? String(rawKey[0] || '').trim() : '';
+  const keyString =
+    typeof rawKey === 'string'
+      ? rawKey.trim()
+      : Array.isArray(rawKey)
+        ? String(rawKey[0] || '').trim()
+        : '';
 
   if (keyString) {
     if (!isSupabaseConfigured()) {
@@ -1058,7 +1359,10 @@ export function vaultAuthMiddleware(req: Request, res: Response, next: NextFunct
         });
       })
       .catch((err) => {
-        console.error('[VaultAuth] Failed to verify durable token revocation state:', err?.message || err);
+        console.error(
+          '[VaultAuth] Failed to verify durable token revocation state:',
+          err?.message || err,
+        );
         res.status(503).json({
           error: 'AUTH_UNAVAILABLE',
           message: 'Authentication verification temporarily unavailable.',
@@ -1073,7 +1377,8 @@ export function vaultAuthMiddleware(req: Request, res: Response, next: NextFunct
     res.status(401).json({
       error: 'UNAUTHORIZED',
       code: 'VAULT_KEY_REQUIRED',
-      message: 'To access your private vault, send a reel or message "vault" to our Instagram bot to receive your access key.',
+      message:
+        'To access your private vault, send a reel or message "vault" to our Instagram bot to receive your access key.',
     });
     return;
   }
@@ -1124,7 +1429,8 @@ export function parseCookieValue(cookieHeader: string | undefined, name: string)
 function shouldUseSecureCookie(req?: Request): boolean {
   if (req?.secure) return true;
   const xfProto = req?.headers['x-forwarded-proto'];
-  if (typeof xfProto === 'string' && xfProto.split(',')[0].trim().toLowerCase() === 'https') return true;
+  if (typeof xfProto === 'string' && xfProto.split(',')[0].trim().toLowerCase() === 'https')
+    return true;
   return isHostedOrProductionEnvironment();
 }
 
@@ -1145,7 +1451,7 @@ export function setVaultSessionCookie(res: Response, vaultKey: string, req?: Req
   const maxAgeSeconds = 30 * 24 * 60 * 60;
   appendSetCookieHeader(
     res,
-    `${VAULT_SESSION_COOKIE}=${encodeURIComponent(vaultKey)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secureAttr}`
+    `${VAULT_SESSION_COOKIE}=${encodeURIComponent(vaultKey)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secureAttr}`,
   );
 }
 
@@ -1154,14 +1460,20 @@ export function setVaultPinVerifiedCookie(res: Response, token: string, req?: Re
   const maxAgeSeconds = 12 * 60 * 60;
   appendSetCookieHeader(
     res,
-    `${VAULT_PIN_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secureAttr}`
+    `${VAULT_PIN_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secureAttr}`,
   );
 }
 
 export function clearVaultAuthCookies(res: Response, req?: Request): void {
   const secureAttr = shouldUseSecureCookie(req) ? '; Secure' : '';
-  appendSetCookieHeader(res, `${VAULT_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureAttr}`);
-  appendSetCookieHeader(res, `${VAULT_PIN_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureAttr}`);
+  appendSetCookieHeader(
+    res,
+    `${VAULT_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureAttr}`,
+  );
+  appendSetCookieHeader(
+    res,
+    `${VAULT_PIN_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureAttr}`,
+  );
 }
 
 function hashMagicToken(token: string): string {
@@ -1174,7 +1486,7 @@ export function getPrincipalKeyForSession(session: VaultUserSession): string {
 
 export async function createMagicTokenDurable(
   session: VaultUserSession,
-  ttlMs: number = MAGIC_TOKEN_DEFAULT_TTL_MS
+  ttlMs: number = MAGIC_TOKEN_DEFAULT_TTL_MS,
 ): Promise<{ token: string; expiresAt: number }> {
   const token = crypto.randomBytes(24).toString('base64url');
   const now = Date.now();
@@ -1209,7 +1521,7 @@ export async function createMagicTokenDurable(
 }
 
 export async function consumeMagicTokenDurable(
-  token: string
+  token: string,
 ): Promise<{ valid: boolean; session?: VaultUserSession; vaultKey?: string }> {
   const cleanToken = String(token || '').trim();
   if (!cleanToken) return { valid: false };
@@ -1230,7 +1542,9 @@ export async function consumeMagicTokenDurable(
       }
     }
     const vaultKey =
-      session.role === 'admin' ? getAdminVaultKey() : generateUserVaultKey(session.senderId!, issuedAt);
+      session.role === 'admin'
+        ? getAdminVaultKey()
+        : generateUserVaultKey(session.senderId!, issuedAt);
     return { valid: true, session, vaultKey };
   }
 
@@ -1246,7 +1560,9 @@ export async function consumeMagicTokenDurable(
   if (!row) return { valid: false };
 
   const session: VaultUserSession =
-    row.role === 'admin' ? { role: 'admin' } : { role: 'user', senderId: row.sender_id ?? undefined };
+    row.role === 'admin'
+      ? { role: 'admin' }
+      : { role: 'user', senderId: row.sender_id ?? undefined };
   const parsedCreatedAt = row.created_at ? Date.parse(String(row.created_at)) : NaN;
   const issuedAt = Number.isFinite(parsedCreatedAt) ? parsedCreatedAt : startedAt;
   if (session.role === 'user' && session.senderId) {
@@ -1255,7 +1571,9 @@ export async function consumeMagicTokenDurable(
     }
   }
   const vaultKey =
-    session.role === 'admin' ? getAdminVaultKey() : generateUserVaultKey(session.senderId!, issuedAt);
+    session.role === 'admin'
+      ? getAdminVaultKey()
+      : generateUserVaultKey(session.senderId!, issuedAt);
   return { valid: true, session, vaultKey };
 }
 
@@ -1299,7 +1617,7 @@ export async function hasVaultPinDurable(session: VaultUserSession): Promise<boo
 export async function setVaultPinDurable(
   session: VaultUserSession,
   pin: string,
-  currentPin?: string
+  currentPin?: string,
 ): Promise<{ ok: boolean; reason?: string }> {
   const cleanPin = String(pin || '').trim();
   if (!PIN_REGEX.test(cleanPin)) {
@@ -1357,7 +1675,10 @@ export async function setVaultPinDurable(
   return { ok: true };
 }
 
-export async function verifyVaultPinDurable(session: VaultUserSession, pin: string): Promise<boolean> {
+export async function verifyVaultPinDurable(
+  session: VaultUserSession,
+  pin: string,
+): Promise<boolean> {
   const cleanPin = String(pin || '').trim();
   if (!PIN_REGEX.test(cleanPin)) return false;
   const existingHash = await getStoredVaultPinHash(getPrincipalKeyForSession(session));
@@ -1365,7 +1686,10 @@ export async function verifyVaultPinDurable(session: VaultUserSession, pin: stri
   return verifyVaultPinHash(cleanPin, existingHash);
 }
 
-export async function removeVaultPinDurable(session: VaultUserSession, currentPin: string): Promise<boolean> {
+export async function removeVaultPinDurable(
+  session: VaultUserSession,
+  currentPin: string,
+): Promise<boolean> {
   const principalKey = getPrincipalKeyForSession(session);
   const existingHash = await getStoredVaultPinHash(principalKey);
   if (!existingHash) return true;
@@ -1404,7 +1728,11 @@ export function generatePinVerifiedToken(session: VaultUserSession): string {
   const principalKey = getPrincipalKeyForSession(session);
   const iat = Math.floor(Date.now() / 1000);
   const payload = `${principalKey}:${iat}`;
-  const sig = crypto.createHmac('sha256', getVaultSecret()).update(`pin_session:${payload}`).digest('hex').slice(0, 32);
+  const sig = crypto
+    .createHmac('sha256', getVaultSecret())
+    .update(`pin_session:${payload}`)
+    .digest('hex')
+    .slice(0, 32);
   return `${Buffer.from(payload).toString('base64url')}.${sig}`;
 }
 
@@ -1434,12 +1762,16 @@ export function verifyPinVerifiedToken(token: string, session: VaultUserSession)
   return safeStringEqual(parts[1], expectedSig);
 }
 
-export async function isVaultPinSatisfiedForRequest(req: Request): Promise<boolean> {
-  if (!req.vaultUser) return false;
-  const pinEnabled = await hasVaultPinDurable(req.vaultUser);
+export async function isVaultPinSatisfiedForRequest(
+  req: Request,
+  sessionOverride?: VaultUserSession,
+): Promise<boolean> {
+  const session = sessionOverride || req.vaultUser;
+  if (!session) return false;
+  const pinEnabled = await hasVaultPinDurable(session);
   if (!pinEnabled) return true;
   const cookieToken = parseCookieValue(req.headers.cookie, VAULT_PIN_COOKIE);
-  return verifyPinVerifiedToken(cookieToken, req.vaultUser);
+  return verifyPinVerifiedToken(cookieToken, session);
 }
 
 export function clearMagicAndPinsForTesting(): void {

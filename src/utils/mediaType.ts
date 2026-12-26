@@ -44,8 +44,14 @@ export function classifySavedMediaType(input?: {
     return 'reel';
   }
 
-  const attType = typeof input?.attachmentType === 'string' ? input.attachmentType.trim().toLowerCase() : '';
-  if (attType === 'image' || attType === 'photo' || attType === 'carousel' || attType === 'ig_post') {
+  const attType =
+    typeof input?.attachmentType === 'string' ? input.attachmentType.trim().toLowerCase() : '';
+  if (
+    attType === 'image' ||
+    attType === 'photo' ||
+    attType === 'carousel' ||
+    attType === 'ig_post'
+  ) {
     return 'post';
   }
 
@@ -57,7 +63,7 @@ export function classifySavedMediaType(input?: {
  * excluding `/stories/`, `/explore/`, `/accounts/`) into shortcode, path type, and `'reel' | 'post'` media type.
  */
 export function parseCanonicalInstagramMediaUrl(
-  href: string
+  href: string,
 ): (ParsedInstagramMediaLink & { creatorHandleFromPath?: string }) | null {
   try {
     const parsedUrl = new URL(String(href || '').trim());
@@ -69,13 +75,14 @@ export function parseCanonicalInstagramMediaUrl(
       return null;
     }
     const pathMatch = parsedUrl.pathname.match(
-      /^\/(?:(?!stories\/|explore\/|accounts\/)([a-zA-Z0-9._]{1,30})\/)?(reel|reels|p|tv)\/([A-Za-z0-9_-]+)\/?$/i
+      /^\/(?:(?!stories\/|explore\/|accounts\/)([a-zA-Z0-9._]{1,30})\/)?(reel|reels|p|tv)\/([A-Za-z0-9_-]+)\/?$/i,
     );
     if (!pathMatch) {
       return null;
     }
     const rawSegment = pathMatch[2].toLowerCase();
-    const pathType: InstagramPathType = rawSegment === 'p' ? 'p' : (rawSegment === 'tv' ? 'tv' : 'reel');
+    const pathType: InstagramPathType =
+      rawSegment === 'p' ? 'p' : rawSegment === 'tv' ? 'tv' : 'reel';
     const shortcode = pathMatch[3];
     const mediaType: SavedMediaType = pathType === 'p' ? 'post' : 'reel';
 
@@ -101,7 +108,8 @@ export function extractInstagramShortcodeAndPath(text: string): ParsedInstagramM
   }
 
   const rawSegment = match[1].toLowerCase();
-  const pathType: InstagramPathType = rawSegment === 'p' ? 'p' : (rawSegment === 'tv' ? 'tv' : 'reel');
+  const pathType: InstagramPathType =
+    rawSegment === 'p' ? 'p' : rawSegment === 'tv' ? 'tv' : 'reel';
   const shortcode = match[2];
   const mediaType: SavedMediaType = pathType === 'p' ? 'post' : 'reel';
 
@@ -119,7 +127,7 @@ export function extractInstagramShortcodeAndPath(text: string): ParsedInstagramM
 export function formatCanonicalInstagramUrl(
   shortcode: string,
   mediaType?: SavedMediaType | null,
-  existingUrl?: string | null
+  existingUrl?: string | null,
 ): string {
   const cleanCode = encodeURIComponent(String(shortcode || '').trim());
   const resolvedType = classifySavedMediaType({ mediaType, reelUrl: existingUrl });
@@ -147,20 +155,27 @@ export function resolveInboundMediaClassification(params: {
   attachmentType?: string | null;
   existing?: Pick<SavedReel, 'media_type' | 'reel_url'> | null;
 }): { mediaType: SavedMediaType; canonicalUrl: string } {
-  const attType = typeof params.attachmentType === 'string' ? params.attachmentType.trim().toLowerCase() : '';
-  const hasPostAttachment = attType === 'image' || attType === 'photo' || attType === 'carousel' || attType === 'ig_post';
+  const attType =
+    typeof params.attachmentType === 'string' ? params.attachmentType.trim().toLowerCase() : '';
+  const hasPostAttachment =
+    attType === 'image' || attType === 'photo' || attType === 'carousel' || attType === 'ig_post';
   const kind = typeof params.mediaKind === 'string' ? params.mediaKind.trim().toUpperCase() : '';
   const hasConclusiveMeta =
-    typeof params.isClips === 'boolean' || kind === 'FEED' || kind === 'CAROUSEL_ITEM' || kind === 'CLIPS';
+    typeof params.isClips === 'boolean' ||
+    kind === 'FEED' ||
+    kind === 'CAROUSEL_ITEM' ||
+    kind === 'CLIPS';
   const existingHint =
-    params.pathType === 'tv' ? `https://www.instagram.com/tv/${encodeURIComponent(params.shortcode)}/` : params.matchedText;
+    params.pathType === 'tv'
+      ? `https://www.instagram.com/tv/${encodeURIComponent(params.shortcode)}/`
+      : params.matchedText;
 
   if (params.pathType === 'p') {
     const mediaType: SavedMediaType = params.isClips === true || kind === 'CLIPS' ? 'reel' : 'post';
     const canonicalUrl = formatCanonicalInstagramUrl(
       params.shortcode,
       mediaType,
-      mediaType === 'post' ? 'https://www.instagram.com/p/' : existingHint
+      mediaType === 'post' ? 'https://www.instagram.com/p/' : existingHint,
     );
     return { mediaType, canonicalUrl };
   }
@@ -173,7 +188,7 @@ export function resolveInboundMediaClassification(params: {
     const canonicalUrl = formatCanonicalInstagramUrl(
       params.shortcode,
       mediaType,
-      mediaType === 'post' ? undefined : existingHint
+      mediaType === 'post' ? undefined : existingHint,
     );
     return { mediaType, canonicalUrl };
   }
@@ -192,12 +207,16 @@ export function resolveInboundMediaClassification(params: {
     });
     return {
       mediaType: preservedType,
-      canonicalUrl: formatCanonicalInstagramUrl(params.shortcode, preservedType, params.existing.reel_url),
+      canonicalUrl: formatCanonicalInstagramUrl(
+        params.shortcode,
+        preservedType,
+        params.existing.reel_url,
+      ),
     };
   }
 
   const fallbackType = classifySavedMediaType({
-    mediaType: params.pathType === 'p' ? 'post' : 'reel',
+    mediaType: (params.pathType as string) === 'p' ? 'post' : 'reel',
     isClips: params.isClips,
     mediaKind: params.mediaKind,
     attachmentType: params.attachmentType,

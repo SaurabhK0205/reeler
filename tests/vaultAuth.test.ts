@@ -28,7 +28,7 @@ test('VaultAuthService - generateUserVaultKey produces URL-safe deterministic ke
 
 test('VaultAuthService - verifyVaultKey authenticates valid user key and extracts senderId', () => {
   const senderId = 'sender_user_alpha';
-  const key = generateUserVaultKey(senderId);
+  const key = generateUserVaultKey(senderId, Date.now());
 
   const result = verifyVaultKey(key);
   assert.equal(result.valid, true);
@@ -73,7 +73,7 @@ test('VaultAuthService - verifyVaultKey rejects tampered, empty, or forged keys'
   assert.equal(verifyVaultKey('not-a-valid-key').valid, false);
 
   // Tamper with valid key payload
-  const validKey = generateUserVaultKey('real_sender');
+  const validKey = generateUserVaultKey('real_sender', Date.now());
   const tamperedKey = validKey.slice(0, -4) + 'zzzz';
   assert.equal(verifyVaultKey(tamperedKey).valid, false);
 
@@ -155,24 +155,32 @@ test('VaultAuthService - vaultAuthMiddleware enforces authentication in producti
   }
 });
 
-test('VaultAuthService - rejects non-timestamped legacy tokens when strict timestamping is configured', () => {
+test('VaultAuthService - rejects non-timestamped legacy tokens by default and in hosted environments', () => {
   const origLegacy = process.env.ALLOW_LEGACY_VAULT_TOKENS;
   const origRequire = process.env.REQUIRE_TIMESTAMPED_VAULT_TOKENS;
   const origSecret = process.env.VAULT_SECRET;
+  const origNodeEnv = process.env.NODE_ENV;
   process.env.VAULT_SECRET = 'test-prod-secret';
 
   try {
     const legacyKey = generateUserVaultKey('legacy_sender');
     delete process.env.ALLOW_LEGACY_VAULT_TOKENS;
     delete process.env.REQUIRE_TIMESTAMPED_VAULT_TOKENS;
-    assert.equal(verifyVaultKey(legacyKey).valid, true);
+    process.env.NODE_ENV = 'development';
+    assert.equal(verifyVaultKey(legacyKey).valid, false, 'Legacy non-timestamped token must be rejected by default');
 
+    process.env.ALLOW_LEGACY_VAULT_TOKENS = 'true';
+    assert.equal(verifyVaultKey(legacyKey).valid, true, 'Explicit dev-only ALLOW_LEGACY_VAULT_TOKENS=true should work in development');
+
+    process.env.NODE_ENV = 'production';
+    assert.equal(verifyVaultKey(legacyKey).valid, false, 'Production must always reject legacy non-timestamped tokens');
+
+    process.env.NODE_ENV = 'staging';
+    assert.equal(verifyVaultKey(legacyKey).valid, false, 'Staging must always reject legacy non-timestamped tokens');
+
+    process.env.NODE_ENV = 'development';
     process.env.REQUIRE_TIMESTAMPED_VAULT_TOKENS = 'true';
-    assert.equal(verifyVaultKey(legacyKey).valid, false, 'Legacy non-timestamped token must fail under strict mode');
-
-    delete process.env.REQUIRE_TIMESTAMPED_VAULT_TOKENS;
-    process.env.ALLOW_LEGACY_VAULT_TOKENS = 'false';
-    assert.equal(verifyVaultKey(legacyKey).valid, false, 'Legacy non-timestamped token must fail when legacy is false');
+    assert.equal(verifyVaultKey(legacyKey).valid, false, 'REQUIRE_TIMESTAMPED_VAULT_TOKENS=true must reject legacy tokens');
   } finally {
     if (origLegacy === undefined) delete process.env.ALLOW_LEGACY_VAULT_TOKENS;
     else process.env.ALLOW_LEGACY_VAULT_TOKENS = origLegacy;
@@ -180,6 +188,8 @@ test('VaultAuthService - rejects non-timestamped legacy tokens when strict times
     else process.env.REQUIRE_TIMESTAMPED_VAULT_TOKENS = origRequire;
     if (origSecret === undefined) delete process.env.VAULT_SECRET;
     else process.env.VAULT_SECRET = origSecret;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
   }
 });
 
@@ -187,30 +197,36 @@ test('VaultAuthService - revokes prior vault tokens upon user data deletion', as
   const deletedSender = 'sender_deleted_user_99';
   const issuedAt = Date.now();
   const timestampedKey = generateUserVaultKey(deletedSender, issuedAt);
-  const legacyKey = generateUserVaultKey(deletedSender);
+  const origLegacy = process.env.ALLOW_LEGACY_VAULT_TOKENS;
+  process.env.ALLOW_LEGACY_VAULT_TOKENS = 'true';
+  try {
+    const legacyKey = generateUserVaultKey(deletedSender);
 
-  // Both keys are valid prior to deletion
-  assert.equal(verifyVaultKey(timestampedKey).valid, true);
-  assert.equal(verifyVaultKey(legacyKey).valid, true);
+    // Both keys are valid prior to deletion (with explicit dev opt-in for legacy)
+    assert.equal(verifyVaultKey(timestampedKey).valid, true);
+    assert.equal(verifyVaultKey(legacyKey).valid, true);
 
-  // Small delay to ensure strictly greater timestamp for post-deletion key
-  await new Promise((r) => setTimeout(r, 10));
+    // Small delay to ensure strictly greater timestamp for post-deletion key
+    await new Promise((r) => setTimeout(r, 10));
 
-  // Permanently delete user data
-  await Repository.deleteUserDataForSender(deletedSender);
+    // Permanently delete user data
+    await Repository.deleteUserDataForSender(deletedSender);
 
-  // Both prior keys are now revoked and rejected
-  assert.equal(verifyVaultKey(timestampedKey).valid, false, 'Prior timestamped key must be revoked post-deletion');
-  assert.equal(verifyVaultKey(legacyKey).valid, false, 'Prior legacy key must be revoked post-deletion');
+    // Both prior keys are now revoked and rejected
+    assert.equal(verifyVaultKey(timestampedKey).valid, false, 'Prior timestamped key must be revoked post-deletion');
+    assert.equal(verifyVaultKey(legacyKey).valid, false, 'Prior legacy key must be revoked post-deletion');
 
-  // Small delay to ensure strictly greater issuance epoch for post-deletion key
-  await new Promise((r) => setTimeout(r, 15));
+    // Small delay to ensure strictly greater issuance epoch for post-deletion key
+    await new Promise((r) => setTimeout(r, 15));
 
-  // Any new token issued AFTER deletion remains valid (new account creation)
-  const newPostDeletionKey = generateUserVaultKey(deletedSender, Date.now());
-  assert.equal(verifyVaultKey(newPostDeletionKey).valid, true, 'New token issued after deletion must be valid');
-
-  Repository.resetDeletionTimestampsForTesting();
+    // Any new token issued AFTER deletion remains valid (new account creation)
+    const newPostDeletionKey = generateUserVaultKey(deletedSender, Date.now());
+    assert.equal(verifyVaultKey(newPostDeletionKey).valid, true, 'New token issued after deletion must be valid');
+  } finally {
+    if (origLegacy === undefined) delete process.env.ALLOW_LEGACY_VAULT_TOKENS;
+    else process.env.ALLOW_LEGACY_VAULT_TOKENS = origLegacy;
+    Repository.resetDeletionTimestampsForTesting();
+  }
 });
 
 test('VaultAuthService - isHostedOrProductionEnvironment detects staged or hosted platforms and fails closed', () => {
@@ -1506,7 +1522,7 @@ test('Milestone 6 Phase 3: Client-side Web Crypto AES-GCM-256 note encryption & 
     'Creator B'
   );
 
-  const keyA = generateUserVaultKey('e2e_sender_a');
+  const keyA = generateUserVaultKey('e2e_sender_a', Date.now());
   const app = createApp();
   const server = await new Promise<import('node:http').Server>((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -1593,6 +1609,438 @@ test('Milestone 6 Phase 3: Client-side Web Crypto AES-GCM-256 note encryption & 
     else process.env.VAULT_SECRET = origVaultSecret;
     await Repository.resetMemoryStoreForTests();
     clearMagicAndPinsForTesting();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('VaultAuthService - per-principal PIN limiter blocks multi-IP brute force without locking unrelated users', async () => {
+  const { clearMagicAndPinsForTesting } = await import('../src/services/vaultAuthService.ts');
+  clearOtpRateLimitsForTesting();
+  clearMagicAndPinsForTesting();
+  const expressMod = await import('express');
+  const testApp = expressMod.default();
+  testApp.set('trust proxy', true);
+  testApp.use(expressMod.default.json());
+  const { apiRouter } = await import('../src/api/router.ts');
+  testApp.use('/api', apiRouter);
+
+  const server = testApp.listen(0);
+  const addr = server.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+  const origSecret = process.env.VAULT_SECRET;
+  process.env.VAULT_SECRET = 'test-pin-limiter-secret';
+
+  try {
+    const keyVictim = generateUserVaultKey('pin_victim_user', Date.now());
+    const keyOther = generateUserVaultKey('pin_other_user', Date.now());
+
+    // Set PIN for both users
+    const set1 = await fetch(`${baseUrl}/auth/pin/set`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-vault-key': keyVictim, 'x-forwarded-for': '10.1.1.1' },
+      body: JSON.stringify({ pin: '4829' }),
+    });
+    assert.equal(set1.status, 200);
+    const set2 = await fetch(`${baseUrl}/auth/pin/set`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-vault-key': keyOther, 'x-forwarded-for': '10.2.2.1' },
+      body: JSON.stringify({ pin: '7391' }),
+    });
+    assert.equal(set2.status, 200);
+
+    // Rotate 5 different attacker IPs against victim's PIN -> 6th attempt from a brand-new IP must be 429
+    for (let i = 1; i <= 5; i++) {
+      const res = await fetch(`${baseUrl}/auth/pin/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-vault-key': keyVictim, 'x-forwarded-for': `203.0.113.${i}` },
+        body: JSON.stringify({ pin: `000${i}` }),
+      });
+      assert.equal(res.status, 401);
+    }
+
+    const blockedRes = await fetch(`${baseUrl}/auth/pin/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-vault-key': keyVictim, 'x-forwarded-for': '198.51.100.77' },
+      body: JSON.stringify({ pin: '4829' }),
+    });
+    assert.equal(blockedRes.status, 429, '6th attempt against same principal across rotated IPs must be 429');
+    assert.ok(blockedRes.headers.get('retry-after'), '429 response must include Retry-After');
+
+    // Unrelated user must NOT be locked out
+    const otherRes = await fetch(`${baseUrl}/auth/pin/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-vault-key': keyOther, 'x-forwarded-for': '198.51.100.88' },
+      body: JSON.stringify({ pin: '7391' }),
+    });
+    assert.equal(otherRes.status, 200, 'Unrelated user must not be affected by victim PIN lockout');
+  } finally {
+    if (origSecret === undefined) delete process.env.VAULT_SECRET;
+    else process.env.VAULT_SECRET = origSecret;
+    clearOtpRateLimitsForTesting();
+    clearMagicAndPinsForTesting();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('VaultAuthService - distributed OTP code-guess and subnet limiters block spraying without global DoS', async () => {
+  clearOtpRateLimitsForTesting();
+  const { checkOtpCodeGuessAllowed, getClientSubnet } = await import('../src/services/vaultAuthService.ts');
+  assert.equal(getClientSubnet('::ffff:192.0.2.44'), 'v4:192.0.2.0/24');
+  assert.equal(getClientSubnet('2001:0db8:85a3:0000:0000:8a2e:0370:7334'), 'v6:2001:0db8:85a3::/48');
+
+  // 3 guesses for the same candidate code succeed; 4th is blocked, while a different code is unaffected
+  for (let i = 0; i < 3; i++) {
+    const r = await checkOtpCodeGuessAllowed('123456');
+    assert.equal(r.allowed, true);
+  }
+  const fourth = await checkOtpCodeGuessAllowed('123456');
+  assert.equal(fourth.allowed, false, '4th distributed guess for same candidate OTP must be blocked');
+  const otherCode = await checkOtpCodeGuessAllowed('654321');
+  assert.equal(otherCode.allowed, true, 'Other candidate OTP codes must not be globally locked out');
+  clearOtpRateLimitsForTesting();
+});
+
+test('VaultAuthService - POST /api/auth/key/exchange issues HttpOnly cookie, rejects expired keys, and clears on logout', async () => {
+  clearOtpRateLimitsForTesting();
+  const { clearMagicAndPinsForTesting, setVaultPinDurable } = await import('../src/services/vaultAuthService.ts');
+  clearMagicAndPinsForTesting();
+  const expressMod = await import('express');
+  const testApp = expressMod.default();
+  testApp.use(expressMod.default.json());
+  const { apiRouter } = await import('../src/api/router.ts');
+  testApp.use('/api', vaultAuthMiddleware, apiRouter);
+
+  const server = testApp.listen(0);
+  const addr = server.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+  const origSecret = process.env.VAULT_SECRET;
+  const origNodeEnv = process.env.NODE_ENV;
+  process.env.VAULT_SECRET = 'test-exchange-secret';
+  process.env.NODE_ENV = 'staging';
+
+  try {
+    const validKey = generateUserVaultKey('exchange_user_1', Date.now());
+    const expiredKey = generateUserVaultKey('exchange_user_1', Date.now() - 16 * 24 * 60 * 60 * 1000);
+    await setVaultPinDurable({ role: 'user', senderId: 'exchange_user_1' }, '2468');
+
+    // Expired key rejected with 401
+    const badRes = await fetch(`${baseUrl}/auth/key/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: expiredKey }),
+    });
+    assert.equal(badRes.status, 401);
+
+    // Valid key exchanges for HttpOnly cookie even under hosted vaultAuthMiddleware, and accurately reports pinUnlocked=false
+    const okRes = await fetch(`${baseUrl}/auth/key/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: validKey }),
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get('cache-control'), 'no-store');
+    const setCookie = okRes.headers.get('set-cookie') || '';
+    assert.ok(setCookie.includes('reeler_vault_session='), 'Exchange must set HttpOnly session cookie');
+    assert.ok(/httponly/i.test(setCookie), 'Session cookie must be HttpOnly');
+    const body = (await okRes.json()) as any;
+    assert.equal(body.authenticated, true);
+    assert.equal(body.pinEnabled, true);
+    assert.equal(body.pinUnlocked, false, 'Unverified PIN must report pinUnlocked=false');
+    assert.equal(body.vaultKey, undefined, 'Key exchange must not echo raw vaultKey back to JS');
+
+    const cookiePair = setCookie.split(';')[0];
+    const sessRes = await fetch(`${baseUrl}/session`, { headers: { Cookie: cookiePair } });
+    assert.equal(sessRes.status, 200);
+    const sessBody = (await sessRes.json()) as any;
+    assert.equal(sessBody.authenticated, true);
+    assert.equal(sessBody.senderId, 'exchange_user_1');
+    assert.equal(sessBody.pinUnlocked, false);
+
+    const logoutRes = await fetch(`${baseUrl}/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(logoutRes.status, 200);
+    const logoutCookie = logoutRes.headers.get('set-cookie') || '';
+    assert.ok(/max-age=0/i.test(logoutCookie) || /expires=thu, 01 jan 1970/i.test(logoutCookie));
+  } finally {
+    if (origSecret === undefined) delete process.env.VAULT_SECRET;
+    else process.env.VAULT_SECRET = origSecret;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+    clearOtpRateLimitsForTesting();
+    clearMagicAndPinsForTesting();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Frontend URL-key auth (?key= and ?vault_key=) exchanges for HttpOnly cookie and fails closed on invalid/expired keys', async () => {
+  const fsMod = await import('node:fs');
+  const pathMod = await import('node:path');
+  const appJs = fsMod.readFileSync(pathMod.resolve('public/app.js'), 'utf8');
+
+  // Verify static wiring in public/app.js: no direct setVaultAccessKey(keyFromUrl), strips URL, calls exchangeVaultKeyForCookie
+  assert.ok(appJs.includes('let pendingUrlVaultKey = \'\';'));
+  assert.ok(!appJs.includes('setVaultAccessKey(keyFromUrl.trim())'), 'Must never mark session active before cookie exchange');
+  assert.ok(appJs.includes('await exchangeVaultKeyForCookie(urlKey)'));
+  assert.ok(appJs.includes('showVaultGateScreen(urlKeyExchangeError, { preserveWorkspace: false })'));
+
+  // End-to-end HTTP simulation of ?key= and ?vault_key= flows against live router + vaultAuthMiddleware
+  clearOtpRateLimitsForTesting();
+  const expressMod = await import('express');
+  const testApp = expressMod.default();
+  testApp.use(expressMod.default.json());
+  const { apiRouter } = await import('../src/api/router.ts');
+  testApp.use('/api', vaultAuthMiddleware, apiRouter);
+
+  const server = testApp.listen(0);
+  const addr = server.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+  const origSecret = process.env.VAULT_SECRET;
+  const origNodeEnv = process.env.NODE_ENV;
+  process.env.VAULT_SECRET = 'test-url-key-secret';
+  process.env.NODE_ENV = 'staging';
+
+  try {
+    const validKey = generateUserVaultKey('url_user_1', Date.now());
+    const expiredKey = generateUserVaultKey('url_user_1', Date.now() - 16 * 24 * 60 * 60 * 1000);
+
+    for (const param of ['key', 'vault_key'] as const) {
+      const url = new URL(`https://reeler.example/?${param}=${encodeURIComponent(validKey)}&view=grid`);
+      const captured = url.searchParams.get('key') || url.searchParams.get('vault_key') || '';
+      url.searchParams.delete('key');
+      url.searchParams.delete('vault_key');
+      assert.equal(captured, validKey);
+      assert.equal(url.search, '?view=grid', `Sensitive ${param} param must be stripped from URL`);
+
+      const exRes = await fetch(`${baseUrl}/auth/key/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: captured }),
+      });
+      assert.equal(exRes.status, 200, `Valid ${param} exchange must succeed`);
+      const cookie = (exRes.headers.get('set-cookie') || '').split(';')[0];
+      assert.ok(cookie.startsWith('reeler_vault_session='));
+
+      const sessRes = await fetch(`${baseUrl}/session`, { headers: { Cookie: cookie } });
+      assert.equal(sessRes.status, 200);
+      const sess = (await sessRes.json()) as any;
+      assert.equal(sess.authenticated, true);
+      assert.equal(sess.senderId, 'url_user_1');
+    }
+
+    // Invalid and expired URL keys must fail exchange and leave /session unauthenticated
+    for (const badKey of ['tampered.bad.key', expiredKey]) {
+      const badEx = await fetch(`${baseUrl}/auth/key/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: badKey }),
+      });
+      assert.equal(badEx.status, 401);
+      assert.equal(badEx.headers.get('set-cookie'), null, 'Failed exchange must not set session cookie');
+      const unauthSess = await fetch(`${baseUrl}/session`);
+      assert.equal(unauthSess.status, 401);
+      assert.notEqual(((await unauthSess.json()) as any).authenticated, true);
+    }
+  } finally {
+    if (origSecret === undefined) delete process.env.VAULT_SECRET;
+    else process.env.VAULT_SECRET = origSecret;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+    clearOtpRateLimitsForTesting();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('POST /api/auth/otp/verify fails closed (503) on DB timeout, connection failure, or unexpected response without leaking DB details', async () => {
+  clearOtpRateLimitsForTesting();
+  const expressMod = await import('express');
+  const testApp = expressMod.default();
+  testApp.use(expressMod.default.json());
+  const { apiRouter } = await import('../src/api/router.ts');
+  testApp.use('/api', vaultAuthMiddleware, apiRouter);
+
+  const server = testApp.listen(0);
+  const addr = server.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+
+  const origSupaUrl = process.env.SUPABASE_URL;
+  const origSupaKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const origFetch = globalThis.fetch;
+  process.env.SUPABASE_URL = 'https://failclosed-test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service-role-key';
+
+  try {
+    const scenarios = [
+      {
+        name: 'connection failure on otp_guess RPC',
+        handler: async (url: string) => {
+          if (url.includes('/rpc/reserve_rate_limit_attempt')) {
+            // Allow first 2 calls (IP + subnet) then fail on 3rd (otp_guess)
+            return null;
+          }
+          return new Response('{}', { status: 200 });
+        },
+        failMode: 'throw_on_3rd' as const,
+      },
+      {
+        name: 'timeout error on otp_guess RPC',
+        failMode: 'timeout_on_3rd' as const,
+      },
+      {
+        name: 'malformed 500 JSON from Supabase on otp_guess RPC',
+        failMode: 'unexpected_500_on_3rd' as const,
+      },
+    ];
+
+    for (const sc of scenarios) {
+      let rpcCount = 0;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith(baseUrl)) {
+          return origFetch(input, init);
+        }
+        if (url.includes('/rpc/reserve_rate_limit_attempt')) {
+          rpcCount++;
+          if (rpcCount <= 2) {
+            return new Response(JSON.stringify([{ allowed: true, attempt_id: `att_${rpcCount}`, attempt_count: 1 }]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (sc.failMode === 'throw_on_3rd') {
+            throw new Error('ECONNREFUSED postgres internal_secret_host:5432');
+          }
+          if (sc.failMode === 'timeout_on_3rd') {
+            throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+          }
+          return new Response('unexpected_internal_db_stack_trace', { status: 500 });
+        }
+        if (url.includes('/rpc/release_rate_limit_attempt')) {
+          return new Response('true', { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as typeof fetch;
+
+      const res = await fetch(`${baseUrl}/auth/otp/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: '123456' }),
+      });
+      assert.equal(res.status, 503, `${sc.name} must fail closed with 503`);
+      const body = (await res.json()) as any;
+      assert.equal(body.error, 'AUTH_UNAVAILABLE');
+      assert.ok(!JSON.stringify(body).includes('internal_secret_host'), 'Must not leak DB error details');
+      assert.ok(!JSON.stringify(body).includes('unexpected_internal_db_stack_trace'));
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origSupaUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = origSupaUrl;
+    if (origSupaKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = origSupaKey;
+    clearOtpRateLimitsForTesting();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Frontend syncBrowserTimezone works for HttpOnly cookie sessions without JS-readable vault key', async () => {
+  const fsMod = await import('node:fs');
+  const pathMod = await import('node:path');
+  const vmMod = await import('node:vm');
+  const appJs = fsMod.readFileSync(pathMod.resolve('public/app.js'), 'utf8');
+
+  const syncMatch = appJs.match(/function syncBrowserTimezone\(\) \{[\s\S]*?\n\}/);
+  assert.ok(syncMatch, 'syncBrowserTimezone function must exist in public/app.js');
+  assert.ok(!syncMatch[0].includes('getVaultAccessKey'), 'syncBrowserTimezone must not require JS-readable vault key');
+  assert.ok(!syncMatch[0].includes('X-Vault-Key'), 'syncBrowserTimezone must rely on HttpOnly cookie, not X-Vault-Key');
+  assert.ok(syncMatch[0].includes('isVaultAuthenticated()'), 'syncBrowserTimezone must check isVaultAuthenticated()');
+
+  clearOtpRateLimitsForTesting();
+  const expressMod = await import('express');
+  const testApp = expressMod.default();
+  testApp.use(expressMod.default.json());
+  const { apiRouter } = await import('../src/api/router.ts');
+  testApp.use('/api', vaultAuthMiddleware, apiRouter);
+
+  const server = testApp.listen(0);
+  const addr = server.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+  const origSecret = process.env.VAULT_SECRET;
+  const origNodeEnv = process.env.NODE_ENV;
+  process.env.VAULT_SECRET = 'test-tz-sync-secret';
+  process.env.NODE_ENV = 'staging';
+
+  try {
+    const validKey = generateUserVaultKey('tz_cookie_user_1', Date.now());
+    const exchangeRes = await fetch(`${baseUrl}/auth/key/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: validKey }),
+    });
+    assert.equal(exchangeRes.status, 200);
+    const cookiePair = (exchangeRes.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(cookiePair.includes('reeler_vault_session='));
+
+    const runSyncHarness = async (opts: {
+      authenticated: boolean;
+      cookie?: string;
+    }): Promise<{ fetchCount: number; lastStatus: number | null; sentXVaultKey: boolean }> => {
+      let fetchCount = 0;
+      let lastStatus: number | null = null;
+      let sentXVaultKey = false;
+      const pending: Array<Promise<void>> = [];
+
+      const ctx = vmMod.createContext({
+        Intl,
+        isVaultAuthenticated: () => opts.authenticated,
+        getVaultAccessKey: () => '',
+        generateIdempotencyKey: () => `tz_idem_${Date.now()}`,
+        fetch: (url: string, init: RequestInit) => {
+          fetchCount++;
+          const headers = (init?.headers || {}) as Record<string, string>;
+          if ('X-Vault-Key' in headers || 'x-vault-key' in headers) {
+            sentXVaultKey = true;
+          }
+          const targetUrl = url.startsWith('/api/') ? `${baseUrl}${url.slice(4)}` : url;
+          const p = fetch(targetUrl, {
+            ...init,
+            headers: {
+              ...headers,
+              ...(opts.cookie ? { Cookie: opts.cookie } : {}),
+            },
+          }).then((r) => {
+            lastStatus = r.status;
+          });
+          pending.push(p);
+          return p;
+        },
+      });
+      vmMod.runInContext(`${syncMatch[0]}\nsyncBrowserTimezone();`, ctx);
+      await Promise.all(pending);
+      return { fetchCount, lastStatus, sentXVaultKey };
+    };
+
+    // 1 & 4. Authenticated cookie session with no JS-readable vault key
+    const authRes = await runSyncHarness({ authenticated: true, cookie: cookiePair });
+    assert.equal(authRes.fetchCount, 1);
+    assert.equal(authRes.sentXVaultKey, false);
+    assert.equal(authRes.lastStatus, 200, 'Cookie-authenticated timezone sync must succeed with 200');
+
+    // 2. Unauthenticated visitor must not dispatch timezone PATCH
+    const unauthRes = await runSyncHarness({ authenticated: false });
+    assert.equal(unauthRes.fetchCount, 0);
+
+    // 3. Failed/expired session (authenticated flag stale, no valid cookie) fails non-fatally with 401
+    const failedSessionRes = await runSyncHarness({ authenticated: true, cookie: 'reeler_vault_session=invalid.sig' });
+    assert.equal(failedSessionRes.fetchCount, 1);
+    assert.equal(failedSessionRes.lastStatus, 401);
+  } finally {
+    if (origSecret === undefined) delete process.env.VAULT_SECRET;
+    else process.env.VAULT_SECRET = origSecret;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+    clearOtpRateLimitsForTesting();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

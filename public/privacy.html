@@ -11,7 +11,7 @@
   <div class="legal-container">
     <header class="legal-header">
       <h1 class="legal-title">Privacy Policy</h1>
-      <div class="legal-meta">Effective Date: November 15, 2026 &bull; Version 1.0</div>
+      <div class="legal-meta">Effective Date: December 25, 2026 &bull; Version 1.1</div>
     </header>
 
     <main>
@@ -24,20 +24,23 @@
         <h2>2. Information We Collect</h2>
         <p>When you interact with Reeler on Instagram or via our web application, we process the following information:</p>
         <ul>
-          <li><strong>Instagram Scoped User ID (IGSID):</strong> A pseudonymous identifier assigned by Meta that allows our bot to send direct messages and schedule reminders for you.</li>
-          <li><strong>Message Content and Reel URLs:</strong> The links, media identifiers, and text of the Reels you share directly with the bot.</li>
-          <li><strong>Reminder Settings:</strong> Timing preferences (such as 1 hour, tonight, tomorrow, or custom intervals) that you request for notifications.</li>
+          <li><strong>Instagram Scoped User ID (IGSID):</strong> A pseudonymous identifier assigned by Meta that allows our bot to send direct messages, isolate your vault, and schedule reminders for you.</li>
+          <li><strong>Message Content, Webhook Events &amp; Reel URLs:</strong> The links, media identifiers, captions, creator handles, and webhook delivery payloads required to process commands and index the Reels and Posts you share with the bot or import from your official Instagram archive.</li>
+          <li><strong>Reminder &amp; Timezone Preferences:</strong> Timing intervals, reminder delivery state, and configured timezone preferences.</li>
+          <li><strong>Notification Tokens:</strong> Meta <code>notification_messages</code> opt-in tokens when you authorize reminders beyond the 24-hour standard messaging window.</li>
+          <li><strong>Authentication &amp; Security Metadata:</strong> Hashed one-time passcodes (OTPs), burn-on-read magic link hashes, salted/hashed optional Vault PINs, and rate-limit attempt records used to prevent brute-force abuse.</li>
+          <li><strong>Client-Encrypted Private Notes:</strong> Optional personal notes and tags encrypted in your browser (<code>AES-GCM-256</code>) before upload. The server stores only opaque ciphertext and never receives your passphrase or plaintext notes.</li>
         </ul>
-        <p>We do not collect passwords, payment information, contact books, or browsing history outside of the links you explicitly send to the service.</p>
+        <p>We do not collect Instagram passwords, payment information, contact books, or browsing history outside of the links you explicitly send or import into the service.</p>
       </section>
 
       <section class="legal-section">
         <h2>3. How We Use Information</h2>
         <p>Your data is used strictly for the following purposes:</p>
         <ul>
-          <li>Scheduling and dispatching reminder notifications via the Instagram Messenger API.</li>
-          <li>Populating your personal web-accessible reel archive and watch list.</li>
-          <li>Verifying ownership when accessing your personal reel vault via one-time passcodes or secure keys.</li>
+          <li>Scheduling and dispatching reminder notifications via the Instagram Graph and Messenger APIs.</li>
+          <li>Populating and isolating your personal web-accessible reel archive, search index, and watch list.</li>
+          <li>Verifying ownership and protecting your personal vault via one-time passcodes, burn-on-read magic links, optional Vault PINs, and rate limiting.</li>
         </ul>
       </section>
 
@@ -46,15 +49,16 @@
         <p>We do not sell, rent, monetize, or disclose your personal data to any third-party advertisers or data brokers. Data exchanges are limited to:</p>
         <ul>
           <li><strong>Meta Platforms, Inc.:</strong> Interaction with the official Instagram Graph and Messenger APIs to receive incoming webhook events and transmit response messages.</li>
-          <li><strong>Infrastructure Providers:</strong> Secure hosting and database storage services (Render and Supabase) utilizing industry-standard encryption in transit and at rest.</li>
+          <li><strong>Infrastructure Providers:</strong> Production edge hosting on <strong>Cloudflare Workers</strong>, database storage on <strong>Supabase (PostgreSQL)</strong>, and staging environment hosting on <strong>Render</strong>, each utilizing industry-standard encryption in transit and at rest.</li>
         </ul>
       </section>
 
       <section class="legal-section">
         <h2>5. Data Retention and Deletion</h2>
-        <p>Saved Reels and reminder records are retained until you mark them as completed or request their deletion. You have full control over your data:</p>
+        <p>Saved Reels, Posts, and client-encrypted notes are retained in your vault until you delete them or request account deletion. Marking an item as <code>watched</code> (or sending <code>done</code> / <code>stop all</code>) updates its reminder and watch status and stops active notifications — it does <strong>not</strong> delete the saved item from your vault.</p>
         <ul>
-          <li>Send <code>delete my data</code> directly to the bot on Instagram to immediately and permanently delete all your saved reels and user records.</li>
+          <li>Send <code>delete my data</code> (or <code>delete account</code>) directly to the bot on Instagram to immediately and permanently purge your saved items, preferences, notification tokens, Vault PIN, active OTPs/magic links, webhook payloads, and any creator metadata not referenced by other users.</li>
+          <li><strong>Post-Deletion Security Records:</strong> To enforce replay and stale-webhook resurrection protection after deletion, minimal pseudonymous deletion tombstones (sender ID hash/mapping timestamp) and token-revocation cutoff records are retained without personal message content. Exact automated purge intervals for these security tombstones are not yet fixed and remain subject to operator retention policy.</li>
           <li>Send <code>stop all</code> or <code>clear all</code> to dismiss active reminder notifications and mark pending reels as watched without deleting your saved archive.</li>
           <li>Refer to our <a href="/data-deletion">Data Deletion Instructions</a> for detailed instructions on automated and manual data purge requests.</li>
         </ul>
