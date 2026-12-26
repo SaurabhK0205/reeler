@@ -34,7 +34,7 @@ function getNodeHandler(): WorkerExportedHandler {
       enableCleanupIntervals: false,
     });
     const server = createServer(app);
-    cachedNodeHandler = httpServerHandler(server) as unknown as WorkerExportedHandler;
+    cachedNodeHandler = httpServerHandler<ReelerWorkerEnv, WorkerExecutionContext>(server);
   }
   return cachedNodeHandler;
 }

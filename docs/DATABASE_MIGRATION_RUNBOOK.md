@@ -37,7 +37,7 @@ Before applying either migration to staging or production:
 | `025_lock_down_search_reels.sql` | `REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM PUBLIC` + conditional `DO $$` `REVOKE` from `anon`/`authenticated` and `GRANT EXECUTE` to `service_role` | **Yes** (single DDL/DCL transaction) | **Yes** | Idempotent privilege statements guarded by `pg_roles` checks. Fails only if `public.search_reels(TEXT)` does not exist. |
 | `026_creator_cleanup_on_deletion.sql` | `CREATE OR REPLACE FUNCTION public.delete_sender_data_atomic(TEXT, UUID DEFAULT NULL, TEXT DEFAULT NULL, BOOLEAN DEFAULT false)` | **Yes** (single DDL statement) | **Yes** | `CREATE OR REPLACE FUNCTION` replaces the function body atomically without dropping existing grants or table data. Does **not** backfill/delete historical orphan creators until `delete_sender_data_atomic` is called. |
 
-> **Important Rollback Note:** Both `025` and `026` modify only function privileges and the function definition — they do **not** mutate rows at migration time. However, **once `delete_sender_data_atomic` from `026` executes at runtime and deletes orphaned `creators` rows, those deleted `creators` rows cannot be recovered without restoring from a database backup.**
+> **Important Rollback Note:** Both `025` and `026` modify only function privileges and the function definition: they do **not** mutate rows at migration time. However, **once `delete_sender_data_atomic` from `026` executes at runtime and deletes orphaned `creators` rows, those deleted `creators` rows cannot be recovered without restoring from a database backup.**
 
 ---
 
@@ -80,7 +80,7 @@ WHERE n.nspname = 'public'
 ORDER BY p.proname, identity_args;
 ```
 Expected:
-- `search_reels(text)`: `is_security_definer = true` (or matching `schema.sql`), `search_path=public, pg_temp`.
+- `search_reels(text)`: `is_security_definer = false` (`SECURITY INVOKER` / `STABLE`, matching `schema.sql`), `config_settings = NULL`, `EXECUTE` restricted to `service_role`.
 - `delete_sender_data_atomic(text, uuid, text, boolean)`: single overload, defaults `NULL, NULL, false`, `is_security_definer = true`, `search_path=public, pg_temp`.
 
 ### B. Function Privileges (`PUBLIC`, `anon`, `authenticated`, `service_role`)

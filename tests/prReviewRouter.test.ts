@@ -137,3 +137,88 @@ test('PR Review Router: splitDiffIntoChunks enforces maxChars ceiling cleanly', 
     assert.ok(c.length <= 120);
   }
 });
+
+test('PR Review Router: fetchPrDiff and fetchChangedFiles bind to immutable base...head SHA and fail closed on stale head or API errors', async () => {
+  const { fetchChangedFiles, fetchPrDiff, fetchPrDiffChunks } = await import('../scripts/pr-review-router.mjs');
+  const origFetch = globalThis.fetch;
+
+  try {
+    // 1. Successful immutable compare fetch (before + after head check pass)
+    const seenUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(url);
+      if (url.includes('/compare/base_sha_1...head_sha_1')) {
+        return new Response('diff --git a/x.ts b/x.ts\n@@ -1 +1 @@\n+const ok = 1;\n', { status: 200 });
+      }
+      return new Response(JSON.stringify({ head: { sha: 'head_sha_1' } }), { status: 200 });
+    }) as typeof fetch;
+
+    const chunks = await fetchPrDiffChunks({
+      repo: 'owner/repo',
+      prNumber: '206',
+      githubToken: 'tok',
+      baseSha: 'base_sha_1',
+      headSha: 'head_sha_1',
+    });
+    assert.equal(chunks.length, 1);
+    assert.ok(seenUrls.some((u) => u.includes('/compare/base_sha_1...head_sha_1')));
+
+    // 2. Head SHA changes during diff fetch -> must fail closed
+    let pollCount = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/compare/')) {
+        return new Response('diff --git a/x.ts b/x.ts\n+1\n', { status: 200 });
+      }
+      pollCount++;
+      return new Response(
+        JSON.stringify({ head: { sha: pollCount === 1 ? 'head_sha_1' : 'moved_head_sha_2' } }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        fetchPrDiff({
+          repo: 'owner/repo',
+          prNumber: '206',
+          githubToken: 'tok',
+          baseSha: 'base_sha_1',
+          headSha: 'head_sha_1',
+        }),
+      /head changed during diff fetch/i,
+    );
+
+    // 3. Stale head before fetch -> must reject before fetching diff
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ head: { sha: 'other_sha' } }), { status: 200 })) as typeof fetch;
+    await assert.rejects(
+      () =>
+        fetchPrDiff({
+          repo: 'owner/repo',
+          prNumber: '206',
+          githubToken: 'tok',
+          baseSha: 'base_sha_1',
+          headSha: 'head_sha_1',
+        }),
+      /head changed before diff fetch/i,
+    );
+
+    // 4. Compare API 500 error in fetchChangedFiles -> must fail closed
+    globalThis.fetch = (async () => new Response('Server Error', { status: 500 })) as typeof fetch;
+    await assert.rejects(
+      () =>
+        fetchChangedFiles({
+          repo: 'owner/repo',
+          prNumber: '206',
+          githubToken: 'tok',
+          baseSha: 'base_sha_1',
+          headSha: 'head_sha_1',
+        }),
+      /HTTP 500/,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

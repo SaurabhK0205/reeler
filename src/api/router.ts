@@ -352,6 +352,9 @@ apiRouter.post(
       return;
     }
 
+    const commit = req.body?.commit !== false;
+    const suppliedPin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : undefined;
+
     try {
       const verification = await verifyVaultKeyDurable(rawKey);
       if (!verification.valid || !verification.session) {
@@ -360,10 +363,60 @@ apiRouter.post(
       }
 
       const pinEnabled = await hasVaultPinDurable(verification.session);
-      const pinUnlocked =
+      let pinUnlocked =
         !pinEnabled || (await isVaultPinSatisfiedForRequest(req, verification.session));
 
-      setVaultSessionCookie(res, rawKey, req);
+      if (!commit) {
+        res.json({
+          success: true,
+          authenticated: false,
+          pendingCommit: true,
+          role: verification.session.role,
+          senderId: verification.session.senderId || null,
+          pinEnabled,
+          pinUnlocked,
+        });
+        return;
+      }
+
+      if (pinEnabled && !pinUnlocked && suppliedPin !== undefined) {
+        req.vaultUser = verification.session;
+        const rateLimitPassed = await new Promise<boolean>((resolve) => {
+          let settled = false;
+          const onResponseEnd = () => settle(false);
+          const settle = (passed: boolean) => {
+            if (settled) return;
+            settled = true;
+            res.removeListener('finish', onResponseEnd);
+            res.removeListener('close', onResponseEnd);
+            resolve(passed);
+          };
+          res.once('finish', onResponseEnd);
+          res.once('close', onResponseEnd);
+          pinVerifyRateLimiter(req, res, () => {
+            settle(!res.headersSent && !res.writableEnded);
+          });
+          if (res.writableEnded) {
+            settle(false);
+          }
+        });
+        if (!rateLimitPassed || res.headersSent) {
+          return;
+        }
+        const pinValid = await verifyVaultPinDurable(verification.session, suppliedPin);
+        if (!pinValid) {
+          res.status(401).json({ error: 'INVALID_PIN', message: 'Invalid Vault PIN.' });
+          return;
+        }
+        await resetPinAttemptsForSessionDurable(verification.session, req.pinRateLimitAttemptIds);
+        const pinToken = generatePinVerifiedToken(verification.session);
+        setVaultSessionCookie(res, rawKey, req);
+        setVaultPinVerifiedCookie(res, pinToken, req);
+        pinUnlocked = true;
+      } else {
+        setVaultSessionCookie(res, rawKey, req, { clearPinCookie: !pinEnabled || !pinUnlocked });
+      }
+
       res.json({
         success: true,
         authenticated: true,

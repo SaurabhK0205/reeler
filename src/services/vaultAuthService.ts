@@ -478,7 +478,7 @@ export function getClientSubnet(ip: string): string {
     .toLowerCase();
   const ipv4 = clean.replace(/^::ffff:/, '');
   const v4Parts = ipv4.split('.');
-  if (v4Parts.length === 4 && v4Parts.every((p) => /^\d{1,3}$/.test(p))) {
+  if (v4Parts.length === 4 && v4Parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)) {
     return `v4:${v4Parts[0]}.${v4Parts[1]}.${v4Parts[2]}.0/24`;
   }
   if (clean.includes(':')) {
@@ -1546,13 +1546,24 @@ function appendSetCookieHeader(res: Response, cookieStr: string): void {
   }
 }
 
-export function setVaultSessionCookie(res: Response, vaultKey: string, req?: Request): void {
+export function setVaultSessionCookie(
+  res: Response,
+  vaultKey: string,
+  req?: Request,
+  options?: { clearPinCookie?: boolean },
+): void {
   const secureAttr = shouldUseSecureCookie(req) ? '; Secure' : '';
   const maxAgeSeconds = 30 * 24 * 60 * 60;
   appendSetCookieHeader(
     res,
     `${VAULT_SESSION_COOKIE}=${encodeURIComponent(vaultKey)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secureAttr}`,
   );
+  if (options?.clearPinCookie) {
+    appendSetCookieHeader(
+      res,
+      `${VAULT_PIN_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureAttr}`,
+    );
+  }
 }
 
 export function setVaultPinVerifiedCookie(res: Response, token: string, req?: Request): void {

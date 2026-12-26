@@ -185,19 +185,30 @@ try {
 
 /**
  * Exchanges a raw vault key for an HttpOnly session cookie via POST /api/auth/key/exchange.
- * Never persists the raw key in browser-readable storage.
+ * Supports two-phase commit (`commit: false` preview followed by `commit: true`) so switching
+ * vaults never mutates the active browser cookie before user/PIN acceptance.
  * @param {string} rawKey
- * @param {AbortSignal} [signal]
- * @returns {Promise<{ ok: boolean; status: number }>}
+ * @param {AbortSignal | { signal?: AbortSignal; commit?: boolean; pin?: string }} [signalOrOpts]
+ * @returns {Promise<{ ok: boolean; status: number; data: any }>}
  */
-async function exchangeVaultKeyForCookie(rawKey, signal) {
+async function exchangeVaultKeyForCookie(rawKey, signalOrOpts) {
+  const opts =
+    signalOrOpts && typeof signalOrOpts === 'object' && ('commit' in signalOrOpts || 'pin' in signalOrOpts || 'signal' in signalOrOpts)
+      ? signalOrOpts
+      : { signal: signalOrOpts };
+  const payload = {
+    key: rawKey,
+    commit: opts.commit !== false,
+    ...(opts.pin !== undefined ? { pin: opts.pin } : {}),
+  };
   const res = await fetch('/api/auth/key/exchange', {
     method: 'POST',
-    signal,
+    signal: opts.signal,
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ key: rawKey }),
+    body: JSON.stringify(payload),
   });
-  return { ok: res.ok, status: res.status };
+  const data = await res.json().catch(() => null);
+  return { ok: res.ok, status: res.status, data };
 }
 
 /**
@@ -842,11 +853,13 @@ function handleSwitchVault() {
   }
 }
 
+let isCommittingVaultSwitch = false;
+
 /**
  * Cancels Switch Vault and immediately returns to the already-authenticated vault.
  */
 function cancelSwitchVault() {
-  if (!isSwitchingVault || !isVaultAuthenticated()) return;
+  if (!isSwitchingVault || !isVaultAuthenticated() || isCommittingVaultSwitch) return;
   invalidatePendingVaultAuth();
   clearPendingOtpAttempt();
   hideVaultGateScreen();
@@ -950,6 +963,65 @@ vaultGateCancelBtn?.addEventListener('click', cancelSwitchVault);
 vaultGateSignoutBtn?.addEventListener('click', confirmSignOutVault);
 syncSwitchVaultButtonVisibility();
 
+async function authenticateAndCommitKey(rawKey, opGen, signal) {
+  // Phase 1: preview target vault key & PIN state without mutating the current HttpOnly cookie
+  const previewRes = await exchangeVaultKeyForCookie(rawKey, { signal, commit: false });
+  if (opGen !== vaultAuthGeneration) return false;
+  if (!previewRes.ok) {
+    return false;
+  }
+
+  const needsPin = Boolean(previewRes.data?.pinEnabled && !previewRes.data?.pinUnlocked);
+  if (needsPin) {
+    let committed = false;
+    const unlocked = await promptAndVerifyVaultPin(async (pin) => {
+      if (opGen !== vaultAuthGeneration) return { ok: false, fatal: true };
+      isCommittingVaultSwitch = true;
+      if (vaultGateCancelBtn) vaultGateCancelBtn.disabled = true;
+      try {
+        const commitRes = await exchangeVaultKeyForCookie(rawKey, { commit: true, pin });
+        if (commitRes.ok) {
+          committed = true;
+          return { ok: true, fatal: false };
+        }
+        return {
+          ok: false,
+          fatal: commitRes.status === 429 || commitRes.status >= 500,
+          message: commitRes.data?.message,
+        };
+      } finally {
+        isCommittingVaultSwitch = false;
+        if (vaultGateCancelBtn) vaultGateCancelBtn.disabled = false;
+      }
+    });
+    if (opGen !== vaultAuthGeneration) return false;
+    if (!unlocked || !committed) {
+      // User cancelled or failed PIN: existing vault cookie was NEVER replaced
+      if (isSwitchingVault && isVaultAuthenticated()) {
+        cancelSwitchVault();
+      } else {
+        showVaultGateScreen(undefined, { preserveWorkspace: false });
+      }
+      return true;
+    }
+    await commitAuthenticatedVaultKey('__httponly_cookie__');
+    return true;
+  }
+
+  // Phase 2: atomic server-side cookie commit (cancellation blocked during the single commit POST)
+  isCommittingVaultSwitch = true;
+  if (vaultGateCancelBtn) vaultGateCancelBtn.disabled = true;
+  try {
+    const commitRes = await exchangeVaultKeyForCookie(rawKey, { commit: true });
+    if (!commitRes.ok) return false;
+  } finally {
+    isCommittingVaultSwitch = false;
+    if (vaultGateCancelBtn) vaultGateCancelBtn.disabled = false;
+  }
+  await commitAuthenticatedVaultKey('__httponly_cookie__');
+  return true;
+}
+
 if (vaultOtpForm) {
   vaultOtpForm.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -984,7 +1056,10 @@ if (vaultOtpForm) {
       if (opGen !== vaultAuthGeneration) return;
 
       if (res.ok && data?.vaultKey) {
-        await commitAuthenticatedVaultKey(data.vaultKey);
+        const switched = await authenticateAndCommitKey(data.vaultKey, opGen, controller.signal);
+        if (!switched && opGen === vaultAuthGeneration) {
+          showVaultGateScreen('Unable to complete vault sign-in. Please try again.');
+        }
       } else {
         // Keep the attempt key on transient 5xx/409/429 responses so retries replay cleanly;
         // clear it on terminal 400/422 rejections so the next submission starts fresh.
@@ -1032,12 +1107,8 @@ if (vaultKeyForm) {
       vaultKeySubmitBtn.textContent = 'Verifying...';
     }
     try {
-      const exchangeRes = await exchangeVaultKeyForCookie(entered, controller.signal);
-      if (opGen !== vaultAuthGeneration) return;
-
-      if (exchangeRes.ok) {
-        await commitAuthenticatedVaultKey('__httponly_cookie__');
-      } else {
+      const ok = await authenticateAndCommitKey(entered, opGen, controller.signal);
+      if (!ok && opGen === vaultAuthGeneration) {
         showVaultGateScreen('Invalid access key. Please check the link from your Instagram DM.');
       }
     } catch (err) {
@@ -1713,7 +1784,7 @@ function promptMaskedSecretModal(options = {}) {
   });
 }
 
-async function promptAndVerifyVaultPin() {
+async function promptAndVerifyVaultPin(verifyFn) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const enteredPin = await promptMaskedSecretModal({
       title: 'Enter Vault PIN',
@@ -1734,6 +1805,13 @@ async function promptAndVerifyVaultPin() {
       continue;
     }
     try {
+      if (typeof verifyFn === 'function') {
+        const res = await verifyFn(trimmed);
+        if (res.ok) return true;
+        showToast(res.message || 'Incorrect Vault PIN. Please try again.', 'error');
+        if (res.fatal) return false;
+        continue;
+      }
       const pRes = await vaultFetch('/api/auth/pin/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

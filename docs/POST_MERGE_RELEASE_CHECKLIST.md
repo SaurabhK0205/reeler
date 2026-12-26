@@ -14,6 +14,7 @@
 - [x] **Independent security review:** Completed (`044f37e9-ccec-4a18-a3e1-455c4d5791d8`) with verdict **PASS** (`0` remaining defects).
 - [ ] **GitHub PR opened against `staging`:** Required by active ruleset `26794579` ("Protect main and staging (PR-only, owner approval)").
 - [ ] **PR CI checks green on GitHub:** Confirm `CI` (`test` + `pg_concurrency`), `AI Code Reviewers`, `Qodo PR-Agent`, and `CodeQL` complete cleanly on the PR.
+- [ ] **Sourcery review gate:** If Sourcery skips due to the 2,500-line Open Source PR limit, obtain explicit maintainer sign-off or run equivalent independent review before merging.
 - [ ] **Owner approval & thread resolution:** Ruleset `26794579` requires `1` approving review (code owner) and all review threads resolved.
 - [ ] **Merge conflict check:** Verify clean merge into `staging` with no conflicts.
 

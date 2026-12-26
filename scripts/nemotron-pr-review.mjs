@@ -24,6 +24,7 @@ const SAMBANOVA_API_KEY = process.env.SAMBANOVA_API_KEY;
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
 const PR_NUMBER = process.env.PR_NUMBER;
 const REPO = process.env.GITHUB_REPOSITORY;
+const PR_BASE_SHA = process.env.PR_BASE_SHA || '';
 const PR_HEAD_SHA = process.env.PR_HEAD_SHA || '';
 
 if (!NVIDIA_API_KEY && !OPENROUTER_API_KEY && !GROQ_API_KEY && !SAMBANOVA_API_KEY) {
@@ -37,22 +38,50 @@ if (!GITHUB_TOKEN || !PR_NUMBER || !REPO || !PR_HEAD_SHA) {
 }
 
 const MAX_DIFF_CHARS = 75000;
+let changedFiles = [];
 let chunks = [];
 try {
-  chunks = await fetchPrDiffChunks({ repo: REPO, prNumber: PR_NUMBER, githubToken: GITHUB_TOKEN, maxDiffChars: MAX_DIFF_CHARS });
+  changedFiles = await fetchChangedFiles({
+    repo: REPO,
+    prNumber: PR_NUMBER,
+    githubToken: GITHUB_TOKEN,
+    baseSha: PR_BASE_SHA,
+    headSha: PR_HEAD_SHA,
+  });
+  chunks = await fetchPrDiffChunks({
+    repo: REPO,
+    prNumber: PR_NUMBER,
+    githubToken: GITHUB_TOKEN,
+    baseSha: PR_BASE_SHA,
+    headSha: PR_HEAD_SHA,
+    maxDiffChars: MAX_DIFF_CHARS,
+  });
 } catch (err) {
   console.error('Failed to fetch PR diff:', err.message || err);
   process.exit(1);
 }
 
 if (chunks.length === 0) {
+  if (changedFiles.length > 0) {
+    console.error(`Error: GitHub returned an empty diff despite ${changedFiles.length} changed file(s). Failing closed.`);
+    process.exit(1);
+  }
+  const stillCurrent = await isPrHeadCurrent({
+    repo: REPO,
+    prNumber: PR_NUMBER,
+    expectedHeadSha: PR_HEAD_SHA,
+    githubToken: GITHUB_TOKEN,
+  });
+  if (!stillCurrent) {
+    console.error(`Stale PR head detected for PR #${PR_NUMBER} on empty diff; failing closed.`);
+    process.exit(1);
+  }
   console.log('No diff detected against base branch.');
   process.exit(0);
 }
 
 console.log(`Auditing ${chunks.length} diff chunk(s), each within ${MAX_DIFF_CHARS} characters.`);
 
-const changedFiles = await fetchChangedFiles({ repo: REPO, prNumber: PR_NUMBER, githubToken: GITHUB_TOKEN });
 const stackGuidance = buildStackSpecificGuidance(changedFiles);
 
 function buildSystemPrompt(diffTag) {

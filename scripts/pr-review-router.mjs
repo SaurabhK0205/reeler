@@ -87,8 +87,31 @@ export function extractVerdict(text) {
   return { verdict: single, reason: null };
 }
 
-export async function fetchChangedFiles({ repo, prNumber, githubToken }) {
+export async function fetchChangedFiles({ repo, prNumber, githubToken, baseSha, headSha }) {
   const allFiles = [];
+  if (baseSha && headSha) {
+    const compareUrl = `https://api.github.com/repos/${repo}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`;
+    const res = await fetch(compareUrl, {
+      headers: {
+        Authorization: `Bearer ${githubToken}`,
+        Accept: 'application/vnd.github.v3+json',
+        'User-Agent': 'Reeler-CI',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to fetch compare files (HTTP ${res.status})`);
+    }
+    const data = await res.json();
+    if (!Array.isArray(data?.files)) {
+      throw new Error('Malformed GitHub compare response: missing files array');
+    }
+    for (const item of data.files) {
+      if (item?.filename) allFiles.push(item.filename);
+    }
+    return allFiles;
+  }
+
   let nextUrl = `https://api.github.com/repos/${repo}/pulls/${prNumber}/files?per_page=100`;
   while (nextUrl) {
     const res = await fetch(nextUrl, {
@@ -115,8 +138,25 @@ export async function fetchChangedFiles({ repo, prNumber, githubToken }) {
   return allFiles;
 }
 
-export async function fetchPrDiff({ repo, prNumber, githubToken }) {
-  const diffRes = await fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}`, {
+export async function fetchPrDiff({ repo, prNumber, githubToken, baseSha, headSha }) {
+  if (headSha) {
+    const currentBefore = await isPrHeadCurrent({
+      repo,
+      prNumber,
+      expectedHeadSha: headSha,
+      githubToken,
+    });
+    if (!currentBefore) {
+      throw new Error(`PR #${prNumber} head changed before diff fetch (expected ${headSha})`);
+    }
+  }
+
+  const diffUrl =
+    baseSha && headSha
+      ? `https://api.github.com/repos/${repo}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`
+      : `https://api.github.com/repos/${repo}/pulls/${prNumber}`;
+
+  const diffRes = await fetch(diffUrl, {
     headers: {
       Authorization: `Bearer ${githubToken}`,
       Accept: 'application/vnd.github.v3.diff',
@@ -127,7 +167,21 @@ export async function fetchPrDiff({ repo, prNumber, githubToken }) {
   if (!diffRes.ok) {
     throw new Error(`GitHub API diff returned HTTP ${diffRes.status}`);
   }
-  return await diffRes.text();
+  const diffText = await diffRes.text();
+
+  if (headSha) {
+    const currentAfter = await isPrHeadCurrent({
+      repo,
+      prNumber,
+      expectedHeadSha: headSha,
+      githubToken,
+    });
+    if (!currentAfter) {
+      throw new Error(`PR #${prNumber} head changed during diff fetch (expected ${headSha})`);
+    }
+  }
+
+  return diffText;
 }
 
 function escapeAngleBrackets(value) {
@@ -223,8 +277,8 @@ export function splitDiffIntoChunks(diff, maxChars = 150000) {
   return chunks;
 }
 
-export async function fetchPrDiffChunks({ repo, prNumber, githubToken, maxDiffChars = 150000 }) {
-  const diff = await fetchPrDiff({ repo, prNumber, githubToken });
+export async function fetchPrDiffChunks({ repo, prNumber, githubToken, baseSha, headSha, maxDiffChars = 150000 }) {
+  const diff = await fetchPrDiff({ repo, prNumber, githubToken, baseSha, headSha });
   return splitDiffIntoChunks(diff, maxDiffChars);
 }
 

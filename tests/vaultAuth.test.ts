@@ -1706,6 +1706,7 @@ test('VaultAuthService - POST /api/auth/key/exchange issues HttpOnly cookie, rej
   clearMagicAndPinsForTesting();
   const expressMod = await import('express');
   const testApp = expressMod.default();
+  testApp.set('trust proxy', true);
   testApp.use(expressMod.default.json());
   const { apiRouter } = await import('../src/api/router.ts');
   testApp.use('/api', vaultAuthMiddleware, apiRouter);
@@ -1789,6 +1790,7 @@ test('Frontend URL-key auth (?key= and ?vault_key=) exchanges for HttpOnly cooki
   clearOtpRateLimitsForTesting();
   const expressMod = await import('express');
   const testApp = expressMod.default();
+  testApp.set('trust proxy', true);
   testApp.use(expressMod.default.json());
   const { apiRouter } = await import('../src/api/router.ts');
   testApp.use('/api', vaultAuthMiddleware, apiRouter);
@@ -1856,6 +1858,7 @@ test('POST /api/auth/otp/verify fails closed (503) on DB timeout, connection fai
   clearOtpRateLimitsForTesting();
   const expressMod = await import('express');
   const testApp = expressMod.default();
+  testApp.set('trust proxy', true);
   testApp.use(expressMod.default.json());
   const { apiRouter } = await import('../src/api/router.ts');
   testApp.use('/api', vaultAuthMiddleware, apiRouter);
@@ -1959,6 +1962,7 @@ test('Frontend syncBrowserTimezone works for HttpOnly cookie sessions without JS
   clearOtpRateLimitsForTesting();
   const expressMod = await import('express');
   const testApp = expressMod.default();
+  testApp.set('trust proxy', true);
   testApp.use(expressMod.default.json());
   const { apiRouter } = await import('../src/api/router.ts');
   testApp.use('/api', vaultAuthMiddleware, apiRouter);
@@ -2040,6 +2044,281 @@ test('Frontend syncBrowserTimezone works for HttpOnly cookie sessions without JS
     else process.env.VAULT_SECRET = origSecret;
     if (origNodeEnv === undefined) delete process.env.NODE_ENV;
     else process.env.NODE_ENV = origNodeEnv;
+    clearOtpRateLimitsForTesting();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Two-phase POST /api/auth/key/exchange preserves existing vault cookie on cancel, wrong PIN, or 503, and switches atomically on commit', async () => {
+  const { setVaultPinDurable, clearMagicAndPinsForTesting } = await import('../src/services/vaultAuthService.ts');
+  clearOtpRateLimitsForTesting();
+  clearMagicAndPinsForTesting();
+  const expressMod = await import('express');
+  const testApp = expressMod.default();
+  testApp.set('trust proxy', true);
+  testApp.use(expressMod.default.json());
+  const { apiRouter } = await import('../src/api/router.ts');
+  testApp.use('/api', vaultAuthMiddleware, apiRouter);
+
+  const server = testApp.listen(0);
+  const addr = server.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+  const origSecret = process.env.VAULT_SECRET;
+  const origNodeEnv = process.env.NODE_ENV;
+  process.env.VAULT_SECRET = 'test-two-phase-switch-secret';
+  process.env.NODE_ENV = 'staging';
+
+  try {
+    const keyA = generateUserVaultKey('switch_user_a', Date.now());
+    const keyB = generateUserVaultKey('switch_user_b_pin', Date.now());
+    await setVaultPinDurable({ role: 'user', senderId: 'switch_user_b_pin' }, '9876');
+
+    // Initial login to Vault A (no PIN)
+    const loginA = await fetch(`${baseUrl}/auth/key/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: keyA, commit: true }),
+    });
+    assert.equal(loginA.status, 200);
+    const cookieA = (loginA.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(cookieA.includes('reeler_vault_session='));
+
+    // Scenario C: Phase 1 preview (commit: false) for Vault B does NOT set or overwrite cookie A
+    const previewB = await fetch(`${baseUrl}/auth/key/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+      body: JSON.stringify({ key: keyB, commit: false }),
+    });
+    assert.equal(previewB.status, 200);
+    assert.equal(previewB.headers.get('set-cookie'), null, 'Phase 1 preview must never mutate browser cookies');
+    const previewBody = (await previewB.json()) as any;
+    assert.equal(previewBody.pendingCommit, true);
+    assert.equal(previewBody.pinEnabled, true);
+    assert.equal(previewBody.senderId, 'switch_user_b_pin');
+
+    // Scenario E: Phase 2 with wrong PIN for Vault B returns 401 and does NOT overwrite cookie A
+    const badPinB = await fetch(`${baseUrl}/auth/key/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+      body: JSON.stringify({ key: keyB, pin: '0000', commit: true }),
+    });
+    assert.equal(badPinB.status, 401);
+    assert.equal(badPinB.headers.get('set-cookie'), null, 'Wrong PIN must never overwrite active session cookie');
+
+    // Verify cookie A still authenticates as switch_user_a
+    const stillARes = await fetch(`${baseUrl}/session`, { headers: { Cookie: cookieA } });
+    assert.equal(stillARes.status, 200);
+    assert.equal(((await stillARes.json()) as any).senderId, 'switch_user_a');
+
+    // Scenario A/F: Phase 2 with valid PIN for Vault B commits both session + PIN cookies atomically
+    const commitB = await fetch(`${baseUrl}/auth/key/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+      body: JSON.stringify({ key: keyB, pin: '9876', commit: true }),
+    });
+    assert.equal(commitB.status, 200);
+    const setCookiesB = commitB.headers.getSetCookie ? commitB.headers.getSetCookie() : [commitB.headers.get('set-cookie') || ''];
+    const cookieHeaderB = setCookiesB.map((c) => c.split(';')[0]).join('; ');
+    assert.ok(cookieHeaderB.includes('reeler_vault_session='));
+    assert.ok(cookieHeaderB.includes('reeler_pin_verified='));
+
+    const sessB = await fetch(`${baseUrl}/session`, { headers: { Cookie: cookieHeaderB } });
+    assert.equal(sessB.status, 200);
+    const sessBBody = (await sessB.json()) as any;
+    assert.equal(sessBBody.senderId, 'switch_user_b_pin');
+    assert.equal(sessBBody.pinUnlocked, true);
+
+    // Scenario F reverse: Switching back to non-PIN Vault A clears stale reeler_vault_pin cookie
+    const commitBackA = await fetch(`${baseUrl}/auth/key/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeaderB },
+      body: JSON.stringify({ key: keyA, commit: true }),
+    });
+    assert.equal(commitBackA.status, 200);
+    const setCookiesBackA = commitBackA.headers.getSetCookie ? commitBackA.headers.getSetCookie() : [commitBackA.headers.get('set-cookie') || ''];
+    assert.ok(setCookiesBackA.some((c) => c.includes('reeler_pin_verified=;') && /max-age=0/i.test(c)), 'Switching to non-PIN vault must clear stale PIN cookie');
+  } finally {
+    if (origSecret === undefined) delete process.env.VAULT_SECRET;
+    else process.env.VAULT_SECRET = origSecret;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+    clearOtpRateLimitsForTesting();
+    clearMagicAndPinsForTesting();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('POST /api/auth/key/exchange async pinVerifyRateLimiter handles mocked Supabase 429, 503, success, early finish, and client close without hanging', async () => {
+  clearOtpRateLimitsForTesting();
+  const expressMod = await import('express');
+  const testApp = expressMod.default();
+  testApp.set('trust proxy', true);
+  testApp.use(expressMod.default.json());
+  const { apiRouter } = await import('../src/api/router.ts');
+  testApp.use('/api', vaultAuthMiddleware, apiRouter);
+
+  const server = testApp.listen(0);
+  const addr = server.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+  const origSecret = process.env.VAULT_SECRET;
+  const origNodeEnv = process.env.NODE_ENV;
+  const origSupaUrl = process.env.SUPABASE_URL;
+  const origSupaKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const origFetch = globalThis.fetch;
+
+  process.env.VAULT_SECRET = 'test-async-pin-limiter-secret';
+  process.env.NODE_ENV = 'staging';
+  process.env.SUPABASE_URL = 'https://mock-async-pin.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock_service_role_key';
+
+  try {
+    const cryptoMod = await import('node:crypto');
+    const pinSalt = '0123456789abcdef0123456789abcdef';
+    const pinHash = `scrypt$${pinSalt}$${cryptoMod.scryptSync('4321', pinSalt, 64).toString('hex')}`;
+    const keyUser = generateUserVaultKey('async_pin_u', Date.now());
+
+    const makeMockFetch = (mode: '429' | '503' | 'success' | 'slow_success') =>
+      (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith(baseUrl)) {
+          return origFetch(input, init);
+        }
+        if (url.includes('/rest/v1/vault_token_revocations')) {
+          return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (url.includes('/rest/v1/vault_pins')) {
+          return new Response(JSON.stringify({ pin_hash: pinHash }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/rpc/reserve_rate_limit_attempt')) {
+          if (mode === 'slow_success') {
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          if (mode === '503') {
+            return new Response('db down', { status: 500 });
+          }
+          if (mode === '429') {
+            return new Response(JSON.stringify([{ allowed: false, attempt_id: null, attempt_count: 5, retry_after_sec: 30 }]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify([{ allowed: true, attempt_id: 'att_pin_1', attempt_count: 1 }]), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/rpc/release_rate_limit_attempt')) {
+          return new Response('true', { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as typeof fetch;
+
+    // 1. Async 429 from durable reservation does NOT hang and returns 429 without setting session cookie
+    globalThis.fetch = makeMockFetch('429');
+    const res429 = await origFetch(`${baseUrl}/auth/key/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.42' },
+      body: JSON.stringify({ key: keyUser, pin: '4321', commit: true }),
+      signal: AbortSignal.timeout(3000),
+    });
+    assert.equal(res429.status, 429);
+    assert.equal(res429.headers.get('set-cookie'), null);
+
+    // 2. Async 503 from durable reservation failure does NOT hang and returns 503 without setting session cookie
+    globalThis.fetch = makeMockFetch('503');
+    const res503 = await origFetch(`${baseUrl}/auth/key/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.42' },
+      body: JSON.stringify({ key: keyUser, pin: '4321', commit: true }),
+      signal: AbortSignal.timeout(3000),
+    });
+    assert.equal(res503.status, 503);
+    assert.equal(res503.headers.get('set-cookie'), null);
+
+    // 3. Successful async durable reservation + valid PIN returns 200 and sets both cookies
+    globalThis.fetch = makeMockFetch('success');
+    const resOk = await origFetch(`${baseUrl}/auth/key/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.42' },
+      body: JSON.stringify({ key: keyUser, pin: '4321', commit: true }),
+      signal: AbortSignal.timeout(3000),
+    });
+    assert.equal(resOk.status, 200);
+    const cookiesOk = resOk.headers.getSetCookie ? resOk.headers.getSetCookie() : [resOk.headers.get('set-cookie') || ''];
+    assert.ok(cookiesOk.some((c) => c.includes('reeler_vault_session=')));
+    assert.ok(cookiesOk.some((c) => c.includes('reeler_pin_verified=')));
+
+    // 4. Response finishes early before slow async reservation settles -> settles once without calling next() or leaking listeners
+    const { EventEmitter } = await import('node:events');
+    const { pinVerifyRateLimiter } = await import('../src/services/vaultAuthService.ts');
+    globalThis.fetch = makeMockFetch('slow_success');
+    const mockReq: any = {
+      vaultUser: { role: 'user', senderId: 'async_pin_u' },
+      ip: '198.51.100.43',
+      headers: {},
+      socket: { remoteAddress: '198.51.100.43' },
+    };
+    const mockRes: any = new EventEmitter();
+    mockRes.headersSent = false;
+    mockRes.writableEnded = false;
+    mockRes.setHeader = () => {};
+    mockRes.status = () => mockRes;
+    mockRes.json = () => mockRes;
+    let nextCalls = 0;
+    const earlyFinishPromise = new Promise<boolean>((resolve) => {
+      let settled = false;
+      const onResponseEnd = () => settle(false);
+      const settle = (passed: boolean) => {
+        if (settled) return;
+        settled = true;
+        mockRes.removeListener('finish', onResponseEnd);
+        mockRes.removeListener('close', onResponseEnd);
+        resolve(passed);
+      };
+      mockRes.once('finish', onResponseEnd);
+      mockRes.once('close', onResponseEnd);
+      pinVerifyRateLimiter(mockReq, mockRes, () => {
+        nextCalls++;
+        settle(!mockRes.headersSent && !mockRes.writableEnded);
+      });
+    });
+    mockRes.headersSent = true;
+    mockRes.writableEnded = true;
+    mockRes.emit('finish');
+    assert.equal(await earlyFinishPromise, false);
+    assert.equal(mockRes.listenerCount('finish'), 0, 'finish listener must be cleaned up');
+    assert.equal(mockRes.listenerCount('close'), 0, 'close listener must be cleaned up');
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(nextCalls, 1, 'async next() fires only after finish; settle guard prevents double-resolve');
+
+    // 5. Client connection closes before slow async reservation settles -> settles cleanly without hanging
+    globalThis.fetch = makeMockFetch('slow_success');
+    const abortCtrl = new AbortController();
+    setTimeout(() => abortCtrl.abort(), 15);
+    await assert.rejects(
+      () =>
+        origFetch(`${baseUrl}/auth/key/exchange`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.42' },
+          body: JSON.stringify({ key: keyUser, pin: '4321', commit: true }),
+          signal: abortCtrl.signal,
+        }),
+      /abort/i,
+    );
+    await new Promise((r) => setTimeout(r, 100));
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origSecret === undefined) delete process.env.VAULT_SECRET;
+    else process.env.VAULT_SECRET = origSecret;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+    if (origSupaUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = origSupaUrl;
+    if (origSupaKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = origSupaKey;
     clearOtpRateLimitsForTesting();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

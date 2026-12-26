@@ -1,6 +1,6 @@
 declare module 'cloudflare:node' {
   import type { Server } from 'node:http';
-  export function httpServerHandler(
+  export function httpServerHandler<Env = unknown, Ctx = unknown>(
     server: Server,
-  ): (request: Request, env: unknown, ctx: unknown) => Promise<Response>;
+  ): { fetch(request: Request, env: Env, ctx: Ctx): Promise<Response> };
 }
