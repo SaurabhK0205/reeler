@@ -5909,7 +5909,7 @@ test('Milestone 3 - interactive quick-reply creator disambiguation and REEL_PICK
     }
   });
 
-test('Worker context bypasses deferred setTimeout debounce and delivers share reply immediately', async () => {
+test('Worker context defers share prompt via waitUntil and suppresses prompt when split duration arrives', async () => {
   await Repository.resetMemoryStoreForTests();
   const { runWithWorkerWaitUntil } = await import('../src/utils/workerContext.ts');
   const origToken = process.env.META_PAGE_ACCESS_TOKEN;
@@ -5933,10 +5933,12 @@ test('Worker context bypasses deferred setTimeout debounce and delivers share re
     });
   }) as typeof fetch;
 
-  const bot = new MetaInstagramBotService({ shareDebounceDelayMs: 1200 });
+  const bot = new MetaInstagramBotService({ shareDebounceDelayMs: 120 });
   try {
+    // 1. Solo share inside Worker context: waitUntil holds debounce and sends prompt
+    const waitUntilSolo: Promise<unknown>[] = [];
     await runWithWorkerWaitUntil(
-      () => {},
+      (p) => waitUntilSolo.push(p),
       async () => {
         await bot.handleWebhookPayload({
           object: 'instagram',
@@ -5964,10 +5966,65 @@ test('Worker context bypasses deferred setTimeout debounce and delivers share re
         });
       }
     );
+    await Promise.all(waitUntilSolo);
 
-    assert.equal(sentDms.length, 1, 'Reply DM must be delivered immediately inside Worker context');
+    assert.equal(sentDms.length, 1, 'Solo share must deliver prompt after waitUntil debounce');
     assert.equal(sentDms[0].recipient, 'sender_worker_debounce');
     assert.ok(sentDms[0].text.includes('When should I remind you'), 'Reply should prompt for reminder duration');
+
+    // 2. Split share + accompanying duration ("1 day") in Worker context: prompt must be suppressed
+    sentDms.length = 0;
+    const waitUntilSplit: Promise<unknown>[] = [];
+    await runWithWorkerWaitUntil(
+      (p) => waitUntilSplit.push(p),
+      async () => {
+        await bot.handleWebhookPayload({
+          object: 'instagram',
+          entry: [
+            {
+              messaging: [
+                {
+                  sender: { id: 'sender_worker_split' },
+                  message: {
+                    mid: 'mid_worker_split_share',
+                    attachments: [
+                      {
+                        type: 'ig_reel',
+                        payload: {
+                          url: 'https://www.instagram.com/reel/WorkerSplit1/',
+                          title: 'Doom loves banana splits',
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        await bot.handleWebhookPayload({
+          object: 'instagram',
+          entry: [
+            {
+              messaging: [
+                {
+                  sender: { id: 'sender_worker_split' },
+                  message: {
+                    mid: 'mid_worker_split_text',
+                    text: '1 day',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }
+    );
+    await Promise.all(waitUntilSplit);
+
+    assert.equal(sentDms.length, 1, 'Only reminder confirmation should be sent when duration accompanies share');
+    assert.ok(sentDms[0].text.includes('Reminder set'), 'Must confirm the 1 day reminder');
+    assert.ok(!sentDms[0].text.includes('When should I remind you'), 'Must suppress duplicate prompt');
   } finally {
     bot.clearTimersForTesting();
     globalThis.fetch = origFetch;
