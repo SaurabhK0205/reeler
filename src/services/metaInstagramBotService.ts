@@ -273,7 +273,9 @@ interface WebhookRetryState {
     reel: SavedReel;
     addedHeading: string;
     creatorLine: string;
-    opId?: string;
+    /** Set when the last deliverReply call had an ambiguous transport outcome (avoid auto-retry). */
+  lastReplyAmbiguous?: boolean;
+  opId?: string;
     rawMid?: string;
     shareId: string;
     isAlreadyInWatchLater?: boolean;
@@ -316,6 +318,8 @@ interface WebhookDeliveryContext {
   issuedOtpCode?: string;
   /** Set when reply delivery is deferred to a timer, so dispatch does not prematurely mark the mid complete. */
   isDeferredReply?: boolean;
+  /** Set when the last deliverReply call had an ambiguous transport outcome (avoid auto-retry). */
+  lastReplyAmbiguous?: boolean;
   opId?: string;
   rawMid?: string;
   activeWebhookEventId?: string;
@@ -418,7 +422,9 @@ export class MetaInstagramBotService {
       creatorLine: string;
       defaultReminderFormatted: string;
       senderTz: string;
-      opId?: string;
+      /** Set when the last deliverReply call had an ambiguous transport outcome (avoid auto-retry). */
+  lastReplyAmbiguous?: boolean;
+  opId?: string;
       rawMid?: string;
       shareId: string;
       isAlreadyInWatchLater?: boolean;
@@ -469,6 +475,49 @@ export class MetaInstagramBotService {
     this.recentReshareReelIds.clear();
   }
 
+  private async persistAndScheduleDeferredPromptRetry(
+    pending: {
+      reel: SavedReel;
+      promptText: string;
+      opId?: string;
+      rawMid?: string;
+      isAlreadyInWatchLater?: boolean;
+    },
+    senderId: string,
+  ): Promise<void> {
+    if (!pending.opId) return;
+    this.recordPendingWebhookReplies(
+      pending.opId,
+      senderId,
+      [pending.promptText],
+      undefined,
+      pending.reel.id,
+      pending.reel.awaiting_reminder_choice_until,
+      pending.isAlreadyInWatchLater,
+      pending.reel.next_reminder_at,
+    );
+    const savedPayload = this.pendingRepliesByMid.get(pending.opId);
+    if (savedPayload) {
+      await Repository.saveWebhookOperationPendingReplies(
+        pending.opId,
+        senderId,
+        savedPayload,
+        15 * 60 * 1000,
+      ).catch(() => {});
+    }
+    this.scheduleWebhookRetry(pending.opId, 0, () =>
+      this.dispatchWebhookMessage(
+        senderId,
+        pending.rawMid || pending.opId,
+        '',
+        undefined,
+        'deferred_share_prompt_retry',
+        1,
+        pending.opId,
+      ),
+    );
+  }
+
   private async flushPendingSharePrompt(senderId: string, expectedShareId?: string): Promise<void> {
     const pending = this.pendingSharePrompts.get(senderId);
     if (!pending) return;
@@ -478,86 +527,47 @@ export class MetaInstagramBotService {
     this.pendingSharePrompts.delete(senderId);
 
     try {
-      let isStillPending = true;
-      try {
-        const freshItem = await Repository.getSavedItemById(pending.reel.id);
-        if (
-          !freshItem ||
-          freshItem.watch_status !== 'watch_later' ||
-          ((pending.reel.next_reminder_at || pending.isAlreadyInWatchLater) &&
-            !isSameInstant(freshItem.next_reminder_at, pending.reel.next_reminder_at)) ||
-          (pending.reel.awaiting_reminder_choice_until &&
-            (!freshItem.awaiting_reminder_choice_until ||
-              !isSameInstant(
-                freshItem.awaiting_reminder_choice_until,
-                pending.reel.awaiting_reminder_choice_until,
-              ) ||
-              new Date(freshItem.awaiting_reminder_choice_until).getTime() <= Date.now()))
-        ) {
-          isStillPending = false;
-        }
-      } catch (lookupErr) {
-        console.warn(
-          `[MetaIG] Pre-flush status check failed for reel ${pending.reel.id}; keeping prompt retryable:`,
-          lookupErr,
-        );
-        if (pending.opId) {
-          this.recordPendingWebhookReplies(
-            pending.opId,
-            senderId,
-            [pending.promptText],
-            undefined,
-            pending.reel.id,
-            pending.reel.awaiting_reminder_choice_until,
-            pending.isAlreadyInWatchLater,
-            pending.reel.next_reminder_at,
+      await this.serializePromptOperation(senderId, async () => {
+        let isStillPending = true;
+        try {
+          const freshItem = await Repository.getSavedItemById(pending.reel.id);
+          if (
+            !freshItem ||
+            freshItem.watch_status !== 'watch_later' ||
+            ((pending.reel.next_reminder_at || pending.isAlreadyInWatchLater) &&
+              !isSameInstant(freshItem.next_reminder_at, pending.reel.next_reminder_at)) ||
+            (pending.reel.awaiting_reminder_choice_until &&
+              (!freshItem.awaiting_reminder_choice_until ||
+                !isSameInstant(
+                  freshItem.awaiting_reminder_choice_until,
+                  pending.reel.awaiting_reminder_choice_until,
+                ) ||
+                new Date(freshItem.awaiting_reminder_choice_until).getTime() <= Date.now()))
+          ) {
+            isStillPending = false;
+          }
+        } catch (lookupErr) {
+          console.warn(
+            `[MetaIG] Pre-flush status check failed for reel ${pending.reel.id}; keeping prompt retryable:`,
+            lookupErr,
           );
-          this.scheduleWebhookRetry(pending.opId, 0, () =>
-            this.dispatchWebhookMessage(
-              senderId,
-              pending.rawMid || pending.opId,
-              '',
-              undefined,
-              'deferred_share_prompt_retry',
-              1,
-              pending.opId,
-            ),
-          );
+          await this.persistAndScheduleDeferredPromptRetry(pending, senderId);
+          return;
         }
-        return;
-      }
 
-      if (!isStillPending) {
-        if (pending.opId) this.markWebhookMidCompleted(pending.opId);
-        return;
-      }
+        if (!isStillPending) {
+          if (pending.opId) this.markWebhookMidCompleted(pending.opId);
+          return;
+        }
 
-      const ok = await this.deliverReply(senderId, pending.promptText, pending.delivery);
-      if (ok) {
-        if (pending.opId) this.markWebhookMidCompleted(pending.opId);
-      } else if (pending.opId) {
-        this.recordPendingWebhookReplies(
-          pending.opId,
-          senderId,
-          [pending.promptText],
-          undefined,
-          pending.reel.id,
-          pending.reel.awaiting_reminder_choice_until,
-          pending.isAlreadyInWatchLater,
-          pending.reel.next_reminder_at,
-        );
-        this.scheduleWebhookRetry(pending.opId, 0, () =>
-          this.dispatchWebhookMessage(
-            senderId,
-            pending.rawMid || pending.opId,
-            '',
-            undefined,
-            'deferred_share_prompt_retry',
-            1,
-            pending.opId,
-          ),
-        );
-      }
+        const ok = await this.deliverReply(senderId, pending.promptText, pending.delivery);
+        if (ok || pending.delivery?.lastReplyAmbiguous) {
+          if (pending.opId) this.markWebhookMidCompleted(pending.opId);
+          return;
+        }
+
+        await this.persistAndScheduleDeferredPromptRetry(pending, senderId);
+      });
     } finally {
       pending.resolveWaitUntil?.();
     }
@@ -980,6 +990,9 @@ export class MetaInstagramBotService {
     text: string,
     delivery?: WebhookDeliveryContext,
   ): Promise<boolean> {
+    if (delivery) {
+      delivery.lastReplyAmbiguous = false;
+    }
     const hasCustomWrapper =
       this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
     if (hasCustomWrapper) {
@@ -1014,6 +1027,7 @@ export class MetaInstagramBotService {
           }),
         );
         // Do not enqueue ambiguous replies for automatic retry to prevent duplicate DMs.
+        delivery.lastReplyAmbiguous = true;
         return false;
       }
       delivery.anyDeliveryFailed = true;

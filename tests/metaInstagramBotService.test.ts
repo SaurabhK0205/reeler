@@ -6025,6 +6025,106 @@ test('Worker context defers share prompt via waitUntil and suppresses prompt whe
     assert.equal(sentDms.length, 1, 'Only reminder confirmation should be sent when duration accompanies share');
     assert.ok(sentDms[0].text.includes('Reminder set'), 'Must confirm the 1 day reminder');
     assert.ok(!sentDms[0].text.includes('When should I remind you'), 'Must suppress duplicate prompt');
+
+    // 3. Failed delivery vs ambiguous delivery in flushPendingSharePrompt:
+    // Failed (500) persists pending reply before waitUntil resolves; ambiguous (timeout/abort) does NOT retry.
+    const origSavePending = Repository.saveWebhookOperationPendingReplies;
+    let savedPendingCalls = 0;
+    (Repository as unknown as Record<string, unknown>).saveWebhookOperationPendingReplies = async (
+      ...args: unknown[]
+    ) => {
+      savedPendingCalls += 1;
+      return origSavePending.apply(Repository, args as Parameters<typeof origSavePending>);
+    };
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.includes('/me/messages')) {
+          return new Response(JSON.stringify({ error: { message: 'Upstream 500' } }), { status: 500 });
+        }
+        return new Response('<html><title>Fail Reel</title></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      }) as typeof fetch;
+
+      const waitUntilFail: Promise<unknown>[] = [];
+      await runWithWorkerWaitUntil(
+        (p) => waitUntilFail.push(p),
+        async () => {
+          await bot.handleWebhookPayload({
+            object: 'instagram',
+            entry: [
+              {
+                messaging: [
+                  {
+                    sender: { id: 'sender_worker_fail_persist' },
+                    message: {
+                      mid: 'mid_worker_fail_1',
+                      attachments: [
+                        {
+                          type: 'ig_reel',
+                          payload: { url: 'https://www.instagram.com/reel/WorkerFail1/' },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        },
+      );
+      await Promise.all(waitUntilFail);
+      assert.equal(savedPendingCalls, 1, 'Failed deferred share prompt must persist pending replies before waitUntil settles');
+
+      // Ambiguous transport outcome (AbortError) must NOT persist/retry
+      savedPendingCalls = 0;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.includes('/me/messages')) {
+          const err = new Error('The operation was aborted due to timeout');
+          err.name = 'AbortError';
+          throw err;
+        }
+        return new Response('<html><title>Ambiguous Reel</title></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      }) as typeof fetch;
+
+      const waitUntilAmbiguous: Promise<unknown>[] = [];
+      await runWithWorkerWaitUntil(
+        (p) => waitUntilAmbiguous.push(p),
+        async () => {
+          await bot.handleWebhookPayload({
+            object: 'instagram',
+            entry: [
+              {
+                messaging: [
+                  {
+                    sender: { id: 'sender_worker_ambig' },
+                    message: {
+                      mid: 'mid_worker_ambig_1',
+                      attachments: [
+                        {
+                          type: 'ig_reel',
+                          payload: { url: 'https://www.instagram.com/reel/WorkerAmbig1/' },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        },
+      );
+      await Promise.all(waitUntilAmbiguous);
+      assert.equal(savedPendingCalls, 0, 'Ambiguous deferred share prompt must not persist/schedule auto-retry');
+    } finally {
+      (Repository as unknown as Record<string, unknown>).saveWebhookOperationPendingReplies = origSavePending;
+    }
   } finally {
     bot.clearTimersForTesting();
     globalThis.fetch = origFetch;
