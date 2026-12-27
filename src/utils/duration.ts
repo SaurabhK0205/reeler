@@ -207,10 +207,15 @@ export function parseDuration(
   // 1. Relative units (e.g. 5s, 34 mins, 5. hours, 5 days, 2 weeks)
   const relUnit = parseRelativeUnitMs(text);
   if (relUnit) {
-    const targetDate = new Date(now.getTime() + relUnit.ms);
+    // Clamp exact 24h ("1 day", "24h", "1440m", "86400s") to 23h 58m so 1-minute cron jitter
+    // does not push delivery past Meta's strict 24-hour messaging window.
+    const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+    const effectiveMs =
+      relUnit.ms === TWENTY_FOUR_HOURS_MS ? TWENTY_FOUR_HOURS_MS - 2 * 60 * 1000 : relUnit.ms;
+    const targetDate = new Date(now.getTime() + effectiveMs);
     return {
-      ms: relUnit.ms,
-      seconds: Math.round(relUnit.ms / 1000),
+      ms: effectiveMs,
+      seconds: Math.round(effectiveMs / 1000),
       label: relUnit.label,
       targetDate,
       formattedTarget: formatTargetTime(targetDate, now, safeZone),

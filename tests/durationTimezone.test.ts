@@ -576,3 +576,13 @@ test('parseDuration handles compound decimal offsets from anchor times and noon/
   // Tomorrow 5pm IST (11:30 UTC) + 2h = 7pm IST (13:30 UTC)
   assert.strictEqual(offsetAfter.targetDate.toISOString(), '2026-12-26T13:30:00.000Z');
 });
+
+test('parseDuration clamps exact 24h (1 day / 24h) reminders to 23h 58m', () => {
+  const ref = new Date('2026-12-27T15:30:00.000Z');
+  for (const expr of ['1 day', '24h', '24 hours']) {
+    const parsed = parseDuration(expr, ref, 'Asia/Kolkata');
+    assert.ok(parsed, `Expected ${expr} to parse`);
+    assert.strictEqual(parsed.seconds, 23 * 3600 + 58 * 60);
+    assert.strictEqual(parsed.targetDate.toISOString(), '2026-12-28T15:28:00.000Z');
+  }
+});
