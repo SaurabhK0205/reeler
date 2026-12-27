@@ -6122,6 +6122,75 @@ test('Worker context defers share prompt via waitUntil and suppresses prompt whe
       );
       await Promise.all(waitUntilAmbiguous);
       assert.equal(savedPendingCalls, 0, 'Ambiguous deferred share prompt must not persist/schedule auto-retry');
+
+      // 4. Queued follow-up webhook ("1 day" sitting in webhook_events as pending while debounce fires)
+      // must cause flushPendingSharePrompt to wait and suppress the prompt once "1 day" finishes.
+      sentDms.length = 0;
+      const queuedSender = 'sender_worker_queued_followup';
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.includes('/me/messages')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          sentDms.push({
+            recipient: body?.recipient?.id || '',
+            text: body?.message?.text || '',
+          });
+          return new Response(JSON.stringify({ message_id: 'mid_queued_reply' }), { status: 200 });
+        }
+        return new Response('<html><title>Queued Reel</title></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      }) as typeof fetch;
+
+      const shareEnqueue = await bot.ingestAndPersistWebhook({
+        object: 'instagram',
+        entry: [
+          {
+            messaging: [
+              {
+                sender: { id: queuedSender },
+                message: {
+                  mid: 'mid_queued_share',
+                  attachments: [
+                    { type: 'ig_reel', payload: { url: 'https://www.instagram.com/reel/WorkerQueued1/' } },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const followupEnqueue = await bot.ingestAndPersistWebhook({
+        object: 'instagram',
+        entry: [
+          {
+            messaging: [
+              {
+                sender: { id: queuedSender },
+                message: { mid: 'mid_queued_duration', text: '1 day' },
+              },
+            ],
+          },
+        ],
+      });
+      assert.ok(shareEnqueue.inserted && followupEnqueue.inserted);
+
+      const waitUntilQueued: Promise<unknown>[] = [];
+      await runWithWorkerWaitUntil(
+        (p) => waitUntilQueued.push(p),
+        async () => {
+          // Drain only 1 event first (share), leaving "1 day" pending in webhook_events
+          await bot.drainWebhookInbox(1);
+          // Drain the follow-up "1 day" event after debounce has already started waiting on it
+          setTimeout(() => {
+            void bot.drainWebhookInbox(1);
+          }, 250);
+          await Promise.all(waitUntilQueued);
+        },
+      );
+      assert.equal(sentDms.length, 1, 'Prompt must be suppressed when queued "1 day" webhook finishes');
+      assert.ok(sentDms[0].text.includes('Reminder set'), 'Only reminder confirmation should be sent');
     } finally {
       (Repository as unknown as Record<string, unknown>).saveWebhookOperationPendingReplies = origSavePending;
     }
