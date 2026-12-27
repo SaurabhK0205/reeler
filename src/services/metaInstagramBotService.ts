@@ -529,7 +529,7 @@ export class MetaInstagramBotService {
     try {
       await this.serializePromptOperation(senderId, async () => {
         let isStillPending = true;
-        try {
+        const checkFreshness = async (): Promise<boolean> => {
           const freshItem = await Repository.getSavedItemById(pending.reel.id);
           if (
             !freshItem ||
@@ -544,7 +544,28 @@ export class MetaInstagramBotService {
                 ) ||
                 new Date(freshItem.awaiting_reminder_choice_until).getTime() <= Date.now()))
           ) {
-            isStillPending = false;
+            return false;
+          }
+          return true;
+        };
+
+        try {
+          isStillPending = await checkFreshness();
+          if (isStillPending) {
+            // If a follow-up webhook (e.g. "1 day" from the share sheet) is already queued or
+            // processing for this sender, wait briefly for it to settle before sending the prompt.
+            const maxWaitDeadline = Date.now() + 6000;
+            while (
+              Date.now() < maxWaitDeadline &&
+              (await Repository.hasPendingOrProcessingWebhookForSender(
+                senderId,
+                pending.delivery?.activeWebhookEventId,
+              ))
+            ) {
+              await new Promise((r) => setTimeout(r, 400));
+              isStillPending = await checkFreshness();
+              if (!isStillPending) break;
+            }
           }
         } catch (lookupErr) {
           console.warn(

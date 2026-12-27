@@ -6813,6 +6813,45 @@ export class Repository {
   }
 
   /**
+   * Returns true when another webhook event for the same sender is currently pending or processing.
+   */
+  static async hasPendingOrProcessingWebhookForSender(
+    senderId: string,
+    excludeEventId?: string,
+  ): Promise<boolean> {
+    const cleanSenderId = String(senderId || '').trim();
+    if (!cleanSenderId) return false;
+
+    if (!isSupabaseConfigured()) {
+      for (const evt of memoryStore.webhookEvents.values()) {
+        if (
+          evt.sender_id === cleanSenderId &&
+          (evt.status === 'pending' || evt.status === 'processing') &&
+          (!excludeEventId || evt.id !== excludeEventId)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    const supabase = getSupabase();
+    let query = supabase
+      .from('webhook_events')
+      .select('id', { count: 'exact', head: true })
+      .eq('sender_id', cleanSenderId)
+      .in('status', ['pending', 'processing']);
+    if (excludeEventId) {
+      query = query.neq('id', excludeEventId);
+    }
+    const { count, error } = await query;
+    if (error) {
+      throw new Error(`Failed to check active webhooks for sender: ${error.message}`);
+    }
+    return Boolean(count && count > 0);
+  }
+
+  /**
    * Reads a durable webhook business-operation checkpoint by operation ID.
    */
   static async getWebhookOperationCheckpoint(
