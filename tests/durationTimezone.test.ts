@@ -586,3 +586,57 @@ test('parseDuration clamps exact 24h (1 day / 24h) reminders to 23h 58m', () => 
     assert.strictEqual(parsed.targetDate.toISOString(), '2026-12-28T15:28:00.000Z');
   }
 });
+
+test('parseDuration handles arbitrary days, weeks, calendar months/years, end-of-month, leap years, specific dates, and ambiguous dates', async () => {
+  const { isAmbiguousNumericDate } = await import('../src/utils/duration.ts');
+  const ref = new Date('2026-12-27T10:00:00.000Z'); // 3:30 PM IST
+
+  for (const expr of [
+    'in 2 days',
+    'in 7 days',
+    'in a week',
+    'in 2 weeks',
+    'in 37 days',
+    'in 1 month',
+    'in 2 months',
+    'in 6 months',
+    'in 1 year',
+    'in 3 years',
+    'tomorrow',
+    'next Monday at 5 PM',
+    'on the 12th',
+    'January 12',
+    'January 12, 2027',
+    '12 January 2027',
+    '2027-01-12',
+    'tomorrow at 5pm',
+    'in 2 weeks at 8:30pm',
+  ]) {
+    const parsed = parseDuration(expr, ref, 'Asia/Kolkata');
+    assert.ok(parsed, `Expected "${expr}" to parse`);
+    assert.ok(parsed.targetDate.getTime() > ref.getTime(), `Expected "${expr}" to be in the future`);
+  }
+
+  // End-of-month calendar arithmetic: Jan 31 + 1 month -> Feb 28 (non-leap) or Feb 29 (leap)
+  const jan31NonLeap = new Date('2026-01-31T04:30:00.000Z'); // 10:00 AM IST
+  const plus1Mo = parseDuration('in 1 month', jan31NonLeap, 'Asia/Kolkata');
+  assert.ok(plus1Mo);
+  assert.strictEqual(plus1Mo.targetDate.toISOString(), '2026-02-28T04:30:00.000Z');
+
+  // Leap day + 1 year -> Feb 28
+  const feb29Leap = new Date('2024-02-29T04:30:00.000Z'); // 10:00 AM IST
+  const plus1Yr = parseDuration('in 1 year', feb29Leap, 'Asia/Kolkata');
+  assert.ok(plus1Yr);
+  assert.strictEqual(plus1Yr.targetDate.toISOString(), '2025-02-28T04:30:00.000Z');
+
+  // Ambiguous numeric dates must NOT be guessed silently
+  assert.strictEqual(isAmbiguousNumericDate('12/01/2027'), '12/01/2027');
+  assert.strictEqual(parseDuration('12/01/2027', ref, 'Asia/Kolkata'), null);
+  assert.strictEqual(isAmbiguousNumericDate('2027-01-12'), null);
+  assert.strictEqual(isAmbiguousNumericDate('25/01/2027'), null);
+
+  // Impossible calendar dates and past dates rejected
+  assert.strictEqual(parseDuration('2027-02-29', ref, 'UTC'), null);
+  assert.strictEqual(parseDuration('2027-04-31', ref, 'UTC'), null);
+  assert.strictEqual(parseDuration('2020-01-01', ref, 'UTC'), null);
+});

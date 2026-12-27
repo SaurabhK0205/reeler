@@ -224,3 +224,15 @@ export interface BatchReelsResult {
   failedCount: number;
   failedShortcodes: string[];
 }
+
+export interface CalendarExportToken {
+  token_hash: string;
+  saved_reel_id: string;
+  instagram_sender_id: string;
+  reminder_target_at: string;
+  timezone: string;
+  event_uid: string;
+  revoked_at: string | null;
+  expires_at: string;
+  created_at: string;
+}

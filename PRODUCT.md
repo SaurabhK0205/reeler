@@ -44,8 +44,8 @@ Native Instagram Saved folders do not support caption search, creator filtering,
 
 ## Evidence on Hand
 
-- Live Render deployment (`https://reeler-staging.onrender.com`) backed by Supabase PostgreSQL migrations `001` through `016`, complete consolidated `schema.sql`, and Meta Messenger API webhooks for `@er_reel_er`.
-- 7 automated regression test suites (`npm test`) covering archive imports, Meta webhook bot flows, metadata resolution fallbacks, adaptive player geometry, vault auth/OTP, compliance pages, timezone/duration parsing, and security/idempotency.
+- Live Cloudflare Workers deployment (`https://reeler.er-reeler.workers.dev`) backed by Supabase PostgreSQL migrations `001` through `027`, complete consolidated `schema.sql`, and Meta Messenger API webhooks for `@er_reel_er`. Exact 24-hour (`1 day`) reminders clamp to `23h 58m` inside Meta's 24-hour DM window; reminders beyond 24 hours provide a Reeler-hosted **Add to Calendar** export page (Google Calendar template URL + RFC 5545 `.ics` download; calendar apps apply their own alert preferences and Reeler does not verify event creation without OAuth).
+- 12 automated regression test suites (`npm test`) covering archive imports, Meta webhook bot flows, metadata resolution fallbacks, adaptive player geometry, vault auth/OTP, compliance pages, timezone/duration parsing, universal calendar exports, security/idempotency, and PostgreSQL concurrency/schema parity.
 
 ## Product Principles
 

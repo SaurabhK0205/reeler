@@ -1,0 +1,362 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import request from 'node:http';
+import {
+  escapeIcsText,
+  foldIcsLine,
+  formatIcsLocalDateTime,
+  formatIcsUtcDateTime,
+  generateGoogleCalendarUrl,
+  generateIcsEvent,
+} from '../src/utils/calendarExport.ts';
+import {
+  CalendarExportService,
+  hashCalendarExportToken,
+  isValidCalendarExportTokenFormat,
+} from '../src/services/calendarExportService.ts';
+import { Repository } from '../src/db/repository.ts';
+import { MetaInstagramBotService } from '../src/services/metaInstagramBotService.ts';
+import { createApp } from '../src/server.ts';
+import { verifyVaultKey } from '../src/services/vaultAuthService.ts';
+
+function httpGet(
+  serverUrl: string,
+  path: string,
+): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = request.get(`${serverUrl}${path}`, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        body += chunk;
+      });
+      res.on('end', () => {
+        resolve({ status: res.statusCode ?? 0, headers: res.headers, body });
+      });
+    });
+    req.on('error', reject);
+  });
+}
+
+test('ICS escaping, UTF-8 75-octet line folding, and RFC 5545 event generation', () => {
+  const escaped = escapeIcsText('Line1\nLine2;semi,comma\\slash');
+  assert.strictEqual(escaped, 'Line1\\nLine2\\;semi\\,comma\\\\slash');
+
+  // UTF-8 multi-byte characters (4-byte emoji + accented chars) must never split mid-character
+  const longUnicode = `SUMMARY:${'é'.repeat(30)}${'🎬'.repeat(12)}`;
+  const folded = foldIcsLine(longUnicode);
+  const parts = folded.split('\r\n');
+  assert.ok(parts.length > 1, 'Expected long line to fold');
+  const encoder = new TextEncoder();
+  for (let i = 0; i < parts.length; i++) {
+    assert.ok(encoder.encode(parts[i]).length <= 75, `Line ${i} exceeds 75 octets`);
+    if (i > 0) {
+      assert.ok(parts[i].startsWith(' '), `Continuation line ${i} must start with single space`);
+    }
+    // Re-encoding/decoding must not produce replacement chars
+    const roundTrip = new TextDecoder('utf-8', { fatal: true }).decode(encoder.encode(parts[i]));
+    assert.strictEqual(roundTrip, parts[i]);
+  }
+
+  const startDate = new Date('2027-02-02T03:30:00.000Z'); // 9:00 AM IST
+  const now = new Date('2026-12-27T16:00:00.000Z');
+  const ics = generateIcsEvent({
+    uid: 'uid-stable-123@reeler.er-reeler.workers.dev',
+    startDate,
+    now,
+    timeZone: 'Asia/Kolkata',
+    summary: 'Reeler: Your saved Instagram Reel, with comma; and \\slash',
+    description: 'Open: https://www.instagram.com/reel/ABC123/',
+    url: 'https://www.instagram.com/reel/ABC123/',
+  });
+
+  assert.ok(ics.includes('\r\n'), 'ICS must use CRLF line endings');
+  assert.ok(!ics.replace(/\r\n/g, '').includes('\n'), 'ICS must not contain bare LF');
+  assert.ok(ics.includes('BEGIN:VCALENDAR\r\n'));
+  assert.ok(ics.includes('VERSION:2.0\r\n'));
+  assert.ok(ics.includes('UID:uid-stable-123@reeler.er-reeler.workers.dev\r\n'));
+  assert.ok(ics.includes(`DTSTAMP:${formatIcsUtcDateTime(now)}\r\n`));
+  assert.ok(ics.includes('DTSTART;TZID=Asia/Kolkata:20270202T090000\r\n'));
+  assert.ok(ics.includes('DTEND;TZID=Asia/Kolkata:20270202T091500\r\n'));
+  assert.ok(ics.includes('BEGIN:VALARM\r\n'));
+  assert.ok(ics.includes('ACTION:DISPLAY\r\n'));
+  assert.ok(ics.includes('TRIGGER:PT0S\r\n'));
+  assert.ok(ics.includes('END:VEVENT\r\nEND:VCALENDAR\r\n'));
+
+  // UTC timezone uses Z suffix
+  const utcIcs = generateIcsEvent({
+    uid: 'uid-utc-1@reeler.er-reeler.workers.dev',
+    startDate,
+    now,
+    timeZone: 'UTC',
+    summary: 'Reeler: UTC Event',
+    description: 'Open: https://www.instagram.com/p/XYZ/',
+    url: 'https://www.instagram.com/p/XYZ/',
+  });
+  assert.ok(utcIcs.includes('DTSTART:20270202T033000Z\r\n'));
+  assert.ok(utcIcs.includes('DTEND:20270202T034500Z\r\n'));
+});
+
+test('Google Calendar URL generation preserves timezone, encoding, and rejects invalid dates', () => {
+  const start = new Date('2027-02-02T03:30:00.000Z'); // 2027-02-02 09:00:00 IST
+  const urlStr = generateGoogleCalendarUrl({
+    title: 'Reeler: Saved Reel & Notes',
+    startDate: start,
+    description: 'Open original: https://www.instagram.com/reel/Test123/',
+    timeZone: 'Asia/Kolkata',
+  });
+  const parsed = new URL(urlStr);
+  assert.strictEqual(parsed.hostname, 'calendar.google.com');
+  assert.strictEqual(parsed.searchParams.get('action'), 'TEMPLATE');
+  assert.strictEqual(parsed.searchParams.get('text'), 'Reeler: Saved Reel & Notes');
+  assert.strictEqual(parsed.searchParams.get('dates'), '20270202T090000/20270202T091500');
+  assert.strictEqual(parsed.searchParams.get('ctz'), 'Asia/Kolkata');
+  assert.ok(parsed.searchParams.get('details')?.includes('https://www.instagram.com/reel/Test123/'));
+
+  assert.strictEqual(formatIcsLocalDateTime(start, 'Asia/Kolkata'), '20270202T090000');
+  assert.throws(() =>
+    generateGoogleCalendarUrl({
+      title: 'Bad',
+      startDate: new Date('invalid'),
+      description: 'desc',
+      timeZone: 'UTC',
+    }),
+  );
+});
+
+test('CalendarExportService enforces 256-bit hashed tokens, expiration, revocation, sender isolation, and vault isolation', async () => {
+  await Repository.resetMemoryStoreForTests();
+  const senderA = 'sender_cal_a';
+  const senderB = 'sender_cal_b';
+
+  const creator = await Repository.upsertCreator({
+    instagram_user_id: 'cr_cal_1',
+    username: 'calcreator',
+  });
+  const reelA = await Repository.upsertSavedReel({
+    instagram_media_id: 'ig_cal_a',
+    shortcode: 'CalShortA',
+    reel_url: 'https://www.instagram.com/reel/CalShortA/',
+    media_type: 'reel',
+    creator_id: creator.id,
+    caption: 'Test caption for calendar export',
+    taken_at: new Date().toISOString(),
+    first_detected_at: new Date().toISOString(),
+    is_saved_on_instagram: false,
+    watch_status: 'watch_later',
+    instagram_sender_id: senderA,
+  });
+
+  const targetDate = new Date(Date.now() + 10 * 24 * 3600 * 1000);
+  const issued = await CalendarExportService.issueExportForReminder({
+    savedReelId: reelA.id,
+    senderId: senderA,
+    targetDate,
+    timeZone: 'Asia/Kolkata',
+  });
+
+  assert.ok(isValidCalendarExportTokenFormat(issued.token));
+  assert.ok(issued.token.length >= 43, '256-bit base64url token must be >= 43 chars');
+  // Export token must NEVER authenticate as a Vault key
+  assert.strictEqual(verifyVaultKey(issued.token).valid, false);
+
+  const stored = await Repository.getCalendarExportTokenByHash(hashCalendarExportToken(issued.token));
+  assert.ok(stored);
+  assert.notStrictEqual(stored.token_hash, issued.token);
+
+  const okRes = await CalendarExportService.resolveExport(issued.token);
+  assert.strictEqual(okRes.ok, true);
+  if (okRes.ok) {
+    assert.strictEqual(okRes.creatorHandle, '@calcreator');
+    assert.strictEqual(okRes.mediaNoun, 'Reel');
+    assert.ok(!okRes.icsPayload.includes(senderA), 'ICS must not leak sender ID');
+    assert.ok(!okRes.icsPayload.includes(reelA.id), 'ICS must not leak internal reel UUID');
+  }
+
+  // Random/guessed token fails
+  assert.deepStrictEqual(await CalendarExportService.resolveExport('bad-short'), {
+    ok: false,
+    reason: 'invalid',
+  });
+  assert.deepStrictEqual(
+    await CalendarExportService.resolveExport('A'.repeat(43)),
+    { ok: false, reason: 'invalid' },
+  );
+
+  // Rescheduling revokes old token and issues a fresh one
+  const issued2 = await CalendarExportService.issueExportForReminder({
+    savedReelId: reelA.id,
+    senderId: senderA,
+    targetDate: new Date(Date.now() + 20 * 24 * 3600 * 1000),
+    timeZone: 'Asia/Kolkata',
+  });
+  assert.deepStrictEqual(await CalendarExportService.resolveExport(issued.token), {
+    ok: false,
+    reason: 'revoked',
+  });
+  assert.strictEqual((await CalendarExportService.resolveExport(issued2.token)).ok, true);
+
+  // Cross-sender mismatch on token record fails
+  const mismatchedHash = hashCalendarExportToken('B'.repeat(43));
+  await Repository.createCalendarExportToken({
+    token_hash: mismatchedHash,
+    saved_reel_id: reelA.id,
+    instagram_sender_id: senderB,
+    reminder_target_at: targetDate.toISOString(),
+    timezone: 'UTC',
+    event_uid: 'mismatch@reeler.er-reeler.workers.dev',
+    expires_at: new Date(Date.now() + 3600_000).toISOString(),
+  });
+  assert.deepStrictEqual(await CalendarExportService.resolveExport('B'.repeat(43)), {
+    ok: false,
+    reason: 'unavailable',
+  });
+
+  // Expired token fails
+  const expiredHash = hashCalendarExportToken('C'.repeat(43));
+  await Repository.createCalendarExportToken({
+    token_hash: expiredHash,
+    saved_reel_id: reelA.id,
+    instagram_sender_id: senderA,
+    reminder_target_at: targetDate.toISOString(),
+    timezone: 'UTC',
+    event_uid: 'expired@reeler.er-reeler.workers.dev',
+    expires_at: new Date(Date.now() - 1000).toISOString(),
+  });
+  assert.deepStrictEqual(await CalendarExportService.resolveExport('C'.repeat(43)), {
+    ok: false,
+    reason: 'expired',
+  });
+
+  // Sender deletion hard-deletes export tokens so access is completely invalidated
+  await Repository.deleteUserDataForSender(senderA);
+  assert.deepStrictEqual(await CalendarExportService.resolveExport(issued2.token), {
+    ok: false,
+    reason: 'invalid',
+  });
+});
+
+test('End-to-end Instagram webhook >24h reminder -> Add to Calendar DM -> export page -> ICS download -> deletion', async () => {
+  await Repository.resetMemoryStoreForTests();
+  const origToken = process.env.META_PAGE_ACCESS_TOKEN;
+  const origAppUrl = process.env.APP_URL;
+  const origFetch = globalThis.fetch;
+  process.env.META_PAGE_ACCESS_TOKEN = 'test-cal-bot-token';
+  process.env.APP_URL = 'https://reeler.er-reeler.workers.dev';
+
+  const sentDms: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url.includes('/me/messages')) {
+      const body = JSON.parse(String(init?.body || '{}'));
+      if (typeof body?.message?.text === 'string' && body.message.text) {
+        sentDms.push(body.message.text);
+      }
+      return new Response(JSON.stringify({ message_id: 'mid_cal_dm' }), { status: 200 });
+    }
+    return new Response(
+      '<html><meta property="og:url" content="https://www.instagram.com/cal_author/reel/CalE2E1/"><meta property="og:title" content="Test Reel"></html>',
+      { status: 200, headers: { 'content-type': 'text/html' } },
+    );
+  }) as typeof fetch;
+
+  const bot = new MetaInstagramBotService({ shareDebounceDelayMs: 0 });
+  const app = createApp({ serveStatic: false, enableCleanupIntervals: false });
+  const server = app.listen(0);
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const senderId = 'sender_cal_e2e';
+    await Repository.setSenderTimezone(senderId, 'Asia/Kolkata');
+
+    // Share reel + "in 2 months" (>24h)
+    await bot.handleWebhookPayload({
+      object: 'instagram',
+      entry: [
+        {
+          messaging: [
+            {
+              sender: { id: senderId },
+              message: {
+                mid: 'mid_cal_e2e_share',
+                text: 'https://www.instagram.com/reel/CalE2E1/ in 2 months',
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    assert.ok(sentDms.length >= 1);
+    const dm = sentDms[0];
+    assert.ok(dm.includes('Add to Calendar: https://reeler.er-reeler.workers.dev/calendar/reminder/'));
+    assert.ok(!dm.includes('—'), 'DM copy must not contain em-dashes');
+    assert.ok(dm.length < 950, 'DM must fit under 950 chars');
+
+    const tokenMatch = dm.match(/\/calendar\/reminder\/([A-Za-z0-9_-]+)/);
+    assert.ok(tokenMatch, 'Expected opaque calendar token in DM URL');
+    const token = tokenMatch[1];
+
+    // Fetch HTML export page
+    const pageRes = await httpGet(baseUrl, `/calendar/reminder/${token}`);
+    assert.strictEqual(pageRes.status, 200);
+    assert.strictEqual(pageRes.headers['cache-control'], 'no-store');
+    assert.strictEqual(pageRes.headers['referrer-policy'], 'no-referrer');
+    assert.ok(String(pageRes.headers['x-robots-tag'] || '').includes('noindex'));
+    assert.ok(pageRes.body.includes('https://calendar.google.com/calendar/render'));
+    assert.ok(pageRes.body.includes(`/calendar/reminder/${token}.ics`));
+    assert.ok(pageRes.body.includes('Asia/Kolkata'));
+
+    // Fetch ICS download repeatedly (must not burn on first read)
+    const icsRes1 = await httpGet(baseUrl, `/calendar/reminder/${token}.ics`);
+    const icsRes2 = await httpGet(baseUrl, `/calendar/reminder/${token}.ics`);
+    assert.strictEqual(icsRes1.status, 200);
+    assert.strictEqual(icsRes2.status, 200);
+    assert.ok(String(icsRes1.headers['content-type'] || '').includes('text/calendar'));
+    assert.strictEqual(
+      icsRes1.headers['content-disposition'],
+      'attachment; filename="reeler-reminder.ics"',
+    );
+    assert.ok(icsRes1.body.includes('BEGIN:VCALENDAR\r\n'));
+    assert.ok(icsRes1.body.includes('VALARM\r\n'));
+
+    // 1 day reminder continues to use 23h58m clamp and MUST NOT include Add to Calendar URL
+    sentDms.length = 0;
+    await bot.handleWebhookPayload({
+      object: 'instagram',
+      entry: [
+        {
+          messaging: [
+            {
+              sender: { id: senderId },
+              message: {
+                mid: 'mid_cal_e2e_1day',
+                text: 'https://www.instagram.com/reel/CalOneDay1/ 1 day',
+              },
+            },
+          ],
+        },
+      ],
+    });
+    assert.ok(sentDms.length >= 1);
+    assert.ok(!sentDms[0].includes('/calendar/reminder/'), '1 day must stay inside 24h without calendar URL');
+
+    // Sender deletion hard-deletes export tokens and invalidates access
+    await Repository.deleteUserDataForSender(senderId);
+    const afterDelPage = await httpGet(baseUrl, `/calendar/reminder/${token}`);
+    const afterDelIcs = await httpGet(baseUrl, `/calendar/reminder/${token}.ics`);
+    assert.strictEqual(afterDelPage.status, 404);
+    assert.strictEqual(afterDelIcs.status, 404);
+  } finally {
+    server.close();
+    bot.clearTimersForTesting();
+    globalThis.fetch = origFetch;
+    if (origToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = origToken;
+    else delete process.env.META_PAGE_ACCESS_TOKEN;
+    if (origAppUrl !== undefined) process.env.APP_URL = origAppUrl;
+    else delete process.env.APP_URL;
+    await Repository.resetMemoryStoreForTests();
+  }
+});

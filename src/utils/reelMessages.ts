@@ -36,7 +36,15 @@ function stripTrailingPunctuation(str: string): string {
   let s = str.trim();
   while (s.length > 0) {
     const last = s[s.length - 1];
-    if (last === '!' || last === '.' || last === ',' || last === ';' || last === ':' || last === '~' || last === '?') {
+    if (
+      last === '!' ||
+      last === '.' ||
+      last === ',' ||
+      last === ';' ||
+      last === ':' ||
+      last === '~' ||
+      last === '?'
+    ) {
       s = s.slice(0, -1).trimEnd();
     } else {
       break;
@@ -50,7 +58,9 @@ function stripTrailingPunctuation(str: string): string {
  * (sent by mistake), cancel a scheduled reminder alarm, or clear a specific creator.
  */
 export function parseCancelCommand(text: string): CancelCommand | null {
-  const lower = String(text || '').toLowerCase().trim();
+  const lower = String(text || '')
+    .toLowerCase()
+    .trim();
   if (!lower) return null;
 
   const normalized = stripTrailingPunctuation(lower).replace(/\s+/g, ' ');
@@ -63,7 +73,7 @@ export function parseCancelCommand(text: string): CancelCommand | null {
   // 1. Scoped or single cancel reminder:
   // First, check if user explicitly targeted a creator with "for": e.g. "cancel reminder for @ann", "stop reminders for @ann please"
   const targetedReminderMatch = normalized.match(
-    /^(?:cancel|stop|remove|no) reminders? for ([^\s].*)$/i
+    /^(?:cancel|stop|remove|no) reminders? for ([^\s].*)$/i,
   );
   if (targetedReminderMatch) {
     const rawArg = targetedReminderMatch[1].trim();
@@ -84,9 +94,7 @@ export function parseCancelCommand(text: string): CancelCommand | null {
   }
 
   // Next, check single cancel reminder without "for": e.g. "cancel reminder", "stop reminder @ann", "no reminder"
-  const reminderMatch = normalized.match(
-    /^(?:cancel|stop|remove|no) reminders?(?: ([^\s].*))?$/i
-  );
+  const reminderMatch = normalized.match(/^(?:cancel|stop|remove|no) reminders?(?: ([^\s].*))?$/i);
   if (reminderMatch) {
     const rawArg = reminderMatch[1]?.trim();
     if (rawArg) {
@@ -114,11 +122,13 @@ export function parseCancelCommand(text: string): CancelCommand | null {
 
   // 2. Clear / remove / cancel by creator: e.g. "clear @ykittois", "clear ykittois", "remove @ann", "delete ann"
   const clearMatch = normalized.match(
-    /^(?:clear|remove|delete|cancel) (@?(?:\[|<)?[a-z0-9._]{1,30}(?:\]|>)?)$/i
+    /^(?:clear|remove|delete|cancel) (@?(?:\[|<)?[a-z0-9._]{1,30}(?:\]|>)?)$/i,
   );
   if (clearMatch) {
     const rawArg = stripTrailingPunctuation(clearMatch[1].trim());
-    if (!/^(?:all|everything|reminders|that|it|reel|post|addition|my|data|account)$/i.test(rawArg)) {
+    if (
+      !/^(?:all|everything|reminders|that|it|reel|post|addition|my|data|account)$/i.test(rawArg)
+    ) {
       const targetCreator = extractCreatorQuery(rawArg);
       if (targetCreator) {
         return {
@@ -158,13 +168,15 @@ export interface TargetedWatchedCommand {
  * e.g. "watched @creator", "done @creator", "mark @creator as watched", "watched @creator,"
  */
 export function parseTargetedWatchedCommand(text: string): TargetedWatchedCommand | null {
-  const lower = String(text || '').toLowerCase().trim();
+  const lower = String(text || '')
+    .toLowerCase()
+    .trim();
   if (!lower) return null;
 
   const normalized = stripTrailingPunctuation(lower).replace(/\s+/g, ' ');
 
   const match = normalized.match(
-    /^(?:watched|done|seen|finish|finished|mark) ([^\s].*?)(?: as watched)?$/i
+    /^(?:watched|done|seen|finish|finished|mark) ([^\s].*?)(?: as watched)?$/i,
   );
   if (!match) return null;
 
@@ -172,7 +184,11 @@ export function parseTargetedWatchedCommand(text: string): TargetedWatchedComman
   const cleaned = stripTrailingPunctuation(rawArg);
 
   // Bulk targets and conversational/temporal modifiers belong to parseWatchedStopCommand
-  if (/^(?:all|everything|reminders|posts?|reels?|now|already|today|pls|please|that|it|them|this)$/i.test(cleaned)) {
+  if (
+    /^(?:all|everything|reminders|posts?|reels?|now|already|today|pls|please|that|it|them|this)$/i.test(
+      cleaned,
+    )
+  ) {
     return null;
   }
 
@@ -199,13 +215,46 @@ export interface TargetedReminderUpdateCommand {
 }
 
 const PREPOSITIONS_SET = new Set([
-  'in', 'at', 'on', 'for', 'to', 'by', 'from', 'about', 'with', 'of', 'the', 'a', 'an',
+  'in',
+  'at',
+  'on',
+  'for',
+  'to',
+  'by',
+  'from',
+  'about',
+  'with',
+  'of',
+  'the',
+  'a',
+  'an',
 ]);
 
 const MONTH_NAMES = new Set([
-  'january', 'february', 'march', 'april', 'may', 'june',
-  'july', 'august', 'september', 'october', 'november', 'december',
-  'jan', 'feb', 'mar', 'apr', 'jun', 'jul', 'aug', 'sep', 'sept', 'oct', 'nov', 'dec',
+  'january',
+  'february',
+  'march',
+  'april',
+  'may',
+  'june',
+  'july',
+  'august',
+  'september',
+  'october',
+  'november',
+  'december',
+  'jan',
+  'feb',
+  'mar',
+  'apr',
+  'jun',
+  'jul',
+  'aug',
+  'sep',
+  'sept',
+  'oct',
+  'nov',
+  'dec',
 ]);
 
 function cleanCreatorCandidate(raw: string): string {
@@ -216,9 +265,12 @@ function cleanCreatorCandidate(raw: string): string {
   return cleaned.trim().toLowerCase();
 }
 
-function resolveTargetCreatorCandidate(rawCreator: string): { targetCreator?: string; invalidCreatorTarget?: string } | null {
+function resolveTargetCreatorCandidate(
+  rawCreator: string,
+): { targetCreator?: string; invalidCreatorTarget?: string } | null {
   const trimmed = rawCreator.trim();
-  const hasCreatorSigil = trimmed.startsWith('@') || trimmed.startsWith('[') || trimmed.startsWith('<');
+  const hasCreatorSigil =
+    trimmed.startsWith('@') || trimmed.startsWith('[') || trimmed.startsWith('<');
   if (hasCreatorSigil) {
     const extracted = extractCreatorQuery(trimmed);
     if (!extracted) {
@@ -248,9 +300,11 @@ function resolveTargetCreatorCandidate(rawCreator: string): { targetCreator?: st
 export function parseTargetedReminderUpdateCommand(
   text: string,
   refDate: Date = new Date(),
-  senderTz?: string
+  senderTz?: string,
 ): TargetedReminderUpdateCommand | null {
-  const lower = String(text || '').toLowerCase().trim();
+  const lower = String(text || '')
+    .toLowerCase()
+    .trim();
   if (!lower) return null;
 
   const normalized = stripTrailingPunctuation(lower).replace(/\s+/g, ' ');
@@ -258,7 +312,7 @@ export function parseTargetedReminderUpdateCommand(
   // Pattern 1 (Duration first, creator after):
   // e.g. "snooze 1h for @creator", "remind in 2h for @creator", "remind me in 2h about @creator", "reschedule 2h for @creator"
   const p1 = normalized.match(
-    /^(?:remind(?: me)?|snooze|update(?: reminders?)?|reschedule(?: reminders?)?) ([^\s].*?) (?:for|about|of|on) (@?\S+)$/i
+    /^(?:remind(?: me)?|snooze|update(?: reminders?)?|reschedule(?: reminders?)?) ([^\s].*?) (?:for|about|of|on) (@?\S+)$/i,
   );
   if (p1) {
     const rawDur = p1[1].trim();
@@ -279,7 +333,7 @@ export function parseTargetedReminderUpdateCommand(
   // Pattern 2 (Creator first, duration after):
   // e.g. "remind @creator in 2h", "update reminder for @creator to 2h", "snooze @creator 1h", "reschedule @creator tomorrow"
   const p2 = normalized.match(
-    /^(?:remind(?: me)?(?: (?:about|for|of))?|update(?: reminders?)?(?: (?:for|of|on))?|change(?: reminders?)?(?: (?:for|of|on))?|snooze(?: reminders?)?(?: (?:for|of|on))?|reschedule(?: reminders?)?(?: (?:for|of|on))?) (@?\S+)(?: (?:to|in|at|for))? ([^\s].*)$/i
+    /^(?:remind(?: me)?(?: (?:about|for|of))?|update(?: reminders?)?(?: (?:for|of|on))?|change(?: reminders?)?(?: (?:for|of|on))?|snooze(?: reminders?)?(?: (?:for|of|on))?|reschedule(?: reminders?)?(?: (?:for|of|on))?) (@?\S+)(?: (?:to|in|at|for))? ([^\s].*)$/i,
   );
   if (p2) {
     const rawCreator = p2[1].trim();
@@ -304,9 +358,22 @@ export function parseTargetedReminderUpdateCommand(
  * Detects common casual greetings, help, and instruction queries.
  */
 const HELP_COMMAND_PHRASES = new Set([
-  'help', 'command', 'commands', 'menu', 'start', 'info',
-  'instruction', 'instructions', 'guide', 'option', 'options',
-  'how to use', 'what can you do', 'what do you do', 'how does this work', 'how it works',
+  'help',
+  'command',
+  'commands',
+  'menu',
+  'start',
+  'info',
+  'instruction',
+  'instructions',
+  'guide',
+  'option',
+  'options',
+  'how to use',
+  'what can you do',
+  'what do you do',
+  'how does this work',
+  'how it works',
 ]);
 
 function normalizeGreetingText(text: string): string {
@@ -344,8 +411,25 @@ export function isGreetingOrHelpMessage(text: string): boolean {
   }
 
   const casualGreetings = new Set([
-    'hi', 'hello', 'hey', 'heya', 'yo', 'sup', 'wassup', "what's up", 'whats up',
-    'howdy', 'hola', 'greetings', 'gm', 'gn', 'bro', 'dude', 'homie', 'pal', 'buddy',
+    'hi',
+    'hello',
+    'hey',
+    'heya',
+    'yo',
+    'sup',
+    'wassup',
+    "what's up",
+    'whats up',
+    'howdy',
+    'hola',
+    'greetings',
+    'gm',
+    'gn',
+    'bro',
+    'dude',
+    'homie',
+    'pal',
+    'buddy',
   ]);
 
   if (casualGreetings.has(cleaned)) {
@@ -355,7 +439,19 @@ export function isGreetingOrHelpMessage(text: string): boolean {
   const parts = cleaned.split(' ');
   if (parts.length === 2) {
     const greetingWords = new Set(['hi', 'hello', 'hey', 'yo', 'sup', "what's up", 'whats up']);
-    const targets = new Set(['bot', 'there', 'reeler', 'bro', 'dude', 'man', 'homie', 'mate', 'friend', 'pal', 'buddy']);
+    const targets = new Set([
+      'bot',
+      'there',
+      'reeler',
+      'bro',
+      'dude',
+      'man',
+      'homie',
+      'mate',
+      'friend',
+      'pal',
+      'buddy',
+    ]);
     if (greetingWords.has(parts[0]) && targets.has(parts[1])) {
       return true;
     }
@@ -409,7 +505,9 @@ export function formatBotHelpMessage(): string {
  * Determines whether an inbound DM text is a request to view the Watch Later queue or upcoming reminders.
  */
 export function parseQueueCommand(text: string): boolean {
-  const lower = String(text || '').toLowerCase().trim();
+  const lower = String(text || '')
+    .toLowerCase()
+    .trim();
   if (!lower) return false;
 
   // Reject creator queries or targeted commands (e.g. "@creator", "reels by @creator", "queue for @creator")
@@ -417,10 +515,10 @@ export function parseQueueCommand(text: string): boolean {
 
   return (
     /^(?:(?:my|show|view|the|get|check|all|active)\s+)?(?:queue|status|reminders?|upcoming(?:\s+(?:reels?|posts?|reminders?|items?))?|list(?:\s+(?:reels?|posts?|reminders?|items?))?)$/i.test(
-      lower
+      lower,
     ) ||
     /^(?:what(?:'s|\s+is)?\s+(?:in\s+)?(?:my\s+)?(?:queue|status|reminders?)|what\s+reminders(?:\s+do\s+i\s+have)?)$/i.test(
-      lower
+      lower,
     )
   );
 }
@@ -430,7 +528,9 @@ export function parseQueueCommand(text: string): boolean {
  * a reel as watched / stopping reminders, and whether they requested clearing all active reminders.
  */
 export function parseWatchedStopCommand(text: string): WatchedStopCommand {
-  const lower = String(text || '').toLowerCase().trim();
+  const lower = String(text || '')
+    .toLowerCase()
+    .trim();
   if (!lower) {
     return { isCommand: false, markAll: false };
   }
@@ -442,13 +542,15 @@ export function parseWatchedStopCommand(text: string): WatchedStopCommand {
       const leadingMatch = match.match(/^\s/);
       const prefix = leadingMatch ? leadingMatch[0] : '';
       return `${prefix}@${handle}`;
-    }
+    },
   );
 
   // Explicit creator-lookup messages (e.g. "@stop.motion", "reels by @done", "posts by @done", "done posts", "show @done")
   // must route to creator search rather than being misread as watch/stop commands.
   if (
-    /^(?:(?:show|get|fetch|find)\s+)?(?:(?:reels?|posts?)\s+(?:by|of|from)|show|get|fetch|find|creator)\s+@?[a-z0-9._]+$/i.test(normalizedLower) ||
+    /^(?:(?:show|get|fetch|find)\s+)?(?:(?:reels?|posts?)\s+(?:by|of|from)|show|get|fetch|find|creator)\s+@?[a-z0-9._]+$/i.test(
+      normalizedLower,
+    ) ||
     /^@?[a-z0-9._]+\s+(?:reels?|posts?)$/i.test(normalizedLower)
   ) {
     return { isCommand: false, markAll: false };
@@ -473,12 +575,18 @@ export function parseWatchedStopCommand(text: string): WatchedStopCommand {
 
   const isCommand =
     /(?<![\w.@])(watched|done|seen|finish|finished|stop|halt|unsub|unsubscribe|quit)(?![\w]|(?:\.[a-z0-9_]))/i.test(
-      withoutMentions
+      withoutMentions,
     ) ||
     /^watch[!.\s]*$/i.test(withoutMentions) ||
-    /(?<![\w.@])clear\s+(?:them\s+)?(?:all|everything|reminders?)(?![\w]|(?:\.[a-z0-9_]))/i.test(withoutMentions) ||
-    /(?<![\w.@])cancel\s+(?:them\s+)?(?:all|everything|reminders)(?![\w]|(?:\.[a-z0-9_]))/i.test(withoutMentions) ||
-    /(?<![\w.@])mark\s+(?:them\s+)?(?:all|everything)(?![\w]|(?:\.[a-z0-9_]))/i.test(withoutMentions);
+    /(?<![\w.@])clear\s+(?:them\s+)?(?:all|everything|reminders?)(?![\w]|(?:\.[a-z0-9_]))/i.test(
+      withoutMentions,
+    ) ||
+    /(?<![\w.@])cancel\s+(?:them\s+)?(?:all|everything|reminders)(?![\w]|(?:\.[a-z0-9_]))/i.test(
+      withoutMentions,
+    ) ||
+    /(?<![\w.@])mark\s+(?:them\s+)?(?:all|everything)(?![\w]|(?:\.[a-z0-9_]))/i.test(
+      withoutMentions,
+    );
 
   if (!isCommand) {
     return { isCommand: false, markAll: false };
@@ -486,10 +594,10 @@ export function parseWatchedStopCommand(text: string): WatchedStopCommand {
 
   const markAll =
     /(?<![\w.@])(?:watched|done|seen|finish|finished|stop|cancel|halt|clear|mark)\s+(?:them\s+)?(?:all|everything)(?![\w]|(?:\.[a-z0-9_]))/i.test(
-      withoutMentions
+      withoutMentions,
     ) ||
     /(?<![\w.@])(?:unsub|unsubscribe|(?:stop|cancel|halt|clear)\s+reminders)(?![\w]|(?:\.[a-z0-9_]))/i.test(
-      withoutMentions
+      withoutMentions,
     );
   return { isCommand: true, markAll };
 }
@@ -499,9 +607,11 @@ export function parseWatchedStopCommand(text: string): WatchedStopCommand {
  * rejecting placeholders, dot-only paths, and arbitrary display strings containing whitespace.
  */
 export function extractPublicCreatorUsername(
-  creator?: Pick<Creator, 'username' | 'display_name'> | null
+  creator?: Pick<Creator, 'username' | 'display_name'> | null,
 ): string | null {
-  const raw = String(creator?.username || '').trim().replace(/^@+/, '');
+  const raw = String(creator?.username || '')
+    .trim()
+    .replace(/^@+/, '');
   if (!raw || PLACEHOLDER_CREATOR_NAMES.has(raw.toLowerCase())) {
     return null;
   }
@@ -522,7 +632,7 @@ export function extractPublicCreatorUsername(
  * or lacks a valid public Instagram username.
  */
 export function isPlaceholderCreator(
-  creator?: Pick<Creator, 'username' | 'display_name'> | null
+  creator?: Pick<Creator, 'username' | 'display_name'> | null,
 ): boolean {
   if (!creator) return true;
   const externalId = String((creator as any).instagram_user_id || '').trim();
@@ -542,7 +652,7 @@ export function formatCreatorProfileUrl(username: string): string {
  */
 export function formatCreatorDisplayLabel(
   creator?: Pick<Creator, 'username' | 'display_name'> | null,
-  options?: { includeProfileUrl?: boolean }
+  options?: { includeProfileUrl?: boolean },
 ): string | null {
   const handle = extractPublicCreatorUsername(creator);
   if (handle) {
@@ -588,7 +698,7 @@ export function formatHumanCaptionSnippet(caption?: string | null, maxChars = 48
  */
 export function formatCreatorProfileLine(
   creator?: Pick<Creator, 'username' | 'display_name'> | null,
-  prefix = '👤 Profile: '
+  prefix = '👤 Profile: ',
 ): string {
   const handle = extractPublicCreatorUsername(creator);
   return handle ? `${prefix}${formatCreatorProfileUrl(handle)}` : '';
@@ -598,7 +708,7 @@ export function formatCreatorProfileLine(
  * Formats creator attribution block for "Added to Watch Later" confirmation messages.
  */
 export function formatAddedToWatchLaterCreatorBlock(
-  creator?: Pick<Creator, 'username' | 'display_name'> | null
+  creator?: Pick<Creator, 'username' | 'display_name'> | null,
 ): string {
   const label = formatCreatorDisplayLabel(creator, { includeProfileUrl: false });
   if (!label) return '';
@@ -608,8 +718,12 @@ export function formatAddedToWatchLaterCreatorBlock(
 /**
  * Returns true if the target date is scheduled more than 24 hours in the future.
  */
-export function isScheduleBeyond24Hours(targetDate: Date | string, now: Date = new Date()): boolean {
-  const targetMs = typeof targetDate === 'string' ? new Date(targetDate).getTime() : targetDate.getTime();
+export function isScheduleBeyond24Hours(
+  targetDate: Date | string,
+  now: Date = new Date(),
+): boolean {
+  const targetMs =
+    typeof targetDate === 'string' ? new Date(targetDate).getTime() : targetDate.getTime();
   return !Number.isNaN(targetMs) && targetMs - now.getTime() > 24 * 3600 * 1000;
 }
 
@@ -625,11 +739,15 @@ export function format24HourWindowNotice(): string {
  * and human-readable reel or post context (never shortcodes).
  */
 export function formatReminderSetMessage(
-  reel: Pick<SavedReel, 'caption' | 'creator' | 'media_type' | 'reel_url' | 'is_saved_on_instagram'>,
+  reel: Pick<
+    SavedReel,
+    'caption' | 'creator' | 'media_type' | 'reel_url' | 'is_saved_on_instagram'
+  >,
   durationLabel: string,
   formattedTarget: string,
   updatesReshare = false,
-  isBeyond24Hours = false
+  isBeyond24Hours = false,
+  calendarExportUrl?: string,
 ): string {
   const creatorDisplay = formatCreatorDisplayLabel(reel.creator, { includeProfileUrl: false });
   const targetText = creatorDisplay || formatHumanReelLabel(reel, 40);
@@ -639,6 +757,9 @@ export function formatReminderSetMessage(
 
   let msg = heading + `\n\nReply "watched" when done.`;
   if (isBeyond24Hours) {
+    if (calendarExportUrl) {
+      msg += `\n\nAdd to Calendar: ${calendarExportUrl}`;
+    }
     msg += `\n\n${format24HourWindowNotice()}`;
   }
   return msg;
@@ -648,9 +769,12 @@ export function formatReminderSetMessage(
  * Formats the automatic 10-hour default reminder notice when a custom duration wait window expires.
  */
 export function formatDefaultReminderNotice(
-  reel: Pick<SavedReel, 'caption' | 'creator' | 'media_type' | 'reel_url' | 'is_saved_on_instagram'>,
+  reel: Pick<
+    SavedReel,
+    'caption' | 'creator' | 'media_type' | 'reel_url' | 'is_saved_on_instagram'
+  >,
   defaultHours: number,
-  targetStr: string
+  targetStr: string,
 ): string {
   const creatorDisplay = formatCreatorDisplayLabel(reel.creator, { includeProfileUrl: false });
   const targetText = creatorDisplay || formatHumanReelLabel(reel, 40);
@@ -686,8 +810,11 @@ export function formatCreatorSearchMessages(params: {
 }): CreatorSearchMessages {
   const creatorRef = { username: params.username, display_name: params.displayName ?? null };
   const publicHandle = extractPublicCreatorUsername(creatorRef);
-  const creatorLabel = formatCreatorDisplayLabel(creatorRef, { includeProfileUrl: false }) || 'this creator';
-  const rawQueryHint = String(params.username || '').trim().replace(/^@+/, '');
+  const creatorLabel =
+    formatCreatorDisplayLabel(creatorRef, { includeProfileUrl: false }) || 'this creator';
+  const rawQueryHint = String(params.username || '')
+    .trim()
+    .replace(/^@+/, '');
   const searchHint =
     publicHandle ||
     (!PLACEHOLDER_CREATOR_NAMES.has(rawQueryHint.toLowerCase()) ? rawQueryHint.slice(0, 60) : '') ||
@@ -782,7 +909,8 @@ export function formatCreatorSearchMessages(params: {
   // Posts-only (homogeneous posts creator or explicit "posts by @...")
   if (mediaFilter === 'post' || (totalPosts > 0 && totalReels === 0)) {
     const countLabel = totalPosts === 1 ? '1 saved post' : `${totalPosts} saved posts`;
-    const latestLabel = shownPosts === 1 ? 'Here is the latest post:' : `Here are the latest ${shownPosts} posts:`;
+    const latestLabel =
+      shownPosts === 1 ? 'Here is the latest post:' : `Here are the latest ${shownPosts} posts:`;
     const remPosts = Math.max(0, totalPosts - shownPosts);
     return {
       notFound,
@@ -799,7 +927,8 @@ export function formatCreatorSearchMessages(params: {
 
   // Reels-only (homogeneous reels creator or explicit "reels by @...")
   const countLabel = totalReels === 1 ? '1 saved reel' : `${totalReels} saved reels`;
-  const latestLabel = shownReels === 1 ? 'Here is the latest reel:' : `Here are the latest ${shownReels} reels:`;
+  const latestLabel =
+    shownReels === 1 ? 'Here is the latest reel:' : `Here are the latest ${shownReels} reels:`;
   const remReels = Math.max(0, totalReels - shownReels);
   return {
     notFound,
@@ -819,12 +948,18 @@ export function formatCreatorSearchMessages(params: {
  * never falling back to opaque shortcodes or database IDs.
  */
 export function formatHumanReelLabel(
-  reel: Pick<SavedReel, 'caption' | 'creator' | 'media_type' | 'reel_url' | 'is_saved_on_instagram'>,
-  maxCaptionChars = 48
+  reel: Pick<
+    SavedReel,
+    'caption' | 'creator' | 'media_type' | 'reel_url' | 'is_saved_on_instagram'
+  >,
+  maxCaptionChars = 48,
 ): string {
   const creatorLabel = formatCreatorDisplayLabel(reel.creator, { includeProfileUrl: false });
   const captionSnippet = formatHumanCaptionSnippet(reel.caption, maxCaptionChars);
-  const mediaNoun = classifySavedMediaType({ mediaType: reel.media_type, reelUrl: reel.reel_url }) === 'post' ? 'post' : 'reel';
+  const mediaNoun =
+    classifySavedMediaType({ mediaType: reel.media_type, reelUrl: reel.reel_url }) === 'post'
+      ? 'post'
+      : 'reel';
   const isSavedOnIg = reel.is_saved_on_instagram !== false;
 
   if (creatorLabel && captionSnippet) {
@@ -834,7 +969,9 @@ export function formatHumanReelLabel(
     return isSavedOnIg ? `${creatorLabel}'s saved ${mediaNoun}` : `${creatorLabel}'s ${mediaNoun}`;
   }
   if (captionSnippet) {
-    return isSavedOnIg ? `your saved ${mediaNoun} ("${captionSnippet}")` : `that ${mediaNoun} ("${captionSnippet}")`;
+    return isSavedOnIg
+      ? `your saved ${mediaNoun} ("${captionSnippet}")`
+      : `that ${mediaNoun} ("${captionSnippet}")`;
   }
   return isSavedOnIg ? `your saved ${mediaNoun}` : `that ${mediaNoun}`;
 }
@@ -844,14 +981,22 @@ export function formatHumanReelLabel(
  * keeping Instagram's rich thumbnail preview intact while making both Item and Creator Profile clickable.
  */
 export function formatWatchLaterReminderMessage(
-  reel: Pick<SavedReel, 'reel_url' | 'caption' | 'creator' | 'media_type' | 'is_saved_on_instagram'>
+  reel: Pick<
+    SavedReel,
+    'reel_url' | 'caption' | 'creator' | 'media_type' | 'is_saved_on_instagram'
+  >,
 ): string {
-  const isPost = classifySavedMediaType({ mediaType: reel.media_type, reelUrl: reel.reel_url }) === 'post';
+  const isPost =
+    classifySavedMediaType({ mediaType: reel.media_type, reelUrl: reel.reel_url }) === 'post';
   const isSavedOnIg = reel.is_saved_on_instagram !== false;
   const creatorDisplay = formatCreatorDisplayLabel(reel.creator, { includeProfileUrl: false });
   const itemHeader = isPost
-    ? (isSavedOnIg ? '🖼️ Saved Post' : '🖼️ Watch Later Post')
-    : (isSavedOnIg ? '🎬 Saved Reel' : '🎬 Watch Later Reel');
+    ? isSavedOnIg
+      ? '🖼️ Saved Post'
+      : '🖼️ Watch Later Post'
+    : isSavedOnIg
+      ? '🎬 Saved Reel'
+      : '🎬 Watch Later Reel';
   const creatorLine = creatorDisplay ? `\nCreator: ${creatorDisplay}` : '';
   const actionLabel = isPost ? '👉 View Post:' : '👉 Watch Reel:';
   const captionSnippet = formatHumanCaptionSnippet(reel.caption, 70);
@@ -874,7 +1019,7 @@ export function formatWatchedConfirmationMessage(
   updatedReels: SavedReel[],
   remainingCount: number,
   markAll: boolean,
-  remainingReels?: SavedReel[]
+  remainingReels?: SavedReel[],
 ): string {
   if (updatedReels.length === 0) {
     return '👍 All set! No pending reels right now.';
@@ -884,7 +1029,9 @@ export function formatWatchedConfirmationMessage(
 
   if (markAll && updatedReels.length > 1) {
     const types = new Set<SavedMediaType>(
-      updatedReels.map((r) => classifySavedMediaType({ mediaType: r.media_type, reelUrl: r.reel_url }))
+      updatedReels.map((r) =>
+        classifySavedMediaType({ mediaType: r.media_type, reelUrl: r.reel_url }),
+      ),
     );
     const bulkNoun = types.size === 1 ? (types.has('post') ? 'posts' : 'reels') : 'items';
 
@@ -941,7 +1088,7 @@ export function formatSenderConflictRejectionMessage(mediaType?: SavedMediaType 
 export function formatWatchLaterQueueMessage(
   reels: SavedReel[],
   timeZone?: string,
-  now: Date = new Date()
+  now: Date = new Date(),
 ): string {
   // Defense-in-depth: only include items with an active future reminder
   const upcoming = reels.filter((reel) => {

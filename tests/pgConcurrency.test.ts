@@ -860,6 +860,13 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
       '-f',
       'supabase/migrations/026_creator_cleanup_on_deletion.sql',
     ]);
+    await execFileAsync('psql', [
+      TEST_DB_URL,
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-f',
+      'supabase/migrations/027_calendar_export_tokens.sql',
+    ]);
     const uniqueCreatorId = await runPsql(`
       INSERT INTO public.creators (instagram_user_id, username)
       VALUES ('ig_uniq_${tag}', 'uniq_creator_${tag}')

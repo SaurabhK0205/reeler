@@ -14,6 +14,11 @@ import {
   setVaultSessionCookie,
   isVaultPinSatisfiedForRequest,
 } from './services/vaultAuthService.ts';
+import { CalendarExportService } from './services/calendarExportService.ts';
+import {
+  renderCalendarErrorPage,
+  renderCalendarExportPage,
+} from './services/calendarExportPage.ts';
 import {
   createRateLimiter,
   getClientIp,
@@ -483,6 +488,59 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
 
   // API Routes
   app.use('/api', apiRouter);
+
+  const calendarExportLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 60,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+
+  const applyCalendarSecurityHeaders = (res: express.Response): void => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    );
+  };
+
+  app.get('/calendar/reminder/:token.ics', calendarExportLimiter, async (req, res) => {
+    applyCalendarSecurityHeaders(res);
+    const rawToken = typeof req.params.token === 'string' ? req.params.token.trim() : '';
+    try {
+      const resolved = await CalendarExportService.resolveExport(rawToken);
+      if (!resolved.ok) {
+        const status = resolved.reason === 'expired' || resolved.reason === 'revoked' ? 410 : 404;
+        res.status(status).type('text/plain').send('Calendar reminder export is unavailable.');
+        return;
+      }
+      res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="reeler-reminder.ics"');
+      res.status(200).send(resolved.icsPayload);
+    } catch (err: any) {
+      console.error('[CalendarExport] ICS generation failed:', err?.message || err);
+      res.status(503).type('text/plain').send('Calendar export temporarily unavailable.');
+    }
+  });
+
+  app.get('/calendar/reminder/:token', calendarExportLimiter, async (req, res) => {
+    applyCalendarSecurityHeaders(res);
+    const rawToken = typeof req.params.token === 'string' ? req.params.token.trim() : '';
+    try {
+      const resolved = await CalendarExportService.resolveExport(rawToken);
+      if (!resolved.ok) {
+        const status = resolved.reason === 'expired' || resolved.reason === 'revoked' ? 410 : 404;
+        res.status(status).type('html').send(renderCalendarErrorPage(resolved.reason));
+        return;
+      }
+      res.status(200).type('html').send(renderCalendarExportPage(resolved, rawToken));
+    } catch (err: any) {
+      console.error('[CalendarExport] Page render failed:', err?.message || err);
+      res.status(503).type('text/plain').send('Calendar export temporarily unavailable.');
+    }
+  });
 
   // Support root /webhook alias for Meta Instagram webhook callback
   app.use('/webhook', (req, res, next) => {

@@ -316,6 +316,27 @@ CREATE TABLE IF NOT EXISTS public.vault_magic_tokens (
 CREATE INDEX IF NOT EXISTS idx_vault_magic_tokens_expires_at
   ON public.vault_magic_tokens (expires_at);
 
+CREATE TABLE IF NOT EXISTS public.calendar_export_tokens (
+  token_hash TEXT PRIMARY KEY,
+  saved_reel_id UUID NOT NULL REFERENCES public.saved_reels(id) ON DELETE CASCADE,
+  instagram_sender_id TEXT NOT NULL,
+  reminder_target_at TIMESTAMPTZ NOT NULL,
+  timezone TEXT NOT NULL,
+  event_uid TEXT NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_export_tokens_saved_reel
+  ON public.calendar_export_tokens (saved_reel_id);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_export_tokens_sender
+  ON public.calendar_export_tokens (instagram_sender_id);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_export_tokens_expires_at
+  ON public.calendar_export_tokens (expires_at);
+
 CREATE TABLE IF NOT EXISTS public.vault_pins (
   principal_key TEXT PRIMARY KEY,
   pin_hash TEXT NOT NULL,
@@ -879,6 +900,9 @@ BEGIN
   DELETE FROM public.sender_notification_tokens
   WHERE instagram_sender_id = p_sender_id;
 
+  DELETE FROM public.calendar_export_tokens
+  WHERE instagram_sender_id = p_sender_id;
+
   DELETE FROM public.vault_pins
   WHERE principal_key = 'user:' || p_sender_id;
 
@@ -1278,6 +1302,9 @@ ALTER TABLE public.vault_token_revocations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_rate_limits ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_rate_limit_attempts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_magic_tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.calendar_export_tokens ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON public.calendar_export_tokens FROM PUBLIC;
 ALTER TABLE public.vault_pins ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sender_notification_tokens ENABLE ROW LEVEL SECURITY;
 
@@ -1320,6 +1347,7 @@ BEGIN
     REVOKE ALL ON public.vault_rate_limits FROM anon;
     REVOKE ALL ON public.vault_rate_limit_attempts FROM anon;
     REVOKE ALL ON public.vault_magic_tokens FROM anon;
+    REVOKE ALL ON public.calendar_export_tokens FROM anon;
     REVOKE ALL ON public.vault_pins FROM anon;
     REVOKE ALL ON public.sender_notification_tokens FROM anon;
     REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM anon;
@@ -1363,6 +1391,7 @@ BEGIN
     REVOKE ALL ON public.vault_rate_limits FROM authenticated;
     REVOKE ALL ON public.vault_rate_limit_attempts FROM authenticated;
     REVOKE ALL ON public.vault_magic_tokens FROM authenticated;
+    REVOKE ALL ON public.calendar_export_tokens FROM authenticated;
     REVOKE ALL ON public.vault_pins FROM authenticated;
     REVOKE ALL ON public.sender_notification_tokens FROM authenticated;
     REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM authenticated;
@@ -1403,6 +1432,7 @@ BEGIN
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_rate_limits TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_rate_limit_attempts TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_magic_tokens TO service_role;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.calendar_export_tokens TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_pins TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.sender_notification_tokens TO service_role;
     GRANT EXECUTE ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) TO service_role;

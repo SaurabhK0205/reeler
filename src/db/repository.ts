@@ -12,6 +12,7 @@ import type {
   WebhookEventRecord,
   WebhookEventStatus,
   SenderNotificationToken,
+  CalendarExportToken,
   NotificationTokenType,
   NotificationTokenStatus,
 } from '../types.ts';
@@ -187,6 +188,7 @@ class InMemoryStore {
   webhookOperationCheckpoints: Map<string, WebhookOperationCheckpointRecord> = new Map();
   senderDeletionTombstones: Map<string, { deleted_at: string; generation: number }> = new Map();
   notificationTokens: Map<string, SenderNotificationToken> = new Map();
+  calendarExportTokens: Map<string, CalendarExportToken> = new Map();
   webhookEventSeq = 0;
 
   async upsertCreator(data: {
@@ -5229,6 +5231,7 @@ export class Repository {
       memoryStore.webhookOperationCheckpoints.clear();
       memoryStore.senderDeletionTombstones.clear();
       memoryStore.notificationTokens.clear();
+      memoryStore.calendarExportTokens.clear();
       memoryStore.webhookEventSeq = 0;
     }
   }
@@ -6248,6 +6251,11 @@ export class Repository {
             memoryStore.notificationTokens.delete(k);
           }
         }
+        for (const [k, tok] of memoryStore.calendarExportTokens.entries()) {
+          if (tok.instagram_sender_id === trimmed) {
+            memoryStore.calendarExportTokens.delete(k);
+          }
+        }
         for (const [id, evt] of memoryStore.webhookEvents.entries()) {
           if (evt.sender_id === trimmed) {
             if (
@@ -6849,6 +6857,162 @@ export class Repository {
       throw new Error(`Failed to check active webhooks for sender: ${error.message}`);
     }
     return Boolean(count && count > 0);
+  }
+
+  static async createCalendarExportToken(
+    input: Omit<CalendarExportToken, 'created_at' | 'revoked_at'>,
+  ): Promise<CalendarExportToken> {
+    const nowIso = new Date().toISOString();
+    const record: CalendarExportToken = {
+      ...input,
+      revoked_at: null,
+      created_at: nowIso,
+    };
+
+    if (!isSupabaseConfigured()) {
+      const nowMs = Date.now();
+      for (const [hash, existing] of memoryStore.calendarExportTokens.entries()) {
+        if (Date.parse(existing.expires_at) <= nowMs) {
+          memoryStore.calendarExportTokens.delete(hash);
+        }
+      }
+      memoryStore.calendarExportTokens.set(record.token_hash, record);
+      return { ...record };
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('calendar_export_tokens')
+      .insert({
+        token_hash: record.token_hash,
+        saved_reel_id: record.saved_reel_id,
+        instagram_sender_id: record.instagram_sender_id,
+        reminder_target_at: record.reminder_target_at,
+        timezone: record.timezone,
+        event_uid: record.event_uid,
+        expires_at: record.expires_at,
+      })
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      throw new Error(
+        `Failed to persist calendar export token: ${error?.message || 'unknown error'}`,
+      );
+    }
+    return data as CalendarExportToken;
+  }
+
+  static async getCalendarExportTokenByHash(
+    tokenHash: string,
+  ): Promise<CalendarExportToken | null> {
+    const cleanHash = String(tokenHash || '').trim();
+    if (!cleanHash) return null;
+
+    if (!isSupabaseConfigured()) {
+      const existing = memoryStore.calendarExportTokens.get(cleanHash);
+      return existing ? { ...existing } : null;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('calendar_export_tokens')
+      .select('*')
+      .eq('token_hash', cleanHash)
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`Failed to fetch calendar export token: ${error.message}`);
+    }
+    return (data as CalendarExportToken | null) ?? null;
+  }
+
+  static async revokeCalendarExportTokensForReel(
+    savedReelId: string,
+    senderId: string,
+  ): Promise<void> {
+    const cleanReelId = String(savedReelId || '').trim();
+    const cleanSenderId = String(senderId || '').trim();
+    if (!cleanReelId || !cleanSenderId) return;
+
+    const nowIso = new Date().toISOString();
+    if (!isSupabaseConfigured()) {
+      for (const tok of memoryStore.calendarExportTokens.values()) {
+        if (
+          tok.saved_reel_id === cleanReelId &&
+          tok.instagram_sender_id === cleanSenderId &&
+          !tok.revoked_at
+        ) {
+          tok.revoked_at = nowIso;
+        }
+      }
+      return;
+    }
+
+    const supabase = getSupabase();
+    const { error } = await supabase
+      .from('calendar_export_tokens')
+      .update({ revoked_at: nowIso })
+      .eq('saved_reel_id', cleanReelId)
+      .eq('instagram_sender_id', cleanSenderId)
+      .is('revoked_at', null);
+
+    if (error) {
+      throw new Error(`Failed to revoke calendar export tokens for reel: ${error.message}`);
+    }
+  }
+
+  static async revokeCalendarExportTokensForSender(senderId: string): Promise<void> {
+    const cleanSenderId = String(senderId || '').trim();
+    if (!cleanSenderId) return;
+
+    const nowIso = new Date().toISOString();
+    if (!isSupabaseConfigured()) {
+      for (const tok of memoryStore.calendarExportTokens.values()) {
+        if (tok.instagram_sender_id === cleanSenderId && !tok.revoked_at) {
+          tok.revoked_at = nowIso;
+        }
+      }
+      return;
+    }
+
+    const supabase = getSupabase();
+    const { error } = await supabase
+      .from('calendar_export_tokens')
+      .update({ revoked_at: nowIso })
+      .eq('instagram_sender_id', cleanSenderId)
+      .is('revoked_at', null);
+
+    if (error) {
+      throw new Error(`Failed to revoke calendar export tokens for sender: ${error.message}`);
+    }
+  }
+
+  static async isTokenBlockedBySenderDeletion(
+    senderId: string,
+    issuedAtIso: string,
+  ): Promise<boolean> {
+    const cleanSenderId = String(senderId || '').trim();
+    if (!cleanSenderId) return false;
+
+    if (!isSupabaseConfigured()) {
+      return Repository.isBlockedByMemoryTombstone(cleanSenderId, issuedAtIso);
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('sender_deletion_tombstones')
+      .select('deleted_at')
+      .eq('sender_id', cleanSenderId)
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`Failed to check sender deletion tombstone: ${error.message}`);
+    }
+    if (!data?.deleted_at) return false;
+    const deletedMs = Date.parse(String(data.deleted_at));
+    const issuedMs = Date.parse(issuedAtIso);
+    return Number.isFinite(deletedMs) && Number.isFinite(issuedMs) && deletedMs >= issuedMs;
   }
 
   /**

@@ -55,7 +55,9 @@ function isDynamicBackendPath(pathname: string): boolean {
     pathname.startsWith('/api/') ||
     pathname === '/webhook' ||
     pathname.startsWith('/webhook/') ||
-    pathname === '/vault/unlock'
+    pathname === '/vault/unlock' ||
+    pathname === '/calendar' ||
+    pathname.startsWith('/calendar/')
   );
 }
 
@@ -94,7 +96,10 @@ export default {
 
       if (url.pathname === '/favicon.ico') {
         if (request.method !== 'GET' && request.method !== 'HEAD') {
-          return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+          return new Response('Method Not Allowed', {
+            status: 405,
+            headers: { Allow: 'GET, HEAD' },
+          });
         }
         return new Response(null, { status: 204 });
       }
