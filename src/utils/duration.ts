@@ -198,6 +198,18 @@ export function isAmbiguousNumericDate(rawText: string): string | null {
   return null;
 }
 
+const BARE_CALENDAR_DATE_TIME_REGEX =
+  /^\s*(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*\d{4})?|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:,?\s*\d{4})?)(?:\s+(?:at\s+)?(?:\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm)))?\s*$/i;
+
+/**
+ * Returns true if the input is a standalone explicit calendar date (YYYY-MM-DD, YYYY/MM/DD,
+ * or named month+day) with an optional time suffix, without a creator handle or relative unit.
+ */
+export function isBareCalendarDateTimeInput(rawText: string): boolean {
+  if (!rawText) return false;
+  return BARE_CALENDAR_DATE_TIME_REGEX.test(rawText);
+}
+
 interface ParsedRelativeUnit {
   ms?: number;
   calendarMonths?: number;

@@ -1789,8 +1789,10 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
       'Bare date without awaiting share must ask for creator-targeted command',
     );
 
-    // Bare dates with time suffixes must also fail closed without mutating @alice or @bob
+    // Bare dates with time suffixes or slashes must also fail closed without mutating @alice or @bob
     for (const bareDateTime of [
+      '2030/01/12',
+      '2030/01/12 at 5pm',
       '2030-01-12 5pm',
       'Jan 12, 2027 at 5pm',
       '12 January 2027 at 17:00',

@@ -23,6 +23,7 @@ import {
   formatTargetTime,
   isSameInstant,
   isAmbiguousNumericDate,
+  isBareCalendarDateTimeInput,
 } from '../utils/duration.ts';
 import {
   CALENDAR_EXPORT_URL_PLACEHOLDER,
@@ -4312,12 +4313,7 @@ export class MetaInstagramBotService {
         if (!resolved) {
           resolved = await Repository.getActiveAwaitingReelForSender(senderId);
         }
-        if (
-          !resolved &&
-          /^\s*(?:\d{4}-\d{1,2}-\d{1,2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*\d{4})?|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:,?\s*\d{4})?)(?:\s+(?:at\s+)?(?:\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm)))?\s*$/i.test(
-            text,
-          )
-        ) {
+        if (!resolved && isBareCalendarDateTimeInput(text)) {
           await this.deliverReply(
             senderId,
             `ℹ️ Please include the creator handle to update an existing reminder (e.g. "update @[creator] ${text.trim()}").`,
