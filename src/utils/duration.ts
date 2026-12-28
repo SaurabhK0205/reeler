@@ -14,33 +14,56 @@ export interface ParsedDuration {
 }
 
 const MONTH_MAP: Record<string, number> = {
-  jan: 0, january: 0,
-  feb: 1, february: 1,
-  mar: 2, march: 2,
-  apr: 3, april: 3,
+  jan: 0,
+  january: 0,
+  feb: 1,
+  february: 1,
+  mar: 2,
+  march: 2,
+  apr: 3,
+  april: 3,
   may: 4,
-  jun: 5, june: 5,
-  jul: 6, july: 6,
-  aug: 7, august: 7,
-  sep: 8, sept: 8, september: 8,
-  oct: 9, october: 9,
-  nov: 10, november: 10,
-  dec: 11, december: 11,
+  jun: 5,
+  june: 5,
+  jul: 6,
+  july: 6,
+  aug: 7,
+  august: 7,
+  sep: 8,
+  sept: 8,
+  september: 8,
+  oct: 9,
+  october: 9,
+  nov: 10,
+  november: 10,
+  dec: 11,
+  december: 11,
 };
 
 const DAY_OF_WEEK_MAP: Record<string, number> = {
-  sunday: 0, sun: 0,
-  monday: 1, mon: 1,
-  tuesday: 2, tue: 2, tues: 2,
-  wednesday: 3, wed: 3,
-  thursday: 4, thu: 4, thur: 4, thurs: 4,
-  friday: 5, fri: 5,
-  saturday: 6, sat: 6,
+  sunday: 0,
+  sun: 0,
+  monday: 1,
+  mon: 1,
+  tuesday: 2,
+  tue: 2,
+  tues: 2,
+  wednesday: 3,
+  wed: 3,
+  thursday: 4,
+  thu: 4,
+  thur: 4,
+  thurs: 4,
+  friday: 5,
+  fri: 5,
+  saturday: 6,
+  sat: 6,
 };
 
 function getEffectiveTimeZone(explicitZone?: string): string {
   if (explicitZone && isValidTimeZone(explicitZone)) return explicitZone;
-  if (process.env.APP_TIMEZONE && isValidTimeZone(process.env.APP_TIMEZONE)) return process.env.APP_TIMEZONE;
+  if (process.env.APP_TIMEZONE && isValidTimeZone(process.env.APP_TIMEZONE))
+    return process.env.APP_TIMEZONE;
   if (process.env.TZ && isValidTimeZone(process.env.TZ)) return process.env.TZ;
   return 'UTC';
 }
@@ -57,7 +80,9 @@ export function formatTargetTime(target: Date, now: Date = new Date(), timeZone?
 
   const nowDateInZone = new Date(Date.UTC(nowParts.year, nowParts.month, nowParts.day));
   const targetDateInZone = new Date(Date.UTC(targetParts.year, targetParts.month, targetParts.day));
-  const dayDiff = Math.round((targetDateInZone.getTime() - nowDateInZone.getTime()) / (1000 * 60 * 60 * 24));
+  const dayDiff = Math.round(
+    (targetDateInZone.getTime() - nowDateInZone.getTime()) / (1000 * 60 * 60 * 24),
+  );
   const isTomorrow = dayDiff === 1;
 
   const tzAbbr = getTimeZoneAbbreviation(target, safeZone);
@@ -107,9 +132,7 @@ function parseTimePart(text: string): { hour: number; minute: number } | null {
 
   // Matches e.g. "5pm", "5:30pm", "5:30 pm", "17:00", "5 am", "at 5".
   // Avoids matching decimal numbers (e.g. "23.9999999") or duration quantities (e.g. "5 hours").
-  const m = text.match(
-    /(?:^|\s|at\s+)(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?=\s|$|[.,!?])/i,
-  );
+  const m = text.match(/(?:^|\s|at\s+)(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?=\s|$|[.,!?])/i);
   if (!m) return null;
   // Require either :mm, am/pm, or explicit "at <hour>" so bare numbers from durations don't match as hours.
   if (!m[2] && !m[3] && !/\bat\s+\d{1,2}\b/i.test(m[0])) return null;
@@ -126,11 +149,78 @@ function parseTimePart(text: string): { hour: number; minute: number } | null {
   return { hour, minute };
 }
 
-function parseRelativeUnitMs(rawUnitExpr: string): { ms: number; label: string } | null {
+function getDaysInMonth(year: number, month0: number): number {
+  return new Date(Date.UTC(year, month0 + 1, 0)).getUTCDate();
+}
+
+function isValidCalendarDay(year: number, month0: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month0) || !Number.isInteger(day)) return false;
+  if (month0 < 0 || month0 > 11 || day < 1) return false;
+  return day <= getDaysInMonth(year, month0);
+}
+
+/**
+ * Adds integer calendar months in wall-clock components, clamping end-of-month
+ * deterministically (e.g. Jan 31 + 1 month -> Feb 28/29; Feb 29 + 1 year -> Feb 28).
+ */
+function addCalendarMonths(
+  parts: { year: number; month: number; day: number; hour: number; minute: number; second: number },
+  monthsToAdd: number,
+): { year: number; month: number; day: number; hour: number; minute: number; second: number } {
+  const totalMonths = parts.year * 12 + parts.month + monthsToAdd;
+  const targetYear = Math.floor(totalMonths / 12);
+  const targetMonth = ((totalMonths % 12) + 12) % 12;
+  const maxDay = getDaysInMonth(targetYear, targetMonth);
+  return {
+    year: targetYear,
+    month: targetMonth,
+    day: Math.min(parts.day, maxDay),
+    hour: parts.hour,
+    minute: parts.minute,
+    second: parts.second,
+  };
+}
+
+/**
+ * Detects ambiguous DD/MM vs MM/DD numeric dates (e.g. "12/01/2027" where both numbers are 1..12
+ * and distinct). Explicit ISO YYYY-MM-DD and equal-part dates like "05/05/2027" are not ambiguous.
+ */
+export function isAmbiguousNumericDate(rawText: string): string | null {
+  if (!rawText) return null;
+  const textWithoutIso = rawText.trim().replace(/\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b/g, ' ');
+  const m = textWithoutIso.match(/\b(\d{1,2})[-/](\d{1,2})(?:[-/](\d{4}))?\b/);
+  if (!m) return null;
+  const first = parseInt(m[1], 10);
+  const second = parseInt(m[2], 10);
+  if (first >= 1 && first <= 12 && second >= 1 && second <= 12 && first !== second) {
+    return m[0];
+  }
+  return null;
+}
+
+const BARE_CALENDAR_DATE_TIME_REGEX =
+  /^\s*(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*\d{4})?|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:,?\s*\d{4})?)(?:\s+(?:at\s+)?(?:\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm)))?\s*$/i;
+
+/**
+ * Returns true if the input is a standalone explicit calendar date (YYYY-MM-DD, YYYY/MM/DD,
+ * or named month+day) with an optional time suffix, without a creator handle or relative unit.
+ */
+export function isBareCalendarDateTimeInput(rawText: string): boolean {
+  if (!rawText) return false;
+  return BARE_CALENDAR_DATE_TIME_REGEX.test(rawText);
+}
+
+interface ParsedRelativeUnit {
+  ms?: number;
+  calendarMonths?: number;
+  label: string;
+}
+
+function parseRelativeUnit(rawUnitExpr: string): ParsedRelativeUnit | null {
   const relMatch = rawUnitExpr
     .trim()
     .match(
-      /^(\d+(?:\.\d*)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months)?$/i,
+      /^(\d+(?:\.\d*)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months|y|yr|yrs|year|years)?$/i,
     );
   if (!relMatch) return null;
 
@@ -138,28 +228,33 @@ function parseRelativeUnitMs(rawUnitExpr: string): { ms: number; label: string }
   if (isNaN(val) || val <= 0) return null;
 
   const unit = (relMatch[2] || 'm').toLowerCase();
-  let ms = 0;
-  let label = '';
   if (['s', 'sec', 'secs', 'second', 'seconds'].includes(unit)) {
-    ms = Math.round(val * 1000);
-    label = `${val} second${val === 1 ? '' : 's'}`;
-  } else if (['m', 'min', 'mins', 'minute', 'minutes'].includes(unit)) {
-    ms = Math.round(val * 60 * 1000);
-    label = `${val} minute${val === 1 ? '' : 's'}`;
-  } else if (['h', 'hr', 'hrs', 'hour', 'hours'].includes(unit)) {
-    ms = Math.round(val * 60 * 60 * 1000);
-    label = `${val} hour${val === 1 ? '' : 's'}`;
-  } else if (['d', 'day', 'days'].includes(unit)) {
-    ms = Math.round(val * 24 * 60 * 60 * 1000);
-    label = `${val} day${val === 1 ? '' : 's'}`;
-  } else if (['w', 'week', 'weeks'].includes(unit)) {
-    ms = Math.round(val * 7 * 24 * 60 * 60 * 1000);
-    label = `${val} week${val === 1 ? '' : 's'}`;
-  } else if (['mo', 'month', 'months'].includes(unit)) {
-    ms = Math.round(val * 30 * 24 * 60 * 60 * 1000);
-    label = `${val} month${val === 1 ? '' : 's'}`;
+    const ms = Math.round(val * 1000);
+    return ms > 0 ? { ms, label: `${val} second${val === 1 ? '' : 's'}` } : null;
   }
-  return ms > 0 ? { ms, label } : null;
+  if (['m', 'min', 'mins', 'minute', 'minutes'].includes(unit)) {
+    const ms = Math.round(val * 60 * 1000);
+    return ms > 0 ? { ms, label: `${val} minute${val === 1 ? '' : 's'}` } : null;
+  }
+  if (['h', 'hr', 'hrs', 'hour', 'hours'].includes(unit)) {
+    const ms = Math.round(val * 60 * 60 * 1000);
+    return ms > 0 ? { ms, label: `${val} hour${val === 1 ? '' : 's'}` } : null;
+  }
+  if (['d', 'day', 'days'].includes(unit)) {
+    const ms = Math.round(val * 24 * 60 * 60 * 1000);
+    return ms > 0 ? { ms, label: `${val} day${val === 1 ? '' : 's'}` } : null;
+  }
+  if (['w', 'week', 'weeks'].includes(unit)) {
+    const ms = Math.round(val * 7 * 24 * 60 * 60 * 1000);
+    return ms > 0 ? { ms, label: `${val} week${val === 1 ? '' : 's'}` } : null;
+  }
+  if (['mo', 'month', 'months'].includes(unit) && Number.isInteger(val)) {
+    return { calendarMonths: val, label: `${val} month${val === 1 ? '' : 's'}` };
+  }
+  if (['y', 'yr', 'yrs', 'year', 'years'].includes(unit) && Number.isInteger(val)) {
+    return { calendarMonths: val * 12, label: `${val} year${val === 1 ? '' : 's'}` };
+  }
+  return null;
 }
 
 /**
@@ -168,66 +263,160 @@ function parseRelativeUnitMs(rawUnitExpr: string): { ms: number; label: string }
  * - Natural: 'tomorrow', 'tomorrow at 5pm', 'tonight', 'friday at 6pm'
  * - Dates: '12 nov', 'nov 12 at 3pm', '15th november', '12/11', '2026-11-12'
  */
+const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+const CLAMPED_24H_MS = TWENTY_FOUR_HOURS_MS - 2 * 60 * 1000; // 23h 58m
+
+/**
+ * Clamps any final resolved duration in (23h 58m, 24h 00m] down to 23h 58m so 1-minute
+ * Cron Trigger jitter never pushes within-24h reminders past Meta's 24-hour DM window.
+ * Targets strictly greater than 24h remain untouched for Universal Calendar Export.
+ */
+function clampTwentyFourHourBoundary(
+  parsed: ParsedDuration | null,
+  now: Date,
+  safeZone: string,
+): ParsedDuration | null {
+  if (!parsed) return null;
+  if (parsed.ms > CLAMPED_24H_MS && parsed.ms <= TWENTY_FOUR_HOURS_MS) {
+    const targetDate = new Date(now.getTime() + CLAMPED_24H_MS);
+    const formattedTarget = formatTargetTime(targetDate, now, safeZone);
+    return {
+      ms: CLAMPED_24H_MS,
+      seconds: Math.round(CLAMPED_24H_MS / 1000),
+      label: parsed.label === parsed.formattedTarget ? formattedTarget : parsed.label,
+      targetDate,
+      formattedTarget,
+    };
+  }
+  return parsed;
+}
+
 export function parseDuration(
   rawText: string,
   now: Date = new Date(),
-  timeZone?: string
+  timeZone?: string,
 ): ParsedDuration | null {
   if (!rawText) return null;
   const safeZone = getEffectiveTimeZone(timeZone);
+  return clampTwentyFourHourBoundary(parseDurationRaw(rawText, now, safeZone), now, safeZone);
+}
 
+function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedDuration | null {
   const text = rawText
     .toLowerCase()
     .trim()
-    .replace(/^(?:remind\s+(?:me\s+)?(?:in\s+|at\s+|on\s+)?|snooze\s+(?:for\s+|in\s+)?|reschedule\s+(?:for\s+|in\s+|to\s+)?|set\s+reminder\s+(?:for\s+)?|in\s+|on\s+|at\s+)/i, '')
+    .replace(
+      /^(?:remind\s+(?:me\s+)?(?:in\s+|at\s+|on\s+)?|snooze\s+(?:for\s+|in\s+)?|reschedule\s+(?:for\s+|in\s+|to\s+)?|set\s+reminder\s+(?:for\s+)?|in\s+|on\s+|at\s+)/i,
+      '',
+    )
+    .replace(/^(?:a|an)\s+(?=(?:hour|day|week|month|year)\b)/i, '1 ')
     .trim();
 
-  // 0. Compound relative offset from an anchor (e.g. "23.9999999 hours from tomorrow noon")
-  const compoundMatch = text.match(
-    /^(\d+(?:\.\d*)?\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months))\s+(?:from|after)\s+(.+)$/i,
-  );
-  if (compoundMatch && compoundMatch[2].trim() !== 'now') {
-    const offset = parseRelativeUnitMs(compoundMatch[1]);
-    const anchor = parseDuration(compoundMatch[2].trim(), now, safeZone);
-    if (offset && anchor?.targetDate) {
-      const targetDate = new Date(anchor.targetDate.getTime() + offset.ms);
-      const ms = targetDate.getTime() - now.getTime();
-      if (ms > 0) {
-        return {
-          ms,
-          seconds: Math.round(ms / 1000),
-          label: formatTargetTime(targetDate, now, safeZone),
-          targetDate,
-          formattedTarget: formatTargetTime(targetDate, now, safeZone),
-        };
-      }
-    }
-  }
-
-  // 1. Relative units (e.g. 5s, 34 mins, 5. hours, 5 days, 2 weeks)
-  const relUnit = parseRelativeUnitMs(text);
-  if (relUnit) {
-    // Clamp exact 24h ("1 day", "24h", "1440m", "86400s") to 23h 58m so 1-minute cron jitter
-    // does not push delivery past Meta's strict 24-hour messaging window.
-    const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
-    const effectiveMs =
-      relUnit.ms === TWENTY_FOUR_HOURS_MS ? TWENTY_FOUR_HOURS_MS - 2 * 60 * 1000 : relUnit.ms;
-    const targetDate = new Date(now.getTime() + effectiveMs);
-    return {
-      ms: effectiveMs,
-      seconds: Math.round(effectiveMs / 1000),
-      label: relUnit.label,
-      targetDate,
-      formattedTarget: formatTargetTime(targetDate, now, safeZone),
-    };
+  if (isAmbiguousNumericDate(text)) {
+    return null;
   }
 
   const nowParts = getTimeInZone(now, safeZone);
 
+  const resolveRelativeTarget = (
+    unitExpr: string,
+    baseDate: Date,
+    explicitTimeText?: string,
+  ): ParsedDuration | null => {
+    const parsedUnit = parseRelativeUnit(unitExpr);
+    if (!parsedUnit) return null;
+
+    let targetDate: Date;
+    let effectiveMs: number;
+    if (parsedUnit.calendarMonths !== undefined) {
+      if (parsedUnit.calendarMonths > 1200) return null;
+      const baseParts = getTimeInZone(baseDate, safeZone);
+      const nextParts = addCalendarMonths(baseParts, parsedUnit.calendarMonths);
+      if (nextParts.year < 1970 || nextParts.year > 9999) return null;
+      if (explicitTimeText) {
+        const t = parseTimePart(explicitTimeText);
+        if (!t) return null;
+        nextParts.hour = t.hour;
+        nextParts.minute = t.minute;
+        nextParts.second = 0;
+      }
+      targetDate = zonedDateTimeToUtc(nextParts, safeZone);
+      if (Number.isNaN(targetDate.getTime())) return null;
+      effectiveMs = targetDate.getTime() - now.getTime();
+      if (effectiveMs <= 0) return null;
+    } else {
+      const baseMs = parsedUnit.ms!;
+      if (baseMs > 100 * 365 * TWENTY_FOUR_HOURS_MS) return null;
+      if (explicitTimeText) {
+        const t = parseTimePart(explicitTimeText);
+        if (!t) return null;
+        const shiftedParts = getTimeInZone(new Date(baseDate.getTime() + baseMs), safeZone);
+        if (shiftedParts.year < 1970 || shiftedParts.year > 9999) return null;
+        targetDate = zonedDateTimeToUtc(
+          { ...shiftedParts, hour: t.hour, minute: t.minute, second: 0 },
+          safeZone,
+        );
+        if (Number.isNaN(targetDate.getTime())) return null;
+        effectiveMs = targetDate.getTime() - now.getTime();
+        if (effectiveMs <= 0) return null;
+      } else {
+        targetDate = new Date(baseDate.getTime() + baseMs);
+        if (Number.isNaN(targetDate.getTime())) return null;
+        effectiveMs = targetDate.getTime() - now.getTime();
+        if (effectiveMs <= 0) return null;
+      }
+    }
+
+    return {
+      ms: effectiveMs,
+      seconds: Math.round(effectiveMs / 1000),
+      label: parsedUnit.label,
+      targetDate,
+      formattedTarget: formatTargetTime(targetDate, now, safeZone),
+    };
+  };
+
+  // 0. Compound relative offset from an anchor (e.g. "23.9999999 hours from tomorrow noon")
+  const compoundMatch = text.match(
+    /^(\d+(?:\.\d*)?\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months|y|yr|yrs|year|years))\s+(?:from|after)\s+(.+)$/i,
+  );
+  if (compoundMatch && compoundMatch[2].trim() !== 'now') {
+    const anchor = parseDurationRaw(compoundMatch[2].trim(), now, safeZone);
+    if (anchor?.targetDate) {
+      const shifted = resolveRelativeTarget(compoundMatch[1], anchor.targetDate);
+      if (shifted) {
+        return {
+          ...shifted,
+          label: shifted.formattedTarget,
+        };
+      }
+      return null;
+    }
+  }
+
+  // 1. Relative units with optional "at <time>" (e.g. "5s", "37 days", "1 month", "2 weeks at 8:30pm")
+  const relWithTimeMatch = text.match(
+    /^(\d+(?:\.\d*)?\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months|y|yr|yrs|year|years))\s+(?:at\s+(.+))$/i,
+  );
+  if (relWithTimeMatch) {
+    const resolved = resolveRelativeTarget(relWithTimeMatch[1], now, relWithTimeMatch[2]);
+    if (resolved) return resolved;
+  }
+
+  const relResolved = resolveRelativeTarget(text, now);
+  if (relResolved) return relResolved;
+
   // 2. Tomorrow / Tonight / Today
   if (text.includes('tomorrow') || text.includes('tonight') || text.includes('today')) {
     const parsedTime = parseTimePart(text);
-    const targetParts: { year: number; month: number; day: number; hour: number; minute: number; second: number } = {
+    const targetParts: {
+      year: number;
+      month: number;
+      day: number;
+      hour: number;
+      minute: number;
+      second: number;
+    } = {
       year: nowParts.year,
       month: nowParts.month,
       day: nowParts.day,
@@ -286,7 +475,9 @@ export function parseDuration(
   for (const [dayName, dayIndex] of Object.entries(DAY_OF_WEEK_MAP)) {
     const dayRegex = new RegExp(`\\b${dayName}\\b`, 'i');
     if (dayRegex.test(text)) {
-      const nowDayOfWeek = new Date(Date.UTC(nowParts.year, nowParts.month, nowParts.day)).getUTCDay();
+      const nowDayOfWeek = new Date(
+        Date.UTC(nowParts.year, nowParts.month, nowParts.day),
+      ).getUTCDay();
       let diff = (dayIndex - nowDayOfWeek + 7) % 7;
       if (diff === 0) diff = 7; // next week if same day
 
@@ -314,8 +505,54 @@ export function parseDuration(
     }
   }
 
-  // 4. Particular dates (e.g. "12 nov", "nov 12", "12th november", "15 nov at 4pm", "12/11", "2026-11-12")
-  const numDateMatch = text.match(/\b(?:(\d{4})[-/](\d{1,2})[-/](\d{1,2})|(\d{1,2})[-/](\d{1,2})(?:[-/](\d{4}))?)\b/);
+  // 4. Particular dates (e.g. "12 nov", "nov 12", "January 12, 2027", "12 January 2027", "2027-01-12", "on the 12th")
+  const ordinalDayMatch = text.match(
+    /^(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)(?:\s+(?:at\s+)?(.+))?$/i,
+  );
+  if (ordinalDayMatch) {
+    const day = parseInt(ordinalDayMatch[1], 10);
+    if (day >= 1 && day <= 31) {
+      const parsedTime = ordinalDayMatch[2] ? parseTimePart(ordinalDayMatch[2]) : null;
+      if (!ordinalDayMatch[2] || parsedTime) {
+        let candidateYear = nowParts.year;
+        let candidateMonth = nowParts.month;
+        for (let i = 0; i < 12; i++) {
+          if (day <= getDaysInMonth(candidateYear, candidateMonth)) {
+            const target = zonedDateTimeToUtc(
+              {
+                year: candidateYear,
+                month: candidateMonth,
+                day,
+                hour: parsedTime ? parsedTime.hour : 10,
+                minute: parsedTime ? parsedTime.minute : 0,
+                second: 0,
+              },
+              safeZone,
+            );
+            const ms = target.getTime() - now.getTime();
+            if (ms > 0) {
+              return {
+                ms,
+                seconds: Math.round(ms / 1000),
+                label: formatTargetTime(target, now, safeZone),
+                targetDate: target,
+                formattedTarget: formatTargetTime(target, now, safeZone),
+              };
+            }
+          }
+          candidateMonth += 1;
+          if (candidateMonth > 11) {
+            candidateMonth = 0;
+            candidateYear += 1;
+          }
+        }
+      }
+    }
+  }
+
+  const numDateMatch = text.match(
+    /\b(?:(\d{4})[-/](\d{1,2})[-/](\d{1,2})|(\d{1,2})[-/](\d{1,2})(?:[-/](\d{4}))?)\b/,
+  );
   if (numDateMatch) {
     let year = nowParts.year;
     let month: number;
@@ -331,25 +568,38 @@ export function parseDuration(
       if (numDateMatch[6]) year = parseInt(numDateMatch[6], 10);
     }
 
-    const parsedTime = parseTimePart(text.replace(numDateMatch[0], ''));
-    let target = zonedDateTimeToUtc({
-      year,
-      month,
-      day,
-      hour: parsedTime ? parsedTime.hour : 10,
-      minute: parsedTime ? parsedTime.minute : 0,
-      second: 0,
-    }, safeZone);
+    if (!isValidCalendarDay(year, month, day)) {
+      return null;
+    }
 
-    if (target.getTime() < now.getTime() && !numDateMatch[1] && !numDateMatch[6]) {
-      target = zonedDateTimeToUtc({
-        year: year + 1,
+    const parsedTime = parseTimePart(text.replace(numDateMatch[0], ''));
+    let target = zonedDateTimeToUtc(
+      {
+        year,
         month,
         day,
         hour: parsedTime ? parsedTime.hour : 10,
         minute: parsedTime ? parsedTime.minute : 0,
         second: 0,
-      }, safeZone);
+      },
+      safeZone,
+    );
+
+    if (target.getTime() < now.getTime() && !numDateMatch[1] && !numDateMatch[6]) {
+      if (!isValidCalendarDay(year + 1, month, day)) {
+        return null;
+      }
+      target = zonedDateTimeToUtc(
+        {
+          year: year + 1,
+          month,
+          day,
+          hour: parsedTime ? parsedTime.hour : 10,
+          minute: parsedTime ? parsedTime.minute : 0,
+          second: 0,
+        },
+        safeZone,
+      );
     }
 
     const ms = target.getTime() - now.getTime();
@@ -362,10 +612,12 @@ export function parseDuration(
         formattedTarget: formatTargetTime(target, now, safeZone),
       };
     }
+    return null;
   }
 
-  // Match textual dates like "12th nov", "12 november", "nov 12", "november 15th"
-  const datePattern = /(?:(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3,9})|([a-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?)(?:\s+(\d{4}))?/i;
+  // Match textual dates like "12th nov", "12 november", "nov 12", "January 12, 2027", "12 January 2027"
+  const datePattern =
+    /(?:(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3,9})|([a-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?)(?:\s*,?\s*(\d{4}))?/i;
   const dateMatch = text.match(datePattern);
   if (dateMatch) {
     const rawDay = dateMatch[1] || dateMatch[4];
@@ -377,25 +629,38 @@ export function parseDuration(
       const month = MONTH_MAP[rawMonth];
       const year = rawYear ? parseInt(rawYear, 10) : nowParts.year;
 
-      const parsedTime = parseTimePart(text.replace(dateMatch[0], ''));
-      let target = zonedDateTimeToUtc({
-        year,
-        month,
-        day,
-        hour: parsedTime ? parsedTime.hour : 10,
-        minute: parsedTime ? parsedTime.minute : 0,
-        second: 0,
-      }, safeZone);
+      if (!isValidCalendarDay(year, month, day)) {
+        return null;
+      }
 
-      if (!rawYear && target.getTime() < now.getTime()) {
-        target = zonedDateTimeToUtc({
-          year: year + 1,
+      const parsedTime = parseTimePart(text.replace(dateMatch[0], ''));
+      let target = zonedDateTimeToUtc(
+        {
+          year,
           month,
           day,
           hour: parsedTime ? parsedTime.hour : 10,
           minute: parsedTime ? parsedTime.minute : 0,
           second: 0,
-        }, safeZone);
+        },
+        safeZone,
+      );
+
+      if (!rawYear && target.getTime() < now.getTime()) {
+        if (!isValidCalendarDay(year + 1, month, day)) {
+          return null;
+        }
+        target = zonedDateTimeToUtc(
+          {
+            year: year + 1,
+            month,
+            day,
+            hour: parsedTime ? parsedTime.hour : 10,
+            minute: parsedTime ? parsedTime.minute : 0,
+            second: 0,
+          },
+          safeZone,
+        );
       }
 
       const ms = target.getTime() - now.getTime();
@@ -408,6 +673,7 @@ export function parseDuration(
           formattedTarget: formatTargetTime(target, now, safeZone),
         };
       }
+      return null;
     }
   }
 
@@ -421,24 +687,30 @@ export function parseDuration(
       text.startsWith('at ') ||
       /\b(?:noon|midnight)\b/i.test(text))
   ) {
-    let target = zonedDateTimeToUtc({
-      year: nowParts.year,
-      month: nowParts.month,
-      day: nowParts.day,
-      hour: standaloneTime.hour,
-      minute: standaloneTime.minute,
-      second: 0,
-    }, safeZone);
-
-    if (target.getTime() <= now.getTime()) {
-      target = zonedDateTimeToUtc({
+    let target = zonedDateTimeToUtc(
+      {
         year: nowParts.year,
         month: nowParts.month,
-        day: nowParts.day + 1,
+        day: nowParts.day,
         hour: standaloneTime.hour,
         minute: standaloneTime.minute,
         second: 0,
-      }, safeZone);
+      },
+      safeZone,
+    );
+
+    if (target.getTime() <= now.getTime()) {
+      target = zonedDateTimeToUtc(
+        {
+          year: nowParts.year,
+          month: nowParts.month,
+          day: nowParts.day + 1,
+          hour: standaloneTime.hour,
+          minute: standaloneTime.minute,
+          second: 0,
+        },
+        safeZone,
+      );
     }
 
     const ms = target.getTime() - now.getTime();
@@ -482,7 +754,7 @@ export function parseDurationOrDateInput(input: unknown): Date | null {
 
   // Strict ISO pattern supporting 4-digit years or 6-digit expanded years (e.g. +002026)
   const isoMatch = trimmed.match(
-    /^(?:([+-]\d{6})|(\d{4}))-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?(Z|([+-])(\d{2}):?(\d{2})?)?)?$/i
+    /^(?:([+-]\d{6})|(\d{4}))-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?(Z|([+-])(\d{2}):?(\d{2})?)?)?$/i,
   );
   if (!isoMatch) {
     return null; // Reject unsupported or malformed representations
@@ -499,7 +771,7 @@ export function parseDurationOrDateInput(input: unknown): Date | null {
   // (avoiding Date.UTC's legacy 0-99 year remapping to 1900-1999)
   let daysInMonth = 31;
   if (month === 2) {
-    const isLeap = (year % 4 === 0 && year % 100 !== 0) || (year % 400 === 0);
+    const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
     daysInMonth = isLeap ? 29 : 28;
   } else if (month === 4 || month === 6 || month === 9 || month === 11) {
     daysInMonth = 30;
@@ -510,7 +782,8 @@ export function parseDurationOrDateInput(input: unknown): Date | null {
     const hour = Number(isoMatch[5]);
     const minute = Number(isoMatch[6]);
     const second = isoMatch[7] !== undefined ? Math.floor(Number(isoMatch[7])) : 0;
-    if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return null;
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59)
+      return null;
   }
 
   const timestamp = Date.parse(trimmed);
@@ -531,5 +804,3 @@ export function isSameInstant(a: string | null | undefined, b: string | null | u
   const timeB = new Date(normB).getTime();
   return !Number.isNaN(timeA) && !Number.isNaN(timeB) && timeA === timeB;
 }
-
-

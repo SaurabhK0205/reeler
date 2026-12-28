@@ -112,6 +112,7 @@ export interface SavedReel {
   reminders_sent_count?: number;
   last_reminded_at?: string | null;
   next_reminder_at?: string | null;
+  schedule_revision?: string | number;
   awaiting_reminder_choice_until?: string | null;
   reminder_delivery_status?: ReminderDeliveryStatus | null;
   reminder_claim_token?: string | null;
@@ -223,4 +224,17 @@ export interface BatchReelsResult {
   promotedToSaved: number;
   failedCount: number;
   failedShortcodes: string[];
+}
+
+export interface CalendarExportToken {
+  token_hash: string;
+  saved_reel_id: string;
+  instagram_sender_id: string;
+  reminder_target_at: string;
+  timezone: string;
+  event_uid: string;
+  schedule_revision?: string | number;
+  revoked_at: string | null;
+  expires_at: string;
+  created_at: string;
 }
