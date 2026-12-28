@@ -2804,6 +2804,7 @@ export class Repository {
       expectedClaimToken?: string;
       newCreatorId?: string;
       preserveScheduleRevision?: boolean;
+      lastRemindedAt?: string | null;
     },
   ): Promise<boolean> {
     const now = new Date().toISOString();
@@ -2869,6 +2870,9 @@ export class Repository {
       if (!options?.preserveScheduleRevision) {
         reel.schedule_revision = nextScheduleRevisionString(reel.schedule_revision);
       }
+      if (options?.lastRemindedAt !== undefined) {
+        reel.last_reminded_at = options.lastRemindedAt;
+      }
       if (options?.newCreatorId) {
         reel.creator_id = options.newCreatorId;
       }
@@ -2913,6 +2917,9 @@ export class Repository {
     };
     if (currentScheduleRevision !== null) {
       updatePayload.schedule_revision = nextScheduleRevisionString(currentScheduleRevision);
+    }
+    if (options?.lastRemindedAt !== undefined) {
+      updatePayload.last_reminded_at = options.lastRemindedAt;
     }
     if (options?.newCreatorId) {
       updatePayload.creator_id = options.newCreatorId;

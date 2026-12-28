@@ -27,6 +27,7 @@ import {
 } from '../src/utils/reelMessages.ts';
 import { Repository } from '../src/db/repository.ts';
 import { MetaInstagramBotService } from '../src/services/metaInstagramBotService.ts';
+import { ReminderWorker } from '../src/services/reminderWorker.ts';
 import { createApp } from '../src/server.ts';
 import { verifyVaultKey } from '../src/services/vaultAuthService.ts';
 
@@ -1751,9 +1752,10 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
       ],
     });
     assert.ok(
-      sentDms.some((m) => m.includes('12/01/2030')),
-      'Targeted ambiguous date must request clarification',
+      sentDms.some((m) => m.includes('12/01/2030') && m.includes('update @bob')),
+      'Targeted ambiguous date must request complete targeted command',
     );
+    const bobOrigTarget = (await Repository.getSavedItemById(bobReel.id))?.next_reminder_at;
     sentDms.length = 0;
     await bot.handleWebhookPayload({
       object: 'instagram',
@@ -1775,14 +1777,61 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
     assert.strictEqual(
       (await Repository.getSavedItemById(aliceReel.id))?.next_reminder_at,
       aliceOrigTarget,
-      '@alice reel must NOT be mutated by @bob clarification follow-up',
+      'Bare date must NOT mutate @alice reel',
+    );
+    assert.strictEqual(
+      (await Repository.getSavedItemById(bobReel.id))?.next_reminder_at,
+      bobOrigTarget,
+      'Bare date must NOT mutate @bob reel without targeted command',
     );
     assert.ok(
-      (await Repository.getSavedItemById(bobReel.id))?.next_reminder_at?.startsWith('2030-01-12'),
-      '@bob reel must be updated to 2030-01-12',
+      sentDms.some((m) => m.includes('update @[creator] 2030-01-12')),
+      'Bare date without awaiting share must ask for creator-targeted command',
     );
 
-    // Unrelated command clears pending targeted clarification so subsequent duration does not reuse stale @bob context
+    // Bare dates with time suffixes must also fail closed without mutating @alice or @bob
+    for (const bareDateTime of [
+      '2030-01-12 5pm',
+      'Jan 12, 2027 at 5pm',
+      '12 January 2027 at 17:00',
+    ]) {
+      sentDms.length = 0;
+      await bot.handleWebhookPayload({
+        object: 'instagram',
+        entry: [
+          {
+            id: 'ig_bot_clarify',
+            time: Date.now(),
+            messaging: [
+              {
+                sender: { id: senderClarify },
+                recipient: { id: 'ig_bot_clarify' },
+                timestamp: Date.now(),
+                message: {
+                  mid: `mid_clarify_bare_${bareDateTime.replace(/\W+/g, '_')}`,
+                  text: bareDateTime,
+                },
+              },
+            ],
+          },
+        ],
+      });
+      assert.strictEqual(
+        (await Repository.getSavedItemById(aliceReel.id))?.next_reminder_at,
+        aliceOrigTarget,
+        `Bare date+time "${bareDateTime}" must NOT mutate @alice reel`,
+      );
+      assert.strictEqual(
+        (await Repository.getSavedItemById(bobReel.id))?.next_reminder_at,
+        bobOrigTarget,
+        `Bare date+time "${bareDateTime}" must NOT mutate @bob reel`,
+      );
+      assert.ok(
+        sentDms.some((m) => m.includes('update @[creator]')),
+        `Bare date+time "${bareDateTime}" must request creator-targeted command`,
+      );
+    }
+
     sentDms.length = 0;
     await bot.handleWebhookPayload({
       object: 'instagram',
@@ -1795,29 +1844,21 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
               sender: { id: senderClarify },
               recipient: { id: 'ig_bot_clarify' },
               timestamp: Date.now(),
-              message: { mid: 'mid_clarify_targeted_3', text: 'update @bob 12/02/2030' },
+              message: { mid: 'mid_clarify_targeted_3', text: 'update @bob 2030-01-12' },
             },
           ],
         },
       ],
     });
-    await bot.handleWebhookPayload({
-      object: 'instagram',
-      entry: [
-        {
-          id: 'ig_bot_clarify',
-          time: Date.now(),
-          messaging: [
-            {
-              sender: { id: 'sender_targeted_clarify' },
-              recipient: { id: 'ig_bot_clarify' },
-              timestamp: Date.now(),
-              message: { mid: 'mid_clarify_targeted_4', text: 'help' },
-            },
-          ],
-        },
-      ],
-    });
+    assert.strictEqual(
+      (await Repository.getSavedItemById(aliceReel.id))?.next_reminder_at,
+      aliceOrigTarget,
+      'Explicit targeted update must NOT mutate @alice reel',
+    );
+    assert.ok(
+      (await Repository.getSavedItemById(bobReel.id))?.next_reminder_at?.startsWith('2030-01-12'),
+      'Explicit targeted command must update @bob reel to 2030-01-12',
+    );
 
     // 9. Phase 4A: Deferred calendar provisioning replays notification opt-in prompt after reply delivery succeeds
     const senderOptIn = 'sender_optin_replay';
@@ -2022,6 +2063,191 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
     } finally {
       Repository.getSavedItemById = origGetById;
       Repository.getCalendarExportTokenByHash = origGetTokByHash;
+    }
+
+    // Actual ReminderWorker execution path when recordReminderSent throws:
+    // verifies ReminderWorker passes lastRemindedAt, preserveScheduleRevision, expectedWatchStatus, and expectedClaimToken.
+    const dueFallback = new Date(Date.now() - 60_000);
+    const fbReel = await Repository.upsertSavedReel({
+      instagram_media_id: 'dm_rec_fb_1',
+      reel_url: 'https://www.instagram.com/reel/RecFb1/',
+      shortcode: 'RecFb1',
+      creator_id: creator.id,
+      instagram_sender_id: senderRec,
+      watch_status: 'watch_later',
+      next_reminder_at: dueFallback.toISOString(),
+      reminder_interval_seconds: 86400 * 3,
+    });
+    const fbTok = await CalendarExportService.issueExportForReminder({
+      savedReelId: fbReel.id,
+      senderId: senderRec,
+      targetDate: dueFallback,
+      timeZone: 'UTC',
+    });
+
+    const worker = new ReminderWorker();
+    const origRecordReminderSent = Repository.recordReminderSent;
+    const origWorkerSend = (worker as any).metaBot.sendDirectMessageWithResult;
+    let onWorkerSendHook: (() => Promise<void>) | null = null;
+    (worker as any).metaBot.sendDirectMessageWithResult = async () => {
+      if (onWorkerSendHook) await onWorkerSendHook();
+      return {
+        delivered: true,
+        errorCategory: 'none' as const,
+        retryable: false,
+        messageId: 'mid_worker_fb_1',
+        graphApiVersion: 'v27.0',
+      };
+    };
+    Repository.recordReminderSent = async () => {
+      throw new Error('simulated recordReminderSent failure');
+    };
+    try {
+      // 1) Normal worker fallback persistence on recordReminderSent failure
+      await worker.checkDueReminders();
+      const fbPersisted = await Repository.getSavedItemById(fbReel.id);
+      assert.ok(
+        fbPersisted?.last_reminded_at,
+        'ReminderWorker fallback must persist last_reminded_at',
+      );
+      assert.strictEqual(
+        String(fbPersisted?.schedule_revision ?? 1),
+        String(fbReel.schedule_revision ?? 1),
+        'ReminderWorker fallback must preserve schedule_revision',
+      );
+      assert.strictEqual(fbPersisted?.reminder_claim_token, null);
+      assert.strictEqual(
+        (await CalendarExportService.resolveExport(fbTok.token)).ok,
+        true,
+        'Calendar export must resolve after ReminderWorker fallback persistence',
+      );
+
+      // 2) Cancellation interleaved during worker delivery blocks fallback and revokes export
+      const senderCancelFb = 'sender_rec_fb_cancel';
+      const dueCancel = new Date(Date.now() - 30_000).toISOString();
+      const cancelReel = await Repository.upsertSavedReel({
+        instagram_media_id: 'dm_rec_fb_cancel',
+        reel_url: 'https://www.instagram.com/reel/RecFbCancel/',
+        shortcode: 'RecFbCancel',
+        creator_id: creator.id,
+        instagram_sender_id: senderCancelFb,
+        watch_status: 'watch_later',
+        next_reminder_at: dueCancel,
+        reminder_interval_seconds: 86400 * 3,
+      });
+      const cancelTok = await CalendarExportService.issueExportForReminder({
+        savedReelId: cancelReel.id,
+        senderId: senderCancelFb,
+        targetDate: new Date(dueCancel),
+        timeZone: 'UTC',
+      });
+      onWorkerSendHook = async () => {
+        await Repository.cancelReminderForSender(senderCancelFb);
+      };
+      await worker.checkDueReminders();
+      onWorkerSendHook = null;
+      const afterCancelFb = await Repository.getSavedItemById(cancelReel.id);
+      assert.strictEqual(afterCancelFb?.next_reminder_at, null);
+      assert.strictEqual(afterCancelFb?.reminder_delivery_status, 'idle');
+      assert.strictEqual(afterCancelFb?.last_reminded_at ?? null, null);
+      assert.deepStrictEqual(await CalendarExportService.resolveExport(cancelTok.token), {
+        ok: false,
+        reason: 'revoked',
+      });
+
+      // 3) Explicit reschedule interleaved during worker delivery blocks fallback and revokes export
+      const dueResched = new Date(Date.now() - 20_000).toISOString();
+      const reschedReel = await Repository.upsertSavedReel({
+        instagram_media_id: 'dm_rec_fb_resched',
+        reel_url: 'https://www.instagram.com/reel/RecFbResched/',
+        shortcode: 'RecFbResched',
+        creator_id: creator.id,
+        instagram_sender_id: senderRec,
+        watch_status: 'watch_later',
+        next_reminder_at: dueResched,
+        reminder_interval_seconds: 86400 * 3,
+      });
+      const reschedTok = await CalendarExportService.issueExportForReminder({
+        savedReelId: reschedReel.id,
+        senderId: senderRec,
+        targetDate: new Date(dueResched),
+        timeZone: 'UTC',
+      });
+      const newFutureIso = new Date(Date.now() + 5 * 86400 * 1000).toISOString();
+      onWorkerSendHook = async () => {
+        await Repository.updateReminderSchedule(reschedReel.id, newFutureIso, 5 * 86400);
+      };
+      await worker.checkDueReminders();
+      onWorkerSendHook = null;
+      const afterReschedFb = await Repository.getSavedItemById(reschedReel.id);
+      assert.strictEqual(afterReschedFb?.next_reminder_at, newFutureIso);
+      assert.strictEqual(afterReschedFb?.last_reminded_at ?? null, null);
+      assert.deepStrictEqual(await CalendarExportService.resolveExport(reschedTok.token), {
+        ok: false,
+        reason: 'revoked',
+      });
+
+      // 4) Non-watch_later transition during delivery verifies ReminderWorker passes expectedWatchStatus: 'watch_later'
+      // Note: every real Repository watch-status API (updateWatchStatus, markWatched, cancelReminderForSender)
+      // also clears next_reminder_at and reminder_claim_token, so we capture the options passed by
+      // ReminderWorker.checkDueReminders() to Repository.updateReminderSchedule while delegating to the real method.
+      const dueWs = new Date(Date.now() - 10_000).toISOString();
+      const wsReel = await Repository.upsertSavedReel({
+        instagram_media_id: 'dm_rec_fb_ws',
+        reel_url: 'https://www.instagram.com/reel/RecFbWs/',
+        shortcode: 'RecFbWs',
+        creator_id: creator.id,
+        instagram_sender_id: 'sender_rec_fb_ws',
+        watch_status: 'watch_later',
+        next_reminder_at: dueWs,
+        reminder_interval_seconds: 86400 * 3,
+      });
+      const wsTok = await CalendarExportService.issueExportForReminder({
+        savedReelId: wsReel.id,
+        senderId: 'sender_rec_fb_ws',
+        targetDate: new Date(dueWs),
+        timeZone: 'UTC',
+      });
+      const origUpdateSchedule = Repository.updateReminderSchedule;
+      let observedFallbackOptions:
+        Parameters<typeof Repository.updateReminderSchedule>[3] | undefined;
+      let observedFallbackResult: boolean | undefined;
+      Repository.updateReminderSchedule = async (id, nextAt, intervalSec, opts) => {
+        if (id === wsReel.id) {
+          observedFallbackOptions = opts;
+        }
+        const res = await origUpdateSchedule.call(Repository, id, nextAt, intervalSec, opts);
+        if (id === wsReel.id) {
+          observedFallbackResult = res;
+        }
+        return res;
+      };
+      try {
+        onWorkerSendHook = async () => {
+          await Repository.updateWatchStatus(wsReel.id, 'watched');
+        };
+        await worker.checkDueReminders();
+        onWorkerSendHook = null;
+      } finally {
+        Repository.updateReminderSchedule = origUpdateSchedule;
+      }
+      assert.strictEqual(
+        observedFallbackOptions?.expectedWatchStatus,
+        'watch_later',
+        'ReminderWorker fallback must supply expectedWatchStatus: watch_later',
+      );
+      assert.strictEqual(observedFallbackResult, false);
+      const afterWsFb = await Repository.getSavedItemById(wsReel.id);
+      assert.strictEqual(afterWsFb?.watch_status, 'watched');
+      assert.strictEqual(afterWsFb?.last_reminded_at ?? null, null);
+      assert.deepStrictEqual(await CalendarExportService.resolveExport(wsTok.token), {
+        ok: false,
+        reason: 'revoked',
+      });
+    } finally {
+      Repository.recordReminderSent = origRecordReminderSent;
+      (worker as any).metaBot.sendDirectMessageWithResult = origWorkerSend;
+      worker.stop();
     }
 
     // 11. Phase 4E: Conditional revocation must not revoke a newer >24h token
