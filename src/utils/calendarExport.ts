@@ -11,6 +11,35 @@ const ALLOWED_INSTAGRAM_HOSTS = new Set([
   'www.instagr.am',
 ]);
 const VALID_SHORTCODE_PATTERN = /^[A-Za-z0-9_-]{4,64}$/;
+export const CALENDAR_EXPORT_URL_PLACEHOLDER = '{{REELER_CALENDAR_EXPORT_URL}}';
+
+/**
+ * Redacts replayable calendar bearer URLs from text in strict O(n) linear time
+ * across arbitrary APP_URL path depths before durable checkpoint persistence.
+ */
+export function redactCalendarExportUrls(text: string): string {
+  const raw = String(text || '');
+  if (!raw.toLowerCase().includes('/calendar/reminder/')) return raw;
+  return raw.replace(/https?:\/\/\S+/gi, (match) => {
+    const markerIdx = match.toLowerCase().indexOf('/calendar/reminder/');
+    if (markerIdx === -1) return match;
+    // Require a valid scheme://host prefix before /calendar/reminder/ (not e.g. https:///calendar/reminder/...)
+    const schemeEnd = match.indexOf('://');
+    if (schemeEnd === -1 || markerIdx <= schemeEnd + 3) return match;
+    const afterMarker = match.slice(markerIdx + '/calendar/reminder/'.length);
+    const tokenMatch = afterMarker.match(/^[A-Za-z0-9_-]+/);
+    if (!tokenMatch) return match;
+    const trailing = afterMarker.slice(tokenMatch[0].length);
+    return `${CALENDAR_EXPORT_URL_PLACEHOLDER}${trailing}`;
+  });
+}
+
+/**
+ * Redacts replayable calendar bearer URLs across an array of DM strings.
+ */
+export function redactCalendarExportUrlsInMessages(messages: string[]): string[] {
+  return messages.map(redactCalendarExportUrls);
+}
 
 function pad2(value: number): string {
   return String(value).padStart(2, '0');

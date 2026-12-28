@@ -251,6 +251,34 @@ function parseRelativeUnit(rawUnitExpr: string): ParsedRelativeUnit | null {
  * - Natural: 'tomorrow', 'tomorrow at 5pm', 'tonight', 'friday at 6pm'
  * - Dates: '12 nov', 'nov 12 at 3pm', '15th november', '12/11', '2026-11-12'
  */
+const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+const CLAMPED_24H_MS = TWENTY_FOUR_HOURS_MS - 2 * 60 * 1000; // 23h 58m
+
+/**
+ * Clamps any final resolved duration in (23h 58m, 24h 00m] down to 23h 58m so 1-minute
+ * Cron Trigger jitter never pushes within-24h reminders past Meta's 24-hour DM window.
+ * Targets strictly greater than 24h remain untouched for Universal Calendar Export.
+ */
+function clampTwentyFourHourBoundary(
+  parsed: ParsedDuration | null,
+  now: Date,
+  safeZone: string,
+): ParsedDuration | null {
+  if (!parsed) return null;
+  if (parsed.ms > CLAMPED_24H_MS && parsed.ms <= TWENTY_FOUR_HOURS_MS) {
+    const targetDate = new Date(now.getTime() + CLAMPED_24H_MS);
+    const formattedTarget = formatTargetTime(targetDate, now, safeZone);
+    return {
+      ms: CLAMPED_24H_MS,
+      seconds: Math.round(CLAMPED_24H_MS / 1000),
+      label: parsed.label === parsed.formattedTarget ? formattedTarget : parsed.label,
+      targetDate,
+      formattedTarget,
+    };
+  }
+  return parsed;
+}
+
 export function parseDuration(
   rawText: string,
   now: Date = new Date(),
@@ -258,7 +286,10 @@ export function parseDuration(
 ): ParsedDuration | null {
   if (!rawText) return null;
   const safeZone = getEffectiveTimeZone(timeZone);
+  return clampTwentyFourHourBoundary(parseDurationRaw(rawText, now, safeZone), now, safeZone);
+}
 
+function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedDuration | null {
   const text = rawText
     .toLowerCase()
     .trim()
@@ -285,7 +316,6 @@ export function parseDuration(
 
     let targetDate: Date;
     let effectiveMs: number;
-    const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
     if (parsedUnit.calendarMonths !== undefined) {
       if (parsedUnit.calendarMonths > 1200) return null;
       const baseParts = getTimeInZone(baseDate, safeZone);
@@ -325,12 +355,6 @@ export function parseDuration(
       }
     }
 
-    // Clamp exact 24h reminders to 23h 58m regardless of whether explicit time was given
-    if (baseDate === now && effectiveMs === TWENTY_FOUR_HOURS_MS) {
-      effectiveMs = TWENTY_FOUR_HOURS_MS - 2 * 60 * 1000;
-      targetDate = new Date(now.getTime() + effectiveMs);
-    }
-
     return {
       ms: effectiveMs,
       seconds: Math.round(effectiveMs / 1000),
@@ -345,7 +369,7 @@ export function parseDuration(
     /^(\d+(?:\.\d*)?\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months|y|yr|yrs|year|years))\s+(?:from|after)\s+(.+)$/i,
   );
   if (compoundMatch && compoundMatch[2].trim() !== 'now') {
-    const anchor = parseDuration(compoundMatch[2].trim(), now, safeZone);
+    const anchor = parseDurationRaw(compoundMatch[2].trim(), now, safeZone);
     if (anchor?.targetDate) {
       const shifted = resolveRelativeTarget(compoundMatch[1], anchor.targetDate);
       if (shifted) {
@@ -354,6 +378,7 @@ export function parseDuration(
           label: shifted.formattedTarget,
         };
       }
+      return null;
     }
   }
 

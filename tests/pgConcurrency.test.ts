@@ -1499,7 +1499,7 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
 
     // 19. Migration 027: Concurrent replace_calendar_export_token across two PostgreSQL connections
     const calSender = `cal_pg_sender_${tag}`;
-    const calReelId = await runPsql(`
+    const calTargetRow = await runPsql(`
       INSERT INTO public.saved_reels (
         instagram_media_id, shortcode, reel_url, media_type, creator_id,
         taken_at, first_detected_at, save_order_rank, watch_status, instagram_sender_id,
@@ -1509,21 +1509,22 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
         now(), now(), 1, 'watch_later', '${calSender}',
         now() + interval '5 days', 432000
       )
-      RETURNING id;
+      RETURNING id || '|' || to_char(next_reminder_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"');
     `);
+    const [calReelId, calTargetIso] = calTargetRow.split('|');
     const sessTokA = new PsqlSession(TEST_DB_URL);
     try {
       await sessTokA.exec('BEGIN;');
       await sessTokA.exec(`
         SELECT public.replace_calendar_export_token(
           'cal_hash_a_${tag}', '${calReelId}'::uuid, '${calSender}',
-          now() + interval '5 days', 'UTC', 'uid_a_${tag}', now() + interval '30 days', true
+          '${calTargetIso}'::timestamptz, 'UTC', 'uid_a_${tag}', now() + interval '30 days', true
         );
       `);
       const tokBPromise = runPsql(`
         SELECT token_hash FROM public.replace_calendar_export_token(
           'cal_hash_b_${tag}', '${calReelId}'::uuid, '${calSender}',
-          now() + interval '5 days', 'UTC', 'uid_b_${tag}', now() + interval '30 days', true
+          '${calTargetIso}'::timestamptz, 'UTC', 'uid_b_${tag}', now() + interval '30 days', true
         );
       `);
       await waitForQueryLockWaiter(`cal_hash_b_${tag}`);
@@ -1547,13 +1548,41 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
         `cal_hash_b_${tag}`,
       );
 
-      // Failed replacement insert (FK violation) must not revoke existing valid token_b
+      // Stale schedule inside RPC must fail with CALENDAR_EXPORT_STALE_SCHEDULE and preserve existing active token
+      let staleScheduleCaught = false;
+      try {
+        await runPsql(`
+          SELECT public.replace_calendar_export_token(
+            'cal_hash_stale_${tag}', '${calReelId}'::uuid, '${calSender}',
+            now() + interval '9 days', 'UTC', 'uid_stale_${tag}', now() + interval '30 days', true
+          );
+        `);
+      } catch (err: any) {
+        staleScheduleCaught = /CALENDAR_EXPORT_STALE_SCHEDULE/.test(String(err?.message || ''));
+      }
+      assert.strictEqual(staleScheduleCaught, true, 'RPC must reject stale reminder_target_at inside transaction');
+
+      // Wrong sender inside RPC must fail with CALENDAR_EXPORT_UNAVAILABLE_OWNER
+      let wrongOwnerCaught = false;
+      try {
+        await runPsql(`
+          SELECT public.replace_calendar_export_token(
+            'cal_hash_owner_${tag}', '${calReelId}'::uuid, 'other_${calSender}',
+            '${calTargetIso}'::timestamptz, 'UTC', 'uid_owner_${tag}', now() + interval '30 days', true
+          );
+        `);
+      } catch (err: any) {
+        wrongOwnerCaught = /CALENDAR_EXPORT_UNAVAILABLE_OWNER/.test(String(err?.message || ''));
+      }
+      assert.strictEqual(wrongOwnerCaught, true, 'RPC must reject owner mismatch inside transaction');
+
+      // Failed replacement insert (missing reel) must not revoke existing valid token_b
       let calInsertFailed = false;
       try {
         await runPsql(`
           SELECT public.replace_calendar_export_token(
             'cal_hash_fail_${tag}', '99999999-9999-4999-8999-999999999999'::uuid, '${calSender}',
-            now() + interval '5 days', 'UTC', 'uid_fail_${tag}', now() + interval '30 days', true
+            '${calTargetIso}'::timestamptz, 'UTC', 'uid_fail_${tag}', now() + interval '30 days', true
           );
         `);
       } catch {
@@ -1570,7 +1599,51 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
         'Failed replacement must preserve existing active token',
       );
 
-      await runPsql(`SELECT public.delete_sender_data_atomic('${calSender}', NULL, NULL, false);`);
+      // Explicit ROLLBACK after replace_calendar_export_token executes INSERT+UPDATE must preserve cal_hash_b
+      await runPsql(`
+        BEGIN;
+        SELECT public.replace_calendar_export_token(
+          'cal_hash_rb_${tag}', '${calReelId}'::uuid, '${calSender}',
+          '${calTargetIso}'::timestamptz, 'UTC', 'uid_rb_${tag}', now() + interval '30 days', true
+        );
+        ROLLBACK;
+      `);
+      assert.strictEqual(
+        await runPsql(
+          `SELECT token_hash FROM public.calendar_export_tokens WHERE saved_reel_id = '${calReelId}'::uuid AND revoked_at IS NULL;`,
+        ),
+        `cal_hash_b_${tag}`,
+        'Rolled-back replacement must leave cal_hash_b active and cal_hash_rb absent',
+      );
+
+      // Concurrent delete_sender_data_atomic vs replace_calendar_export_token across two PG connections
+      const sessDelRace = new PsqlSession(TEST_DB_URL);
+      try {
+        await sessDelRace.exec('BEGIN;');
+        await sessDelRace.exec(
+          `SELECT public.delete_sender_data_atomic('${calSender}', NULL, NULL, false);`,
+        );
+        const replaceDuringDel = runPsql(`
+          SELECT token_hash FROM public.replace_calendar_export_token(
+            'cal_hash_delrace_${tag}', '${calReelId}'::uuid, '${calSender}',
+            '${calTargetIso}'::timestamptz, 'UTC', 'uid_delrace_${tag}', now() + interval '30 days', true
+          );
+        `)
+          .then(() => ({ ok: true as const, message: '' }))
+          .catch((err: Error) => ({ ok: false as const, message: err.message }));
+        await waitForQueryLockWaiter(`cal_hash_delrace_${tag}`);
+        await sessDelRace.exec('COMMIT;');
+        const raceRes = await replaceDuringDel;
+        assert.strictEqual(
+          raceRes.ok,
+          false,
+          'Concurrent replace_calendar_export_token after delete_sender_data_atomic commits must fail cleanly',
+        );
+        assert.match(raceRes.message, /CALENDAR_EXPORT_STALE_SCHEDULE/);
+      } finally {
+        await sessDelRace.close();
+      }
+
       assert.strictEqual(
         Number(
           await runPsql(
@@ -1578,7 +1651,7 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
           ),
         ),
         0,
-        'delete_sender_data_atomic must hard-delete calendar_export_tokens',
+        'delete_sender_data_atomic must hard-delete calendar_export_tokens with zero leaked rows',
       );
     } finally {
       await sessTokA.close();

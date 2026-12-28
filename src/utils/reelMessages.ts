@@ -739,7 +739,7 @@ export function format24HourWindowNotice(): string {
  * where a per-sender calendar export token cannot be safely bound.
  */
 export function formatSenderlessCalendarLimitationNotice(): string {
-  return `💡 Note: Calendar export links are only available for items shared directly in DMs. Say "hi" or type "queue" anytime to check your items!`;
+  return `💡 Note: Instagram limits automated DMs to 24 hours from your last chat, and calendar export links are only available for items shared directly in DMs. Say "hi" or type "queue" anytime to check your items!`;
 }
 
 /**
@@ -757,6 +757,7 @@ export function formatReminderSetMessage(
   isBeyond24Hours = false,
   calendarExportUrl?: string,
   beyond24hNoticeOverride?: string,
+  trailingTip = '',
 ): string {
   const creatorDisplay = formatCreatorDisplayLabel(reel.creator, { includeProfileUrl: false });
   const targetText = creatorDisplay || formatHumanReelLabel(reel, 40);
@@ -764,17 +765,23 @@ export function formatReminderSetMessage(
     ? `⏰ Reminder updated for: ${durationLabel} (${formattedTarget})!\nFor: ${targetText}`
     : `⏰ Reminder set for ${targetText}: ${durationLabel} (${formattedTarget})!`;
 
-  let msg = heading + `\n\nReply "watched" when done.`;
+  const msg = heading + `\n\nReply "watched" when done.`;
   if (isBeyond24Hours) {
     const calendarBlock = calendarExportUrl ? `\n\nAdd to Calendar: ${calendarExportUrl}` : '';
     const noticeBlock = `\n\n${beyond24hNoticeOverride || format24HourWindowNotice()}`;
-    if ((msg + calendarBlock + noticeBlock).length <= 940) {
-      msg += calendarBlock + noticeBlock;
-    } else if ((msg + calendarBlock).length <= 940) {
-      msg += calendarBlock;
+    if ((msg + calendarBlock + noticeBlock + trailingTip).length <= 940) {
+      return `${msg}${calendarBlock}${noticeBlock}${trailingTip}`;
     }
+    if ((msg + calendarBlock + trailingTip).length <= 940) {
+      return `${msg}${calendarBlock}${trailingTip}`;
+    }
+    if ((msg + calendarBlock).length <= 940) {
+      return `${msg}${calendarBlock}`;
+    }
+    return msg.length <= 940 ? msg : msg.slice(0, 940);
   }
-  return msg;
+  const withTip = `${msg}${trailingTip}`;
+  return withTip.length <= 940 ? withTip : msg.length <= 940 ? msg : msg.slice(0, 940);
 }
 
 /**

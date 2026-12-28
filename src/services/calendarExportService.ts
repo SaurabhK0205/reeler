@@ -4,10 +4,18 @@ import { isSameInstant } from '../utils/duration.ts';
 import { isPlaceholderCreator } from '../utils/reelMessages.ts';
 import { isValidTimeZone } from '../utils/timezone.ts';
 import {
+  CALENDAR_EXPORT_URL_PLACEHOLDER,
   generateGoogleCalendarUrl,
   generateIcsEvent,
+  redactCalendarExportUrls,
+  redactCalendarExportUrlsInMessages,
   resolveSafeCalendarDestinationUrl,
 } from '../utils/calendarExport.ts';
+export {
+  CALENDAR_EXPORT_URL_PLACEHOLDER,
+  redactCalendarExportUrls,
+  redactCalendarExportUrlsInMessages,
+};
 
 const reelIssueLocks = new Map<string, Promise<unknown>>();
 
@@ -35,10 +43,6 @@ const MIN_EXPORT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const POST_EVENT_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const OPAQUE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
 
-export const CALENDAR_EXPORT_URL_PLACEHOLDER = '{{REELER_CALENDAR_EXPORT_URL}}';
-
-const CALENDAR_EXPORT_URL_PATTERN = /https?:\/\/[^\s]+\/calendar\/reminder\/[A-Za-z0-9_-]+/gi;
-
 export class CalendarExportStaleScheduleError extends Error {
   constructor(message = 'Stale reminder schedule; skipping calendar export token issuance') {
     super(message);
@@ -59,20 +63,6 @@ export class CalendarExportUnavailableError extends Error {
     this.name = 'CalendarExportUnavailableError';
     this.reason = reason;
   }
-}
-
-/**
- * Redacts replayable calendar bearer URLs from text before durable checkpoint persistence.
- */
-export function redactCalendarExportUrls(text: string): string {
-  return String(text || '').replace(CALENDAR_EXPORT_URL_PATTERN, CALENDAR_EXPORT_URL_PLACEHOLDER);
-}
-
-/**
- * Redacts replayable calendar bearer URLs across an array of DM strings.
- */
-export function redactCalendarExportUrlsInMessages(messages: string[]): string[] {
-  return messages.map(redactCalendarExportUrls);
 }
 
 export type CalendarExportErrorReason = 'invalid' | 'expired' | 'revoked' | 'unavailable';
@@ -197,18 +187,32 @@ export class CalendarExportService {
 
       // Atomically insert replacement token and revoke prior tokens under a per-reel lock.
       // In-memory store also inserts before revoking so insertion failure never invalidates prior tokens.
-      await Repository.replaceCalendarExportToken(
-        {
-          token_hash: tokenHash,
-          saved_reel_id: cleanReelId,
-          instagram_sender_id: cleanSenderId,
-          reminder_target_at: targetIso,
-          timezone: safeZone,
-          event_uid: eventUid,
-          expires_at: expiresAt,
-        },
-        params.revokeExistingForReel !== false,
-      );
+      try {
+        await Repository.replaceCalendarExportToken(
+          {
+            token_hash: tokenHash,
+            saved_reel_id: cleanReelId,
+            instagram_sender_id: cleanSenderId,
+            reminder_target_at: targetIso,
+            timezone: safeZone,
+            event_uid: eventUid,
+            expires_at: expiresAt,
+          },
+          params.revokeExistingForReel !== false,
+        );
+      } catch (err: any) {
+        const msg = String(err?.message || '');
+        if (msg.includes('CALENDAR_EXPORT_STALE_SCHEDULE')) {
+          throw new CalendarExportStaleScheduleError();
+        }
+        if (msg.includes('CALENDAR_EXPORT_UNAVAILABLE_SENDERLESS')) {
+          throw new CalendarExportUnavailableError('senderless');
+        }
+        if (msg.includes('CALENDAR_EXPORT_UNAVAILABLE_OWNER')) {
+          throw new CalendarExportUnavailableError('owner_mismatch');
+        }
+        throw err;
+      }
 
       const exportUrl = `${resolvePublicBaseUrl()}/calendar/reminder/${encodeURIComponent(token)}`;
       return { token, exportUrl, expiresAt };
@@ -252,10 +256,20 @@ export class CalendarExportService {
     ) {
       return { ok: false, reason: 'unavailable' };
     }
+    const targetMs = Date.parse(record.reminder_target_at);
+    const deliveryStatus = reel.reminder_delivery_status || '';
+    const deliveryAttemptedAfterDue =
+      Number.isFinite(targetMs) &&
+      targetMs <= Date.now() &&
+      ((!reel.next_reminder_at &&
+        ['delivered', 'window_blocked', 'failed', 'ambiguous'].includes(deliveryStatus)) ||
+        deliveryStatus === 'retry_scheduled');
+
     if (
       reel.watch_status !== 'watch_later' ||
-      !reel.next_reminder_at ||
-      !isSameInstant(reel.next_reminder_at, record.reminder_target_at)
+      (!deliveryAttemptedAfterDue &&
+        (!reel.next_reminder_at ||
+          !isSameInstant(reel.next_reminder_at, record.reminder_target_at)))
     ) {
       return { ok: false, reason: 'revoked' };
     }

@@ -19,7 +19,12 @@ import {
   CalendarExportUnavailableError,
   hashCalendarExportToken,
   isValidCalendarExportTokenFormat,
+  redactCalendarExportUrls,
 } from '../src/services/calendarExportService.ts';
+import {
+  formatReminderSetMessage,
+  formatSenderlessCalendarLimitationNotice,
+} from '../src/utils/reelMessages.ts';
 import { Repository } from '../src/db/repository.ts';
 import { MetaInstagramBotService } from '../src/services/metaInstagramBotService.ts';
 import { createApp } from '../src/server.ts';
@@ -691,21 +696,19 @@ test('Finding B: token revocation and replacement insertion failures preserve pr
     const senderReels = await Repository.getReels({ instagramSenderId: senderId, limit: 10 });
     assert.strictEqual(senderReels.reels.length, 1, 'Retries must never duplicate the saved reel');
 
-    // 3. Token revocation failure after successful insert must still return the newly created working token
+    // 3. Token revocation failure after insert must atomically roll back new token and preserve prior state
     Repository.revokeCalendarExportTokensForReel = async () => {
       throw new Error('simulated revoke failure');
     };
     const newTarget = new Date(Date.now() + 10 * 86400 * 1000);
     await Repository.updateReminderSchedule(reel.id, newTarget.toISOString(), 10 * 86400);
-    const issuedWithRevokeErr = await CalendarExportService.issueExportForReminder({
-      savedReelId: reel.id,
-      senderId,
-      targetDate: newTarget,
-      timeZone: 'UTC',
-    });
-    assert.strictEqual(
-      (await CalendarExportService.resolveExport(issuedWithRevokeErr.token)).ok,
-      true,
+    await assert.rejects(() =>
+      CalendarExportService.issueExportForReminder({
+        savedReelId: reel.id,
+        senderId,
+        targetDate: newTarget,
+        timeZone: 'UTC',
+      }),
     );
   } finally {
     Repository.createCalendarExportToken = origCreate;
@@ -799,9 +802,9 @@ test('Finding C: senderless Watch Later items reject token issuance and admin re
       'Must not issue unusable calendar URL for senderless reel',
     );
     assert.ok(
-      sentDms[0].includes(
-        'Calendar export links are only available for items shared directly in DMs',
-      ),
+      sentDms[0]
+        .toLowerCase()
+        .includes('calendar export links are only available for items shared directly in dms'),
       'Must clearly explain the senderless calendar export limitation',
     );
   } finally {
@@ -1023,6 +1026,627 @@ test('Adversarial Review B: stale, deleted, rescheduled, and malformed checkpoin
     );
     await bot.dispatchWebhookMessage(senderB, opExpired, 'reschedule 4 days');
     assert.strictEqual(sentDms.length, 0);
+  } finally {
+    bot.clearTimersForTesting();
+    if (origToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = origToken;
+    else delete process.env.META_PAGE_ACCESS_TOKEN;
+    if (origAppUrl !== undefined) process.env.APP_URL = origAppUrl;
+    else delete process.env.APP_URL;
+    await Repository.resetMemoryStoreForTests();
+  }
+});
+
+test('CodeQL linear-time URL redaction handles adversarial inputs without backtracking', () => {
+  const adversarialPrefix = 'http://'.repeat(5000) + 'not-calendar';
+  const start = Date.now();
+  const redactedAdv = redactCalendarExportUrls(adversarialPrefix);
+  const elapsedMs = Date.now() - start;
+  assert.strictEqual(redactedAdv, adversarialPrefix);
+  assert.ok(elapsedMs < 200, `Expected linear-time redaction (<200ms), took ${elapsedMs}ms`);
+
+  const validUrl = 'https://reeler.er-reeler.workers.dev/calendar/reminder/' + 'A'.repeat(43);
+  const mixed = `prefix http://foo http://bar ${validUrl} suffix`;
+  assert.strictEqual(
+    redactCalendarExportUrls(mixed),
+    `prefix http://foo http://bar ${CALENDAR_EXPORT_URL_PLACEHOLDER} suffix`,
+  );
+});
+
+test('Major PRRT_kwDOVm_E4s7JdbBb: ambiguous date on a new share preserves item B and never mutates existing item A', async () => {
+  await Repository.resetMemoryStoreForTests();
+  const origToken = process.env.META_PAGE_ACCESS_TOKEN;
+  const origAppUrl = process.env.APP_URL;
+  process.env.META_PAGE_ACCESS_TOKEN = 'test-cal-bot-token';
+  process.env.APP_URL = 'https://reeler.er-reeler.workers.dev';
+
+  const bot = new MetaInstagramBotService();
+  const sentDms: string[] = [];
+  (bot as any).sendDirectMessageWithResult = async (_recipientId: string, text: string) => {
+    if (text) sentDms.push(text);
+    return { delivered: true, ambiguous: false, retryable: false, errorCategory: 'none' };
+  };
+
+  try {
+    const senderId = 'sender_ambig_share_b';
+    const creator = await Repository.upsertCreator({
+      instagram_user_id: 'creator_ambig_share',
+      username: 'ambigshare',
+    });
+    const itemATarget = new Date('2027-03-01T10:00:00.000Z').toISOString();
+    const itemA = await Repository.upsertSavedReel({
+      instagram_media_id: 'dm_ambig_item_a',
+      reel_url: 'https://www.instagram.com/reel/AmbigItemA/',
+      shortcode: 'AmbigItemA',
+      creator_id: creator.id,
+      instagram_sender_id: senderId,
+      watch_status: 'watch_later',
+      next_reminder_at: itemATarget,
+      reminder_interval_seconds: 864000,
+    });
+
+    // Share new item B with ambiguous numeric date
+    await bot.dispatchWebhookMessage(
+      senderId,
+      'mid_ambig_share_b',
+      'https://www.instagram.com/reel/AmbigItemB/ 12/01/2027',
+    );
+    assert.strictEqual(sentDms.length, 1);
+    assert.ok(sentDms[0].includes('12/01/2027'));
+
+    const itemB = await Repository.getSavedItemByShortcode('AmbigItemB', senderId);
+    assert.ok(itemB, 'New item B must be saved even when date is ambiguous');
+    assert.strictEqual(itemB.watch_status, 'watch_later');
+
+    // Clarify with unambiguous ISO date -> must schedule item B and leave item A untouched
+    await bot.dispatchWebhookMessage(senderId, 'mid_ambig_clarify_b', '2027-01-12');
+    const itemAAfter = await Repository.getSavedItemById(itemA.id);
+    const itemBAfter = await Repository.getSavedItemById(itemB.id);
+    assert.strictEqual(
+      itemAAfter?.next_reminder_at,
+      itemATarget,
+      'Existing item A must NOT be mutated by clarification for item B',
+    );
+    assert.ok(
+      itemBAfter?.next_reminder_at?.startsWith('2027-01-12'),
+      'Clarified date must schedule item B',
+    );
+  } finally {
+    bot.clearTimersForTesting();
+    if (origToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = origToken;
+    else delete process.env.META_PAGE_ACCESS_TOKEN;
+    if (origAppUrl !== undefined) process.env.APP_URL = origAppUrl;
+    else delete process.env.APP_URL;
+    await Repository.resetMemoryStoreForTests();
+  }
+});
+
+test('Minors B, D, E, G: post-delivery resolution, expired token cleanup, 940-char DM cap with tzTip, and senderless notice', async () => {
+  await Repository.resetMemoryStoreForTests();
+  const senderId = 'sender_minors_bdeg';
+  const creator = await Repository.upsertCreator({
+    instagram_user_id: 'creator_minors_bdeg',
+    username: 'minorcreator_' + 'x'.repeat(18),
+  });
+  const pastDue = new Date(Date.now() - 60_000);
+  const reel = await Repository.upsertSavedReel({
+    instagram_media_id: 'dm_minors_1',
+    reel_url: 'https://www.instagram.com/reel/MinorTest1/',
+    shortcode: 'MinorTest1',
+    creator_id: creator.id,
+    instagram_sender_id: senderId,
+    watch_status: 'watch_later',
+    next_reminder_at: pastDue.toISOString(),
+    reminder_interval_seconds: 86400 * 3,
+  });
+  const issued = await CalendarExportService.issueExportForReminder({
+    savedReelId: reel.id,
+    senderId,
+    targetDate: pastDue,
+    timeZone: 'UTC',
+  });
+
+  // Minor B: delivered reminder (next_reminder_at cleared with status 'delivered') remains resolvable
+  await Repository.recordReminderSent(reel.id, null);
+  assert.strictEqual((await CalendarExportService.resolveExport(issued.token)).ok, true);
+
+  // Minor D: cleanupProcessedWebhookEvents purges >7d expired tokens while retaining <7d expired tokens
+  const oldExpiredTok = 'D'.repeat(43);
+  const recentExpiredTok = 'E'.repeat(43);
+  await Repository.createCalendarExportToken({
+    token_hash: hashCalendarExportToken(oldExpiredTok),
+    saved_reel_id: reel.id,
+    instagram_sender_id: senderId,
+    reminder_target_at: pastDue.toISOString(),
+    timezone: 'UTC',
+    event_uid: 'old-exp@reeler.er-reeler.workers.dev',
+    expires_at: new Date(Date.now() - 8 * 86400 * 1000).toISOString(),
+  });
+  await Repository.createCalendarExportToken({
+    token_hash: hashCalendarExportToken(recentExpiredTok),
+    saved_reel_id: reel.id,
+    instagram_sender_id: senderId,
+    reminder_target_at: pastDue.toISOString(),
+    timezone: 'UTC',
+    event_uid: 'recent-exp@reeler.er-reeler.workers.dev',
+    expires_at: new Date(Date.now() - 2 * 86400 * 1000).toISOString(),
+  });
+  await Repository.cleanupProcessedWebhookEvents();
+  assert.strictEqual(
+    await Repository.getCalendarExportTokenByHash(hashCalendarExportToken(oldExpiredTok)),
+    null,
+  );
+  assert.ok(
+    await Repository.getCalendarExportTokenByHash(hashCalendarExportToken(recentExpiredTok)),
+  );
+
+  // Minor E: formatReminderSetMessage enforces <=940 chars with trailingTip and keeps calendar link
+  const longTzTip = `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`;
+  const longCalendarUrl = `https://reeler.er-reeler.workers.dev/calendar/reminder/${'F'.repeat(43)}`;
+  const formattedMsg = formatReminderSetMessage(
+    reel,
+    '3 months',
+    'Mon, Mar 29, 2027, 10:00 AM UTC',
+    true,
+    true,
+    longCalendarUrl,
+    undefined,
+    longTzTip,
+  );
+  assert.ok(formattedMsg.length <= 940, `Expected <=940 chars, got ${formattedMsg.length}`);
+  assert.ok(formattedMsg.includes(longCalendarUrl));
+
+  // Minor G: senderless notice preserves 24h DM restriction warning
+  const senderlessNotice = formatSenderlessCalendarLimitationNotice();
+  assert.ok(senderlessNotice.includes('24 hours'));
+  assert.ok(senderlessNotice.includes('shared directly in DMs'));
+});
+
+test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share date, 940-char replay/fallback, delivery states + HTTP 410, cancel idle, InMemoryStore parity', async () => {
+  await Repository.resetMemoryStoreForTests();
+  const origToken = process.env.META_PAGE_ACCESS_TOKEN;
+  const origAppUrl = process.env.APP_URL;
+  process.env.META_PAGE_ACCESS_TOKEN = 'test-cal-bot-token';
+  process.env.APP_URL = 'https://reeler.er-reeler.workers.dev';
+
+  // 1. Finding 7: Path-prefixed URL redaction stays linear-time
+  const pathPrefixedUrl = 'https://example.com/reeler/sub/calendar/reminder/' + 'G'.repeat(43);
+  assert.strictEqual(
+    redactCalendarExportUrls(`Open ${pathPrefixedUrl} now`),
+    `Open ${CALENDAR_EXPORT_URL_PLACEHOLDER} now`,
+  );
+
+  // 2. Finding 4: formatReminderSetMessage fallback enforces <=940 chars even when all branches exceed 940
+  const hugeCreator = {
+    id: 'c_huge',
+    instagram_user_id: 'ig_huge',
+    username: 'u'.repeat(30),
+    display_name: 'D'.repeat(200),
+    profile_picture_url: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+  const hugeReel = {
+    caption: 'C'.repeat(400),
+    creator: hugeCreator,
+    media_type: 'reel' as const,
+    reel_url: 'https://www.instagram.com/reel/Huge1/',
+    is_saved_on_instagram: false,
+  };
+  const fallbackMsg = formatReminderSetMessage(
+    hugeReel,
+    '2 months',
+    'Mon, Mar 29, 2027, 10:00 AM UTC',
+    true,
+    true,
+    'https://reeler.er-reeler.workers.dev/calendar/reminder/' + 'H'.repeat(800),
+    undefined,
+    `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`,
+  );
+  assert.ok(
+    fallbackMsg.length <= 940,
+    `Expected <=940 chars on fallback, got ${fallbackMsg.length}`,
+  );
+
+  const bot = new MetaInstagramBotService();
+  const sentDms: string[] = [];
+  (bot as any).sendDirectMessageWithResult = async (_recipientId: string, text: string) => {
+    if (text) sentDms.push(text);
+    return { delivered: true, ambiguous: false, retryable: false, errorCategory: 'none' };
+  };
+
+  try {
+    // 3. Finding 3: applyCalendarUrlToPlaceholder & applySenderlessNoticeToPlaceholder <=940 chars
+    const longBase = '⏰ Reminder set! ' + 'A'.repeat(815);
+    const tipSuffix = `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`;
+    const placeholderMsg = `${longBase}\n\nAdd to Calendar: ${CALENDAR_EXPORT_URL_PLACEHOLDER}${tipSuffix}`;
+    const replayedCal = (bot as any).applyCalendarUrlToPlaceholder(
+      placeholderMsg,
+      'https://reeler.er-reeler.workers.dev/calendar/reminder/' + 'J'.repeat(43),
+    );
+    assert.ok(replayedCal.length <= 940, `Replayed DM exceeded 940: ${replayedCal.length}`);
+    assert.ok(replayedCal.includes('/calendar/reminder/'));
+
+    const replayedSenderless = (bot as any).applySenderlessNoticeToPlaceholder(placeholderMsg);
+    assert.ok(
+      replayedSenderless.length <= 940,
+      `Senderless replay exceeded 940: ${replayedSenderless.length}`,
+    );
+    assert.ok(replayedSenderless.includes('shared directly in DMs'));
+
+    // 4. Finding 2 & 6: Retry restores pinnedAmbiguousShareDate & recentDurationHints does not override it
+    const senderAmbig = 'sender_ambig_retry_2';
+    const creator = await Repository.upsertCreator({
+      instagram_user_id: 'creator_ambig_retry_2',
+      username: 'ambigretry',
+    });
+    const reelA = await Repository.upsertSavedReel({
+      instagram_media_id: 'dm_ambig_r_a',
+      reel_url: 'https://www.instagram.com/reel/AmbigRA/',
+      shortcode: 'AmbigRA',
+      creator_id: creator.id,
+      instagram_sender_id: senderAmbig,
+      watch_status: 'watch_later',
+      next_reminder_at: new Date('2027-04-01T10:00:00.000Z').toISOString(),
+      reminder_interval_seconds: 864000,
+    });
+    (bot as any).recordRecentDurationHint(senderAmbig, {
+      ms: 7200_000,
+      seconds: 7200,
+      label: '2h',
+      targetDate: new Date(Date.now() + 7200_000),
+      formattedTarget: 'in 2h',
+    });
+    const origUpsert = Repository.upsertSavedReel;
+    let failFirstUpsert = true;
+    Repository.upsertSavedReel = async (...args: Parameters<typeof Repository.upsertSavedReel>) => {
+      if (failFirstUpsert) {
+        failFirstUpsert = false;
+        throw new Error('transient upsert error');
+      }
+      return origUpsert.apply(Repository, args);
+    };
+    const retryDelivery: any = {
+      stateMutated: false,
+      anyDeliveryFailed: false,
+      unsentMessages: [],
+      retryState: {},
+    };
+    await assert.rejects(() =>
+      (bot as any).processIncomingText(
+        senderAmbig,
+        'https://www.instagram.com/reel/AmbigRB/ 12/01/2027',
+        undefined,
+        undefined,
+        retryDelivery,
+      ),
+    );
+    Repository.upsertSavedReel = origUpsert;
+    await (bot as any).processIncomingText(
+      senderAmbig,
+      'https://www.instagram.com/reel/AmbigRB/ 12/01/2027',
+      undefined,
+      undefined,
+      retryDelivery,
+    );
+    assert.strictEqual(sentDms.length, 1);
+    assert.ok(sentDms[0].includes('12/01/2027'));
+    assert.strictEqual(
+      (await Repository.getSavedItemById(reelA.id))?.next_reminder_at,
+      '2027-04-01T10:00:00.000Z',
+    );
+
+    // 5. Finding 8, 9, & HTTP 410 tests across window_blocked, failed, ambiguous, retry_scheduled, cancel
+    const senderStates = 'sender_delivery_states';
+    const duePast = new Date(Date.now() - 120_000);
+    const stateReel = await Repository.upsertSavedReel({
+      instagram_media_id: 'dm_states_1',
+      reel_url: 'https://www.instagram.com/reel/StatesReel1/',
+      shortcode: 'StatesReel1',
+      creator_id: creator.id,
+      instagram_sender_id: senderStates,
+      watch_status: 'watch_later',
+      next_reminder_at: duePast.toISOString(),
+      reminder_interval_seconds: 86400 * 3,
+    });
+    const issuedStateTok = await CalendarExportService.issueExportForReminder({
+      savedReelId: stateReel.id,
+      senderId: senderStates,
+      targetDate: duePast,
+      timeZone: 'UTC',
+    });
+
+    for (const outcomeStatus of ['window_blocked', 'failed', 'ambiguous'] as const) {
+      await Repository.updateReminderSchedule(stateReel.id, duePast.toISOString(), 86400 * 3);
+      await Repository.recordReminderDeliveryOutcome(stateReel.id, 'tok', {
+        status: outcomeStatus,
+        expectedNextReminderAt: duePast.toISOString(),
+      });
+      assert.strictEqual(
+        (await CalendarExportService.resolveExport(issuedStateTok.token)).ok,
+        true,
+        `Status ${outcomeStatus} should remain resolvable during post-event grace`,
+      );
+    }
+
+    await Repository.updateReminderSchedule(stateReel.id, duePast.toISOString(), 86400 * 3);
+    await Repository.recordReminderDeliveryOutcome(stateReel.id, 'tok', {
+      status: 'retry_scheduled',
+      nextRetryAt: new Date(Date.now() + 120_000).toISOString(),
+      expectedNextReminderAt: duePast.toISOString(),
+    });
+    assert.strictEqual(
+      (await CalendarExportService.resolveExport(issuedStateTok.token)).ok,
+      true,
+      'retry_scheduled should remain resolvable during post-event grace',
+    );
+
+    // Cancel resets reminder_delivery_status = 'idle' and revokes export resolution -> HTTP 410
+    await Repository.cancelReminderForSender(senderStates, { targetReelId: stateReel.id });
+    const afterCancel = await Repository.getSavedItemById(stateReel.id);
+    assert.strictEqual(afterCancel?.reminder_delivery_status, 'idle');
+    assert.deepStrictEqual(await CalendarExportService.resolveExport(issuedStateTok.token), {
+      ok: false,
+      reason: 'revoked',
+    });
+
+    const app = createApp();
+    const server = app.listen(0);
+    const port = (server.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const revokedHttp = await httpGet(baseUrl, `/calendar/reminder/${issuedStateTok.token}`);
+      assert.strictEqual(revokedHttp.status, 410);
+      const expiredTok = 'K'.repeat(43);
+      await Repository.createCalendarExportToken({
+        token_hash: hashCalendarExportToken(expiredTok),
+        saved_reel_id: stateReel.id,
+        instagram_sender_id: senderStates,
+        reminder_target_at: duePast.toISOString(),
+        timezone: 'UTC',
+        event_uid: 'http410-exp@reeler.er-reeler.workers.dev',
+        expires_at: new Date(Date.now() - 5000).toISOString(),
+      });
+      const expiredHttp = await httpGet(baseUrl, `/calendar/reminder/${expiredTok}`);
+      assert.strictEqual(expiredHttp.status, 410);
+    } finally {
+      server.close();
+    }
+
+    // 6. Finding 10: InMemoryStore.replaceCalendarExportToken rolls back on revoke failure and blocks tombstones
+    const senderMem = 'sender_mem_rollback';
+    const memTarget = new Date(Date.now() + 5 * 86400 * 1000);
+    const memReel = await Repository.upsertSavedReel({
+      instagram_media_id: 'dm_mem_rb_1',
+      reel_url: 'https://www.instagram.com/reel/MemRb1/',
+      shortcode: 'MemRb1',
+      creator_id: creator.id,
+      instagram_sender_id: senderMem,
+      watch_status: 'watch_later',
+      next_reminder_at: memTarget.toISOString(),
+      reminder_interval_seconds: 5 * 86400,
+    });
+    const memTok1 = await CalendarExportService.issueExportForReminder({
+      savedReelId: memReel.id,
+      senderId: senderMem,
+      targetDate: memTarget,
+      timeZone: 'UTC',
+    });
+    const origRevoke = Repository.revokeCalendarExportTokensForReel;
+    Repository.revokeCalendarExportTokensForReel = async () => {
+      throw new Error('simulated revoke error');
+    };
+    await assert.rejects(() =>
+      Repository.replaceCalendarExportToken({
+        token_hash: hashCalendarExportToken('L'.repeat(43)),
+        saved_reel_id: memReel.id,
+        instagram_sender_id: senderMem,
+        reminder_target_at: memTarget.toISOString(),
+        timezone: 'UTC',
+        event_uid: 'mem-rb@reeler.er-reeler.workers.dev',
+        expires_at: new Date(Date.now() + 30 * 86400 * 1000).toISOString(),
+      }),
+    );
+    Repository.revokeCalendarExportTokensForReel = origRevoke;
+    assert.strictEqual(
+      await Repository.getCalendarExportTokenByHash(hashCalendarExportToken('L'.repeat(43))),
+      null,
+      'Failed replaceCalendarExportToken must roll back newly inserted token in memory',
+    );
+    assert.strictEqual(
+      (await CalendarExportService.resolveExport(memTok1.token)).ok,
+      true,
+      'Failed replaceCalendarExportToken must preserve prior active token in memory',
+    );
+
+    // 7. Area 1 (5 & 10 path segments, malformed URLs) + Repository.saveWebhookOperationPendingReplies
+    for (const segments of [0, 1, 4, 5, 10]) {
+      const prefix =
+        segments === 0 ? '' : '/' + Array.from({ length: segments }, (_, i) => `s${i}`).join('/');
+      const url = `https://example.com${prefix}/calendar/reminder/${'M'.repeat(43)}`;
+      assert.strictEqual(
+        redactCalendarExportUrls(`Link: ${url}`),
+        `Link: ${CALENDAR_EXPORT_URL_PLACEHOLDER}`,
+      );
+      const opSeg = `mid_seg_${segments}`;
+      await Repository.saveWebhookOperationPendingReplies(opSeg, senderMem, {
+        recipientId: senderMem,
+        messages: [`Add to Calendar: ${url}`],
+      });
+      const ckptSeg = await Repository.getWebhookOperationCheckpoint(opSeg);
+      assert.ok(!JSON.stringify(ckptSeg?.pending_replies).includes('M'.repeat(43)));
+      assert.ok(JSON.stringify(ckptSeg?.pending_replies).includes(CALENDAR_EXPORT_URL_PLACEHOLDER));
+    }
+    assert.strictEqual(
+      redactCalendarExportUrls('https:///calendar/reminder/' + 'N'.repeat(43)),
+      'https:///calendar/reminder/' + 'N'.repeat(43),
+    );
+    assert.strictEqual(
+      redactCalendarExportUrls('https://example.com/calendar/reminder/'),
+      'https://example.com/calendar/reminder/',
+    );
+
+    // 8. Area 2: Retry of ordinary share with no pinned duration must NOT steal a newer recentDurationHint
+    const retryNoDurDelivery: any = {
+      stateMutated: false,
+      anyDeliveryFailed: false,
+      unsentMessages: [],
+      retryState: { pinnedShareDuration: null, pinnedAmbiguousShareDate: null },
+    };
+    const senderRetryNoDur = 'sender_retry_nodur';
+    (bot as any).recordRecentDurationHint(senderRetryNoDur, {
+      ms: 7200_000,
+      seconds: 7200,
+      label: '2h',
+      targetDate: new Date(Date.now() + 7200_000),
+      formattedTarget: 'in 2h',
+    });
+    await (bot as any).processIncomingText(
+      senderRetryNoDur,
+      'https://www.instagram.com/reel/NoDurRetry1/',
+      undefined,
+      undefined,
+      retryNoDurDelivery,
+    );
+    const savedNoDur = await Repository.getSavedItemByShortcode('NoDurRetry1', senderRetryNoDur);
+    assert.strictEqual(
+      savedNoDur?.next_reminder_at,
+      null,
+      'Retry without pinned duration must not steal hint',
+    );
+    assert.ok(
+      (bot as any).takeRecentDurationHint(senderRetryNoDur),
+      'Hint must remain available for next share',
+    );
+
+    // 9. Area 3 / Section 1: Scenarios A-D for InMemoryStore.replaceCalendarExportToken
+    // Scenario B: Duplicate token_hash PK rejection
+    await assert.rejects(
+      () =>
+        Repository.replaceCalendarExportToken({
+          token_hash: hashCalendarExportToken(memTok1.token),
+          saved_reel_id: memReel.id,
+          instagram_sender_id: senderMem,
+          reminder_target_at: memTarget.toISOString(),
+          timezone: 'UTC',
+          event_uid: 'dup-pk@reeler.er-reeler.workers.dev',
+          expires_at: new Date(Date.now() + 30 * 86400 * 1000).toISOString(),
+        }),
+      /calendar_export_tokens_pkey/,
+    );
+    assert.strictEqual((await CalendarExportService.resolveExport(memTok1.token)).ok, true);
+
+    // Scenario A: Complete pre-operation snapshot vs revocation failure rollback (including unrelated reel/token)
+    const unrelatedSender = 'sender_unrelated_snap';
+    const unrelatedReel = await Repository.upsertSavedReel({
+      instagram_media_id: 'dm_unrel_snap',
+      reel_url: 'https://www.instagram.com/reel/UnrelSnap1/',
+      shortcode: 'UnrelSnap1',
+      creator_id: creator.id,
+      instagram_sender_id: unrelatedSender,
+      watch_status: 'watch_later',
+      next_reminder_at: memTarget.toISOString(),
+      reminder_interval_seconds: 5 * 86400,
+    });
+    const unrelatedTok = await CalendarExportService.issueExportForReminder({
+      savedReelId: unrelatedReel.id,
+      senderId: unrelatedSender,
+      targetDate: memTarget,
+      timeZone: 'UTC',
+    });
+    const snapMemTokBefore = await Repository.getCalendarExportTokenByHash(
+      hashCalendarExportToken(memTok1.token),
+    );
+    const snapUnrelTokBefore = await Repository.getCalendarExportTokenByHash(
+      hashCalendarExportToken(unrelatedTok.token),
+    );
+    const snapReelBefore = await Repository.getSavedItemById(memReel.id);
+
+    const origRevokeSnap = Repository.revokeCalendarExportTokensForReel;
+    Repository.revokeCalendarExportTokensForReel = async () => {
+      throw new Error('simulated revoke failure after insert');
+    };
+    const newHashSnap = hashCalendarExportToken('P'.repeat(43));
+    await assert.rejects(() =>
+      Repository.replaceCalendarExportToken({
+        token_hash: newHashSnap,
+        saved_reel_id: memReel.id,
+        instagram_sender_id: senderMem,
+        reminder_target_at: memTarget.toISOString(),
+        timezone: 'UTC',
+        event_uid: 'snap-rb@reeler.er-reeler.workers.dev',
+        expires_at: new Date(Date.now() + 30 * 86400 * 1000).toISOString(),
+      }),
+    );
+    Repository.revokeCalendarExportTokensForReel = origRevokeSnap;
+
+    assert.strictEqual(await Repository.getCalendarExportTokenByHash(newHashSnap), null);
+    assert.deepStrictEqual(
+      await Repository.getCalendarExportTokenByHash(hashCalendarExportToken(memTok1.token)),
+      snapMemTokBefore,
+    );
+    assert.deepStrictEqual(
+      await Repository.getCalendarExportTokenByHash(hashCalendarExportToken(unrelatedTok.token)),
+      snapUnrelTokBefore,
+    );
+    assert.deepStrictEqual(await Repository.getSavedItemById(memReel.id), snapReelBefore);
+
+    // Scenario C: Tombstone rejection before any token mutation
+    (Repository as any).memoryStoreRefForTests?.() ?? null;
+    await Repository.deleteUserDataForSender(unrelatedSender);
+    await assert.rejects(
+      () =>
+        Repository.replaceCalendarExportToken({
+          token_hash: hashCalendarExportToken('Q'.repeat(43)),
+          saved_reel_id: memReel.id,
+          instagram_sender_id: unrelatedSender,
+          reminder_target_at: memTarget.toISOString(),
+          timezone: 'UTC',
+          event_uid: 'tomb-rej@reeler.er-reeler.workers.dev',
+          expires_at: new Date(Date.now() + 30 * 86400 * 1000).toISOString(),
+        }),
+      /CALENDAR_EXPORT_STALE_SCHEDULE/,
+    );
+    assert.strictEqual(
+      await Repository.getCalendarExportTokenByHash(hashCalendarExportToken('Q'.repeat(43))),
+      null,
+    );
+
+    // Scenario D: Overlapping in-memory replacements with controlled promise barrier leave exactly 1 active token
+    let releaseBarrier!: () => void;
+    const barrierPromise = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    const origCreateConc = Repository.createCalendarExportToken;
+    let firstCreateEntered = false;
+    Repository.createCalendarExportToken = async (input) => {
+      if (!firstCreateEntered) {
+        firstCreateEntered = true;
+        await barrierPromise;
+      }
+      return origCreateConc.call(Repository, input);
+    };
+    const p1 = CalendarExportService.issueExportForReminder({
+      savedReelId: memReel.id,
+      senderId: senderMem,
+      targetDate: memTarget,
+      timeZone: 'UTC',
+    });
+    const p2 = CalendarExportService.issueExportForReminder({
+      savedReelId: memReel.id,
+      senderId: senderMem,
+      targetDate: memTarget,
+      timeZone: 'UTC',
+    });
+    releaseBarrier();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    Repository.createCalendarExportToken = origCreateConc;
+    const res1 = await CalendarExportService.resolveExport(r1.token);
+    const res2 = await CalendarExportService.resolveExport(r2.token);
+    assert.strictEqual([res1.ok, res2.ok].filter(Boolean).length, 1);
+    assert.deepStrictEqual(await CalendarExportService.resolveExport(memTok1.token), {
+      ok: false,
+      reason: 'revoked',
+    });
   } finally {
     bot.clearTimersForTesting();
     if (origToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = origToken;

@@ -18,6 +18,7 @@ import type {
 } from '../types.ts';
 import { classifySavedMediaType } from '../utils/mediaType.ts';
 import { isPlaceholderCreator } from '../utils/reelMessages.ts';
+import { redactCalendarExportUrlsInMessages } from '../utils/calendarExport.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { resolveTimeZone } from '../utils/timezone.ts';
 import { getSupabase, isSupabaseConfigured } from './client.ts';
@@ -3551,6 +3552,7 @@ export class Repository {
       }
       stored.next_reminder_at = null;
       stored.awaiting_reminder_choice_until = null;
+      stored.reminder_delivery_status = 'idle';
       stored.updated_at = now;
       return { updatedReel: { ...stored, creator: memoryStore.creators.get(stored.creator_id) } };
     }
@@ -3614,6 +3616,7 @@ export class Repository {
       .update({
         next_reminder_at: null,
         awaiting_reminder_choice_until: null,
+        reminder_delivery_status: 'idle',
         updated_at: now,
       })
       .eq('id', target.id)
@@ -3676,6 +3679,7 @@ export class Repository {
           .update({
             next_reminder_at: null,
             awaiting_reminder_choice_until: null,
+            reminder_delivery_status: 'idle',
             updated_at: now,
           })
           .eq('id', target.id)
@@ -6750,6 +6754,12 @@ export class Repository {
           memoryStore.webhookOperationCheckpoints.delete(opId);
         }
       }
+      const calRetentionCutoffIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+      for (const [tokHash, tok] of memoryStore.calendarExportTokens.entries()) {
+        if (tok.expires_at < calRetentionCutoffIso) {
+          memoryStore.calendarExportTokens.delete(tokHash);
+        }
+      }
       return deleted;
     }
 
@@ -6766,8 +6776,10 @@ export class Repository {
     }
 
     const cpCutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const calRetentionCutoffIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
     const nowIso = new Date().toISOString();
     await supabase.from('webhook_operation_checkpoints').delete().lt('created_at', cpCutoffIso);
+    await supabase.from('calendar_export_tokens').delete().lt('expires_at', calRetentionCutoffIso);
     await supabase.from('vault_rate_limits').delete().lte('reset_at', nowIso);
     await supabase.from('vault_rate_limit_attempts').delete().lte('expires_at', nowIso);
     await supabase.from('vault_otps').delete().lte('expires_at', nowIso);
@@ -6912,6 +6924,41 @@ export class Repository {
     revokeExisting = true,
   ): Promise<CalendarExportToken> {
     if (!isSupabaseConfigured()) {
+      if (
+        Repository.isSenderDeletionActive(input.instagram_sender_id) ||
+        Repository.isBlockedByMemoryTombstone(input.instagram_sender_id)
+      ) {
+        throw new Error('CALENDAR_EXPORT_STALE_SCHEDULE');
+      }
+      const reel = memoryStore.reels.get(input.saved_reel_id);
+      if (
+        !reel ||
+        reel.watch_status !== 'watch_later' ||
+        !reel.next_reminder_at ||
+        Date.parse(reel.next_reminder_at) !== Date.parse(input.reminder_target_at)
+      ) {
+        throw new Error('CALENDAR_EXPORT_STALE_SCHEDULE');
+      }
+      if (!reel.instagram_sender_id) {
+        throw new Error('CALENDAR_EXPORT_UNAVAILABLE_SENDERLESS');
+      }
+      if (reel.instagram_sender_id !== input.instagram_sender_id) {
+        throw new Error('CALENDAR_EXPORT_UNAVAILABLE_OWNER');
+      }
+      if (memoryStore.calendarExportTokens.has(input.token_hash)) {
+        throw new Error(
+          'duplicate key value violates unique constraint "calendar_export_tokens_pkey"',
+        );
+      }
+      const priorRevokedSnapshot = new Map<string, string | null>();
+      for (const [hash, tok] of memoryStore.calendarExportTokens.entries()) {
+        if (
+          tok.saved_reel_id === input.saved_reel_id &&
+          tok.instagram_sender_id === input.instagram_sender_id
+        ) {
+          priorRevokedSnapshot.set(hash, tok.revoked_at);
+        }
+      }
       const created = await Repository.createCalendarExportToken(input);
       if (revokeExisting) {
         try {
@@ -6921,10 +6968,12 @@ export class Repository {
             input.token_hash,
           );
         } catch (revokeErr: any) {
-          console.warn(
-            '[CalendarExport] Failed to revoke prior calendar export tokens after issuing replacement:',
-            revokeErr?.message || revokeErr,
-          );
+          memoryStore.calendarExportTokens.delete(input.token_hash);
+          for (const [hash, prevRevokedAt] of priorRevokedSnapshot.entries()) {
+            const existingTok = memoryStore.calendarExportTokens.get(hash);
+            if (existingTok) existingTok.revoked_at = prevRevokedAt;
+          }
+          throw revokeErr;
         }
       }
       return created;
@@ -7240,12 +7289,7 @@ export class Repository {
     // Never persist raw /calendar/reminder/<token> bearer URLs in durable webhook checkpoints.
     const sanitizedPending: NonNullable<WebhookOperationCheckpointRecord['pending_replies']> = {
       ...pending,
-      messages: pending.messages.map((msg) =>
-        String(msg || '').replace(
-          /https?:\/\/[^\s]+\/calendar\/reminder\/[A-Za-z0-9_-]+/gi,
-          '{{REELER_CALENDAR_EXPORT_URL}}',
-        ),
-      ),
+      messages: redactCalendarExportUrlsInMessages(pending.messages),
     };
 
     if (!isSupabaseConfigured()) {

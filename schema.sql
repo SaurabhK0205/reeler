@@ -980,9 +980,42 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_now TIMESTAMPTZ := clock_timestamp();
+  v_deleted_at TIMESTAMPTZ;
+  v_reel RECORD;
   v_row public.calendar_export_tokens;
 BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('webhook_op:' || p_instagram_sender_id));
   PERFORM pg_advisory_xact_lock(hashtext('calendar_export:' || p_saved_reel_id::TEXT));
+
+  SELECT deleted_at
+  INTO v_deleted_at
+  FROM public.sender_deletion_tombstones
+  WHERE sender_id = p_instagram_sender_id;
+
+  IF FOUND AND v_now <= v_deleted_at THEN
+    RAISE EXCEPTION 'CALENDAR_EXPORT_STALE_SCHEDULE' USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT id, instagram_sender_id, watch_status, next_reminder_at
+  INTO v_reel
+  FROM public.saved_reels
+  WHERE id = p_saved_reel_id
+  FOR UPDATE;
+
+  IF NOT FOUND
+     OR v_reel.watch_status <> 'watch_later'
+     OR v_reel.next_reminder_at IS NULL
+     OR v_reel.next_reminder_at <> p_reminder_target_at THEN
+    RAISE EXCEPTION 'CALENDAR_EXPORT_STALE_SCHEDULE' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF v_reel.instagram_sender_id IS NULL THEN
+    RAISE EXCEPTION 'CALENDAR_EXPORT_UNAVAILABLE_SENDERLESS' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF v_reel.instagram_sender_id <> p_instagram_sender_id THEN
+    RAISE EXCEPTION 'CALENDAR_EXPORT_UNAVAILABLE_OWNER' USING ERRCODE = 'P0001';
+  END IF;
 
   INSERT INTO public.calendar_export_tokens (
     token_hash,

@@ -2,7 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseDuration, formatTargetTime } from '../src/utils/duration.ts';
 import { parseTargetedReminderUpdateCommand } from '../src/utils/reelMessages.ts';
-import { resolveTimeZone, getTimeZoneSummary, getTimeZoneAbbreviation } from '../src/utils/timezone.ts';
+import {
+  resolveTimeZone,
+  getTimeZoneSummary,
+  getTimeZoneAbbreviation,
+} from '../src/utils/timezone.ts';
 import { Repository, SenderDeletionBarrierError } from '../src/db/repository.ts';
 import { MetaInstagramBotService } from '../src/services/metaInstagramBotService.ts';
 import { apiRouter } from '../src/api/router.ts';
@@ -129,7 +133,9 @@ test('Repository - persists and retrieves sender timezone preferences', async ()
 
   // Default fallback when not set
   const defaultTz = await Repository.getSenderTimezone('user_default_123');
-  assert.ok(defaultTz === 'UTC' || defaultTz === process.env.APP_TIMEZONE || defaultTz === process.env.TZ);
+  assert.ok(
+    defaultTz === 'UTC' || defaultTz === process.env.APP_TIMEZONE || defaultTz === process.env.TZ,
+  );
 
   // Set to New York
   const setNy = await Repository.setSenderTimezone('user_ny_1', 'New York');
@@ -160,8 +166,10 @@ test('Repository - persists and retrieves sender timezone preferences', async ()
     const postDeletionTz = await Repository.getSenderTimezone('user_ny_1');
     assert.strictEqual(postDeletionTz, 'UTC');
   } finally {
-    if (originalAppTz !== undefined) process.env.APP_TIMEZONE = originalAppTz; else delete process.env.APP_TIMEZONE;
-    if (originalTz !== undefined) process.env.TZ = originalTz; else delete process.env.TZ;
+    if (originalAppTz !== undefined) process.env.APP_TIMEZONE = originalAppTz;
+    else delete process.env.APP_TIMEZONE;
+    if (originalTz !== undefined) process.env.TZ = originalTz;
+    else delete process.env.TZ;
   }
 });
 
@@ -223,7 +231,10 @@ test('Repository - concurrent setSenderTimezone and deletion track generations',
   const pendingLookupGen = (Repository as any).senderTimezoneGenerations.get(senderId) || 0;
   await Repository.deleteUserDataForSender(senderId);
   const postGen = (Repository as any).senderTimezoneGenerations.get(senderId) || 0;
-  assert.ok(postGen > pendingLookupGen, 'Post-delete generation must supersede lookups started during pending deletion');
+  assert.ok(
+    postGen > pendingLookupGen,
+    'Post-delete generation must supersede lookups started during pending deletion',
+  );
   assert.strictEqual(await Repository.getSenderTimezone(senderId), fallback);
 });
 
@@ -231,10 +242,10 @@ test('API Router - /user/timezone persists admin preference and rejects sessions
   Repository.resetSenderTimezonesForTesting();
 
   const getRoute = (apiRouter.stack as any[]).find(
-    (layer) => layer.route?.path === '/user/timezone' && layer.route?.methods?.get
+    (layer) => layer.route?.path === '/user/timezone' && layer.route?.methods?.get,
   );
   const patchRoute = (apiRouter.stack as any[]).find(
-    (layer) => layer.route?.path === '/user/timezone' && layer.route?.methods?.patch
+    (layer) => layer.route?.path === '/user/timezone' && layer.route?.methods?.patch,
   );
   assert.ok(getRoute, 'Must find GET /user/timezone');
   assert.ok(patchRoute, 'Must find PATCH /user/timezone');
@@ -243,8 +254,13 @@ test('API Router - /user/timezone persists admin preference and rejects sessions
     let statusCode = 200;
     let jsonBody: any = null;
     const res: any = {
-      status: (c: number) => { statusCode = c; return res; },
-      json: (b: any) => { jsonBody = b; },
+      status: (c: number) => {
+        statusCode = c;
+        return res;
+      },
+      json: (b: any) => {
+        jsonBody = b;
+      },
     };
     await getRoute.route.stack[0].handle(req, res);
     return { status: statusCode, body: jsonBody };
@@ -255,10 +271,17 @@ test('API Router - /user/timezone persists admin preference and rejects sessions
     let jsonBody: any = null;
     let nextError: any = null;
     const res: any = {
-      status: (c: number) => { statusCode = c; return res; },
-      json: (b: any) => { jsonBody = b; },
+      status: (c: number) => {
+        statusCode = c;
+        return res;
+      },
+      json: (b: any) => {
+        jsonBody = b;
+      },
     };
-    const next = (err?: any) => { nextError = err; };
+    const next = (err?: any) => {
+      nextError = err;
+    };
     await patchRoute.route.stack[0].handle(req, res, next);
     return { status: statusCode, body: jsonBody, nextError };
   };
@@ -343,23 +366,28 @@ test('Repository - setSenderTimezone respects deletion barrier and coordinates i
     async () => {
       await Repository.setSenderTimezone(senderId, 'Asia/Tokyo');
     },
-    (err: any) => err instanceof SenderDeletionBarrierError
+    (err: any) => err instanceof SenderDeletionBarrierError,
   );
 
   // API router returns 409 DELETION_IN_PROGRESS
   const patchRoute = (apiRouter.stack as any[]).find(
-    (layer) => layer.route?.path === '/user/timezone' && layer.route?.methods?.patch
+    (layer) => layer.route?.path === '/user/timezone' && layer.route?.methods?.patch,
   );
   let status = 200;
   let body: any = null;
   const res: any = {
-    status: (c: number) => { status = c; return res; },
-    json: (b: any) => { body = b; },
+    status: (c: number) => {
+      status = c;
+      return res;
+    },
+    json: (b: any) => {
+      body = b;
+    },
   };
   await patchRoute.route.stack[0].handle(
     { vaultUser: { role: 'user', senderId }, body: { timezone: 'Asia/Tokyo' } },
     res,
-    () => {}
+    () => {},
   );
   assert.strictEqual(status, 409);
   assert.strictEqual(body?.error, 'DELETION_IN_PROGRESS');
@@ -374,7 +402,9 @@ test('Repository - tracked write outlasting cooldown cannot recreate deleted pre
 
   // Simulate an in-flight write for this sender
   let finishInFlight!: () => void;
-  const inFlightPromise = new Promise<void>((resolve) => { finishInFlight = resolve; });
+  const inFlightPromise = new Promise<void>((resolve) => {
+    finishInFlight = resolve;
+  });
   (Repository as any).trackInFlightPreferenceWrite(senderId, inFlightPromise);
 
   // Start deletion in background (awaits in-flight writes)
@@ -390,7 +420,7 @@ test('Repository - tracked write outlasting cooldown cannot recreate deleted pre
   assert.strictEqual(
     Repository.isSenderInRecentDeletion(senderId),
     true,
-    'Barrier must stay active while deletion is in progress even if timestamp expired'
+    'Barrier must stay active while deletion is in progress even if timestamp expired',
   );
 
   // setSenderTimezone must still be rejected
@@ -398,7 +428,7 @@ test('Repository - tracked write outlasting cooldown cannot recreate deleted pre
     async () => {
       await Repository.setSenderTimezone(senderId, 'Europe/London');
     },
-    (err: any) => err instanceof SenderDeletionBarrierError
+    (err: any) => err instanceof SenderDeletionBarrierError,
   );
 
   // Release the in-flight write and finish deletion
@@ -408,7 +438,7 @@ test('Repository - tracked write outlasting cooldown cannot recreate deleted pre
   // After deletion completes, the preference is deleted and fresh cooldown window is active
   assert.strictEqual(
     await Repository.getSenderTimezone(senderId),
-    process.env.APP_TIMEZONE || process.env.TZ || 'UTC'
+    process.env.APP_TIMEZONE || process.env.TZ || 'UTC',
   );
   assert.strictEqual(Repository.isSenderInRecentDeletion(senderId), true);
 });
@@ -435,7 +465,7 @@ test('Repository - overlapping deletions keep barrier active until all deletions
   assert.strictEqual(
     Repository.isSenderInRecentDeletion(senderId),
     true,
-    'Barrier must remain active while second deletion is running even after first cooldown expires'
+    'Barrier must remain active while second deletion is running even after first cooldown expires',
   );
 
   // setSenderTimezone must reject
@@ -443,7 +473,7 @@ test('Repository - overlapping deletions keep barrier active until all deletions
     async () => {
       await Repository.setSenderTimezone(senderId, 'Asia/Kolkata');
     },
-    (err: any) => err instanceof SenderDeletionBarrierError
+    (err: any) => err instanceof SenderDeletionBarrierError,
   );
 
   // Second deletion finishes, clearing active count
@@ -476,12 +506,20 @@ test('Targeted Reminder Update Commands - parses creator handles and durations r
   assert.ok(c3);
   assert.strictEqual(c3.targetCreator, 'warnerbrosindia');
 
-  const c4 = parseTargetedReminderUpdateCommand('remind me about @warnerbrosindia tomorrow at 5pm', ref, tz);
+  const c4 = parseTargetedReminderUpdateCommand(
+    'remind me about @warnerbrosindia tomorrow at 5pm',
+    ref,
+    tz,
+  );
   assert.ok(c4);
   assert.strictEqual(c4.targetCreator, 'warnerbrosindia');
   assert.ok(c4.duration);
 
-  const c5 = parseTargetedReminderUpdateCommand('update reminder for @warnerbrosindia to 2h', ref, tz);
+  const c5 = parseTargetedReminderUpdateCommand(
+    'update reminder for @warnerbrosindia to 2h',
+    ref,
+    tz,
+  );
   assert.ok(c5);
   assert.strictEqual(c5.targetCreator, 'warnerbrosindia');
   assert.strictEqual(c5.duration?.seconds, 7200);
@@ -491,7 +529,11 @@ test('Targeted Reminder Update Commands - parses creator handles and durations r
   assert.strictEqual(c6.targetCreator, 'warnerbrosindia');
   assert.ok(c6.duration);
 
-  const c7 = parseTargetedReminderUpdateCommand('change reminder for @[warnerbrosindia] to 3h', ref, tz);
+  const c7 = parseTargetedReminderUpdateCommand(
+    'change reminder for @[warnerbrosindia] to 3h',
+    ref,
+    tz,
+  );
   assert.ok(c7);
   assert.strictEqual(c7.targetCreator, 'warnerbrosindia');
   assert.strictEqual(c7.duration?.seconds, 10800);
@@ -528,7 +570,11 @@ test('Targeted Reminder Update Commands - parses creator handles and durations r
   assert.strictEqual(invCreator.invalidCreatorTarget, '@invalid..handle');
 
   // Invalid duration text
-  const invDur = parseTargetedReminderUpdateCommand('update reminder for @warnerbrosindia to non_duration', ref, tz);
+  const invDur = parseTargetedReminderUpdateCommand(
+    'update reminder for @warnerbrosindia to non_duration',
+    ref,
+    tz,
+  );
   assert.ok(invDur);
   assert.strictEqual(invDur.targetCreator, 'warnerbrosindia');
   assert.strictEqual(invDur.invalidDurationText, 'non_duration');
@@ -614,7 +660,10 @@ test('parseDuration handles arbitrary days, weeks, calendar months/years, end-of
   ]) {
     const parsed = parseDuration(expr, ref, 'Asia/Kolkata');
     assert.ok(parsed, `Expected "${expr}" to parse`);
-    assert.ok(parsed.targetDate.getTime() > ref.getTime(), `Expected "${expr}" to be in the future`);
+    assert.ok(
+      parsed.targetDate.getTime() > ref.getTime(),
+      `Expected "${expr}" to be in the future`,
+    );
   }
 
   // End-of-month calendar arithmetic: Jan 31 + 1 month -> Feb 28 (non-leap) or Feb 29 (leap)
@@ -642,6 +691,7 @@ test('parseDuration handles arbitrary days, weeks, calendar months/years, end-of
 
   // Out-of-range offsets must return null instead of throwing RangeError
   assert.strictEqual(parseDuration('300000 years', ref, 'UTC'), null);
+  assert.strictEqual(parseDuration('36501 days after tomorrow at 5pm', ref, 'UTC'), null);
 
   // Exact 24h with explicit time still clamps to 23h 58m
   const exactWithTime = parseDuration('1 day at 10am', new Date('2026-12-27T10:00:00.000Z'), 'UTC');
@@ -652,4 +702,91 @@ test('parseDuration handles arbitrary days, weeks, calendar months/years, end-of
   assert.strictEqual(parseDuration('2027-02-29', ref, 'UTC'), null);
   assert.strictEqual(parseDuration('2027-04-31', ref, 'UTC'), null);
   assert.strictEqual(parseDuration('2020-01-01', ref, 'UTC'), null);
+});
+
+test('parseDuration enforces universal (23h 58m, 24h] boundary clamp across all branches', async () => {
+  const { isScheduleBeyond24Hours } = await import('../src/utils/reelMessages.ts');
+  const clampedSec = 23 * 3600 + 58 * 60;
+  const clampedMs = clampedSec * 1000;
+
+  // 1. "tomorrow at 5pm" received at 5:00:15 PM IST (23h 59m 45s away) -> clamps to 23h 58m (4:58:15 PM tomorrow)
+  const at50015Ist = new Date('2026-12-28T11:30:15.000Z'); // 5:00:15 PM IST
+  const tomorrow5pmAfter = parseDuration('tomorrow at 5pm', at50015Ist, 'Asia/Kolkata');
+  assert.ok(tomorrow5pmAfter);
+  assert.strictEqual(tomorrow5pmAfter.ms, clampedMs);
+  assert.strictEqual(tomorrow5pmAfter.seconds, clampedSec);
+  assert.strictEqual(tomorrow5pmAfter.targetDate.toISOString(), '2026-12-29T11:28:15.000Z');
+  assert.strictEqual(isScheduleBeyond24Hours(tomorrow5pmAfter.targetDate, at50015Ist), false);
+
+  // 2. "1 day at 5pm" received at 5:00:15 PM IST (23h 59m 45s away) -> clamps to 23h 58m
+  const oneDay5pmAfter = parseDuration('1 day at 5pm', at50015Ist, 'Asia/Kolkata');
+  assert.ok(oneDay5pmAfter);
+  assert.strictEqual(oneDay5pmAfter.ms, clampedMs);
+  assert.strictEqual(oneDay5pmAfter.seconds, clampedSec);
+  assert.strictEqual(oneDay5pmAfter.targetDate.toISOString(), '2026-12-29T11:28:15.000Z');
+  assert.strictEqual(isScheduleBeyond24Hours(oneDay5pmAfter.targetDate, at50015Ist), false);
+
+  // 3. Target exactly 23h 58m away -> remains unchanged
+  const at50200Ist = new Date('2026-12-28T11:32:00.000Z'); // 5:02:00 PM IST -> tomorrow 5pm is exact 23h 58m
+  const exact2358 = parseDuration('tomorrow at 5pm', at50200Ist, 'Asia/Kolkata');
+  assert.ok(exact2358);
+  assert.strictEqual(exact2358.ms, clampedMs);
+  assert.strictEqual(exact2358.targetDate.toISOString(), '2026-12-29T11:30:00.000Z');
+  assert.strictEqual(isScheduleBeyond24Hours(exact2358.targetDate, at50200Ist), false);
+
+  // 4. Target slightly above 23h 58m and below 24h (e.g. 23h 58m 30s) -> clamps to 23h 58m
+  const at50130Ist = new Date('2026-12-28T11:31:30.000Z'); // 5:01:30 PM IST -> tomorrow 5pm is 23h 58m 30s
+  const slightlyOver2358 = parseDuration('tomorrow at 5pm', at50130Ist, 'Asia/Kolkata');
+  assert.ok(slightlyOver2358);
+  assert.strictEqual(slightlyOver2358.ms, clampedMs);
+  assert.strictEqual(slightlyOver2358.targetDate.toISOString(), '2026-12-29T11:29:30.000Z');
+  assert.strictEqual(isScheduleBeyond24Hours(slightlyOver2358.targetDate, at50130Ist), false);
+
+  // 5. Target exactly 24h away -> clamps to 23h 58m
+  const at50000Ist = new Date('2026-12-28T11:30:00.000Z'); // 5:00:00 PM IST
+  const exact24hTomorrow = parseDuration('tomorrow at 5pm', at50000Ist, 'Asia/Kolkata');
+  assert.ok(exact24hTomorrow);
+  assert.strictEqual(exact24hTomorrow.ms, clampedMs);
+  assert.strictEqual(exact24hTomorrow.targetDate.toISOString(), '2026-12-29T11:28:00.000Z');
+  assert.strictEqual(isScheduleBeyond24Hours(exact24hTomorrow.targetDate, at50000Ist), false);
+
+  // 6. Target slightly above 24h (e.g. 4:59:00 PM IST -> tomorrow 5pm = 24h 01m) -> unchanged & calendar-export eligible
+  const at45900Ist = new Date('2026-12-28T11:29:00.000Z'); // 4:59:00 PM IST
+  const slightlyOver24h = parseDuration('tomorrow at 5pm', at45900Ist, 'Asia/Kolkata');
+  assert.ok(slightlyOver24h);
+  assert.strictEqual(slightlyOver24h.ms, 24 * 3600 * 1000 + 60 * 1000);
+  assert.strictEqual(slightlyOver24h.targetDate.toISOString(), '2026-12-29T11:30:00.000Z');
+  assert.strictEqual(isScheduleBeyond24Hours(slightlyOver24h.targetDate, at45900Ist), true);
+
+  // 7. Weekday explicit-time expression in (23h 58m, 24h] (Dec 28, 2026 is Monday -> "tuesday at 5pm")
+  const weekdayAfter = parseDuration('tuesday at 5pm', at50015Ist, 'Asia/Kolkata');
+  assert.ok(weekdayAfter);
+  assert.strictEqual(weekdayAfter.ms, clampedMs);
+  assert.strictEqual(weekdayAfter.seconds, clampedSec);
+  assert.strictEqual(weekdayAfter.targetDate.toISOString(), '2026-12-29T11:28:15.000Z');
+  assert.strictEqual(isScheduleBeyond24Hours(weekdayAfter.targetDate, at50015Ist), false);
+
+  // 8. Compound expressions must NOT clamp intermediate anchors before evaluating outer offset
+  // Anchor exact 24h (5:00:00 PM IST -> tomorrow 5pm) + 2h -> 7:00:00 PM tomorrow
+  const compExactAnchor = parseDuration('2h after tomorrow at 5pm', at50000Ist, 'Asia/Kolkata');
+  assert.ok(compExactAnchor);
+  assert.strictEqual(compExactAnchor.targetDate.toISOString(), '2026-12-29T13:30:00.000Z');
+  assert.strictEqual(isScheduleBeyond24Hours(compExactAnchor.targetDate, at50000Ist), true);
+
+  // Anchor in (23h 58m, 24h] (5:00:15 PM IST -> tomorrow 5pm) + 2h -> 7:00:00 PM tomorrow (not 6:58:15 PM)
+  const compNearAnchor = parseDuration('2h after tomorrow at 5pm', at50015Ist, 'Asia/Kolkata');
+  assert.ok(compNearAnchor);
+  assert.strictEqual(compNearAnchor.targetDate.toISOString(), '2026-12-29T13:30:00.000Z');
+  assert.strictEqual(isScheduleBeyond24Hours(compNearAnchor.targetDate, at50015Ist), true);
+
+  // Anchor > 24h (4:59:00 PM IST -> tomorrow 5pm) + 2h -> 7:00:00 PM tomorrow
+  const compOverAnchor = parseDuration('2h after tomorrow at 5pm', at45900Ist, 'Asia/Kolkata');
+  assert.ok(compOverAnchor);
+  assert.strictEqual(compOverAnchor.targetDate.toISOString(), '2026-12-29T13:30:00.000Z');
+
+  // Compound expression whose final target lands in (23h 58m, 24h] clamps once to 23h 58m
+  const compFinalInWindow = parseDuration('1h after tomorrow at 4pm', at50015Ist, 'Asia/Kolkata');
+  assert.ok(compFinalInWindow);
+  assert.strictEqual(compFinalInWindow.ms, clampedMs);
+  assert.strictEqual(compFinalInWindow.targetDate.toISOString(), '2026-12-29T11:28:15.000Z');
 });
