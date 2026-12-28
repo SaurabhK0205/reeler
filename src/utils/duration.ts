@@ -420,9 +420,9 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
       year: nowParts.year,
       month: nowParts.month,
       day: nowParts.day,
-      hour: 10,
-      minute: 0,
-      second: 0,
+      hour: nowParts.hour,
+      minute: nowParts.minute,
+      second: nowParts.second,
     };
 
     if (text.includes('tomorrow')) {
@@ -430,23 +430,33 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
       if (parsedTime) {
         targetParts.hour = parsedTime.hour;
         targetParts.minute = parsedTime.minute;
+        targetParts.second = 0;
       } else if (text.includes('morning')) {
         targetParts.hour = 9;
+        targetParts.minute = 0;
+        targetParts.second = 0;
       } else if (text.includes('afternoon')) {
         targetParts.hour = 14;
+        targetParts.minute = 0;
+        targetParts.second = 0;
       } else if (text.includes('evening')) {
         targetParts.hour = 18;
+        targetParts.minute = 0;
+        targetParts.second = 0;
       } else if (text.includes('night')) {
         targetParts.hour = 21;
-      } else {
-        targetParts.hour = 10;
+        targetParts.minute = 0;
+        targetParts.second = 0;
       }
     } else if (text.includes('tonight')) {
       targetParts.hour = 21;
+      targetParts.minute = 0;
+      targetParts.second = 0;
     } else if (text.includes('today')) {
       if (parsedTime) {
         targetParts.hour = parsedTime.hour;
         targetParts.minute = parsedTime.minute;
+        targetParts.second = 0;
       }
     }
 
@@ -486,9 +496,9 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
         year: nowParts.year,
         month: nowParts.month,
         day: nowParts.day + diff,
-        hour: parsedTime ? parsedTime.hour : 10,
-        minute: parsedTime ? parsedTime.minute : 0,
-        second: 0,
+        hour: parsedTime ? parsedTime.hour : nowParts.hour,
+        minute: parsedTime ? parsedTime.minute : nowParts.minute,
+        second: parsedTime ? 0 : nowParts.second,
       };
 
       const target = zonedDateTimeToUtc(targetParts, safeZone);
@@ -523,9 +533,9 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
                 year: candidateYear,
                 month: candidateMonth,
                 day,
-                hour: parsedTime ? parsedTime.hour : 10,
-                minute: parsedTime ? parsedTime.minute : 0,
-                second: 0,
+                hour: parsedTime ? parsedTime.hour : nowParts.hour,
+                minute: parsedTime ? parsedTime.minute : nowParts.minute,
+                second: parsedTime ? 0 : nowParts.second,
               },
               safeZone,
             );
@@ -578,9 +588,9 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
         year,
         month,
         day,
-        hour: parsedTime ? parsedTime.hour : 10,
-        minute: parsedTime ? parsedTime.minute : 0,
-        second: 0,
+        hour: parsedTime ? parsedTime.hour : nowParts.hour,
+        minute: parsedTime ? parsedTime.minute : nowParts.minute,
+        second: parsedTime ? 0 : nowParts.second,
       },
       safeZone,
     );
@@ -594,9 +604,9 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
           year: year + 1,
           month,
           day,
-          hour: parsedTime ? parsedTime.hour : 10,
-          minute: parsedTime ? parsedTime.minute : 0,
-          second: 0,
+          hour: parsedTime ? parsedTime.hour : nowParts.hour,
+          minute: parsedTime ? parsedTime.minute : nowParts.minute,
+          second: parsedTime ? 0 : nowParts.second,
         },
         safeZone,
       );
@@ -639,9 +649,9 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
           year,
           month,
           day,
-          hour: parsedTime ? parsedTime.hour : 10,
-          minute: parsedTime ? parsedTime.minute : 0,
-          second: 0,
+          hour: parsedTime ? parsedTime.hour : nowParts.hour,
+          minute: parsedTime ? parsedTime.minute : nowParts.minute,
+          second: parsedTime ? 0 : nowParts.second,
         },
         safeZone,
       );
@@ -655,9 +665,9 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
             year: year + 1,
             month,
             day,
-            hour: parsedTime ? parsedTime.hour : 10,
-            minute: parsedTime ? parsedTime.minute : 0,
-            second: 0,
+            hour: parsedTime ? parsedTime.hour : nowParts.hour,
+            minute: parsedTime ? parsedTime.minute : nowParts.minute,
+            second: parsedTime ? 0 : nowParts.second,
           },
           safeZone,
         );
