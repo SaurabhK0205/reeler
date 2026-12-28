@@ -301,7 +301,12 @@ export function parseDuration(
   return clampTwentyFourHourBoundary(parseDurationRaw(rawText, now, safeZone), now, safeZone);
 }
 
-function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedDuration | null {
+function parseDurationRaw(
+  rawText: string,
+  now: Date,
+  safeZone: string,
+  options?: { allowSameInstantAnchor?: boolean },
+): ParsedDuration | null {
   const text = rawText
     .toLowerCase()
     .trim()
@@ -381,7 +386,9 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
     /^(\d+(?:\.\d*)?\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months|y|yr|yrs|year|years))\s+(?:from|after)\s+(.+)$/i,
   );
   if (compoundMatch && compoundMatch[2].trim() !== 'now') {
-    const anchor = parseDurationRaw(compoundMatch[2].trim(), now, safeZone);
+    const anchor = parseDurationRaw(compoundMatch[2].trim(), now, safeZone, {
+      allowSameInstantAnchor: true,
+    });
     if (anchor?.targetDate) {
       const shifted = resolveRelativeTarget(compoundMatch[1], anchor.targetDate);
       if (shifted) {
@@ -420,9 +427,9 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
       year: nowParts.year,
       month: nowParts.month,
       day: nowParts.day,
-      hour: 10,
-      minute: 0,
-      second: 0,
+      hour: nowParts.hour,
+      minute: nowParts.minute,
+      second: nowParts.second,
     };
 
     if (text.includes('tomorrow')) {
@@ -430,23 +437,33 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
       if (parsedTime) {
         targetParts.hour = parsedTime.hour;
         targetParts.minute = parsedTime.minute;
+        targetParts.second = 0;
       } else if (text.includes('morning')) {
         targetParts.hour = 9;
+        targetParts.minute = 0;
+        targetParts.second = 0;
       } else if (text.includes('afternoon')) {
         targetParts.hour = 14;
+        targetParts.minute = 0;
+        targetParts.second = 0;
       } else if (text.includes('evening')) {
         targetParts.hour = 18;
+        targetParts.minute = 0;
+        targetParts.second = 0;
       } else if (text.includes('night')) {
         targetParts.hour = 21;
-      } else {
-        targetParts.hour = 10;
+        targetParts.minute = 0;
+        targetParts.second = 0;
       }
     } else if (text.includes('tonight')) {
       targetParts.hour = 21;
+      targetParts.minute = 0;
+      targetParts.second = 0;
     } else if (text.includes('today')) {
       if (parsedTime) {
         targetParts.hour = parsedTime.hour;
         targetParts.minute = parsedTime.minute;
+        targetParts.second = 0;
       }
     }
 
@@ -486,9 +503,9 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
         year: nowParts.year,
         month: nowParts.month,
         day: nowParts.day + diff,
-        hour: parsedTime ? parsedTime.hour : 10,
-        minute: parsedTime ? parsedTime.minute : 0,
-        second: 0,
+        hour: parsedTime ? parsedTime.hour : nowParts.hour,
+        minute: parsedTime ? parsedTime.minute : nowParts.minute,
+        second: parsedTime ? 0 : nowParts.second,
       };
 
       const target = zonedDateTimeToUtc(targetParts, safeZone);
@@ -523,9 +540,9 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
                 year: candidateYear,
                 month: candidateMonth,
                 day,
-                hour: parsedTime ? parsedTime.hour : 10,
-                minute: parsedTime ? parsedTime.minute : 0,
-                second: 0,
+                hour: parsedTime ? parsedTime.hour : nowParts.hour,
+                minute: parsedTime ? parsedTime.minute : nowParts.minute,
+                second: parsedTime ? 0 : nowParts.second,
               },
               safeZone,
             );
@@ -578,9 +595,9 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
         year,
         month,
         day,
-        hour: parsedTime ? parsedTime.hour : 10,
-        minute: parsedTime ? parsedTime.minute : 0,
-        second: 0,
+        hour: parsedTime ? parsedTime.hour : nowParts.hour,
+        minute: parsedTime ? parsedTime.minute : nowParts.minute,
+        second: parsedTime ? 0 : nowParts.second,
       },
       safeZone,
     );
@@ -594,19 +611,23 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
           year: year + 1,
           month,
           day,
-          hour: parsedTime ? parsedTime.hour : 10,
-          minute: parsedTime ? parsedTime.minute : 0,
-          second: 0,
+          hour: parsedTime ? parsedTime.hour : nowParts.hour,
+          minute: parsedTime ? parsedTime.minute : nowParts.minute,
+          second: parsedTime ? 0 : nowParts.second,
         },
         safeZone,
       );
     }
 
     const ms = target.getTime() - now.getTime();
-    if (ms > 0) {
+    const canUseSameInstantAnchor =
+      Boolean(options?.allowSameInstantAnchor) &&
+      !parsedTime &&
+      target.getTime() === zonedDateTimeToUtc(nowParts, safeZone).getTime();
+    if (ms > 0 || canUseSameInstantAnchor) {
       return {
-        ms,
-        seconds: Math.round(ms / 1000),
+        ms: Math.max(0, ms),
+        seconds: Math.max(0, Math.round(ms / 1000)),
         label: formatTargetTime(target, now, safeZone),
         targetDate: target,
         formattedTarget: formatTargetTime(target, now, safeZone),
@@ -639,9 +660,9 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
           year,
           month,
           day,
-          hour: parsedTime ? parsedTime.hour : 10,
-          minute: parsedTime ? parsedTime.minute : 0,
-          second: 0,
+          hour: parsedTime ? parsedTime.hour : nowParts.hour,
+          minute: parsedTime ? parsedTime.minute : nowParts.minute,
+          second: parsedTime ? 0 : nowParts.second,
         },
         safeZone,
       );
@@ -655,19 +676,23 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
             year: year + 1,
             month,
             day,
-            hour: parsedTime ? parsedTime.hour : 10,
-            minute: parsedTime ? parsedTime.minute : 0,
-            second: 0,
+            hour: parsedTime ? parsedTime.hour : nowParts.hour,
+            minute: parsedTime ? parsedTime.minute : nowParts.minute,
+            second: parsedTime ? 0 : nowParts.second,
           },
           safeZone,
         );
       }
 
       const ms = target.getTime() - now.getTime();
-      if (ms > 0) {
+      const canUseSameInstantAnchor =
+        Boolean(options?.allowSameInstantAnchor) &&
+        !parsedTime &&
+        target.getTime() === zonedDateTimeToUtc(nowParts, safeZone).getTime();
+      if (ms > 0 || canUseSameInstantAnchor) {
         return {
-          ms,
-          seconds: Math.round(ms / 1000),
+          ms: Math.max(0, ms),
+          seconds: Math.max(0, Math.round(ms / 1000)),
           label: `${rawDay} ${rawMonth.charAt(0).toUpperCase() + rawMonth.slice(1)}`,
           targetDate: target,
           formattedTarget: formatTargetTime(target, now, safeZone),

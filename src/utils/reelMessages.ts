@@ -761,9 +761,13 @@ export function formatReminderSetMessage(
 ): string {
   const creatorDisplay = formatCreatorDisplayLabel(reel.creator, { includeProfileUrl: false });
   const targetText = creatorDisplay || formatHumanReelLabel(reel, 40);
+  const timeSummary =
+    durationLabel.trim().toLowerCase() === formattedTarget.trim().toLowerCase()
+      ? durationLabel
+      : `${durationLabel} (${formattedTarget})`;
   const heading = updatesReshare
-    ? `⏰ Reminder updated for: ${durationLabel} (${formattedTarget})!\nFor: ${targetText}`
-    : `⏰ Reminder set for ${targetText}: ${durationLabel} (${formattedTarget})!`;
+    ? `⏰ Reminder updated for: ${timeSummary}!\nFor: ${targetText}`
+    : `⏰ Reminder set for ${targetText}: ${timeSummary}!`;
 
   const msg = heading + `\n\nReply "watched" when done.`;
   if (isBeyond24Hours) {

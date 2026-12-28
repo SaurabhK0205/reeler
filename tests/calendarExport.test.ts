@@ -1624,22 +1624,28 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
     );
     assert.deepStrictEqual(await Repository.getSavedItemById(memReel.id), snapReelBefore);
 
-    // Scenario C: Tombstone rejection before any token mutation
-    (Repository as any).memoryStoreRefForTests?.() ?? null;
-    await Repository.deleteUserDataForSender(unrelatedSender);
-    await assert.rejects(
-      () =>
-        Repository.replaceCalendarExportToken({
-          token_hash: hashCalendarExportToken('Q'.repeat(43)),
-          saved_reel_id: memReel.id,
-          instagram_sender_id: unrelatedSender,
-          reminder_target_at: memTarget.toISOString(),
-          timezone: 'UTC',
-          event_uid: 'tomb-rej@reeler.er-reeler.workers.dev',
-          expires_at: new Date(Date.now() + 30 * 86400 * 1000).toISOString(),
-        }),
-      /CALENDAR_EXPORT_STALE_SCHEDULE/,
-    );
+    // Scenario C: Tombstone rejection before any token mutation (pinned Date.now avoids 1ms boundary flake)
+    const origNow = Date.now;
+    const pinnedMs = origNow();
+    Date.now = () => pinnedMs;
+    try {
+      await Repository.deleteUserDataForSender(unrelatedSender);
+      await assert.rejects(
+        () =>
+          Repository.replaceCalendarExportToken({
+            token_hash: hashCalendarExportToken('Q'.repeat(43)),
+            saved_reel_id: memReel.id,
+            instagram_sender_id: unrelatedSender,
+            reminder_target_at: memTarget.toISOString(),
+            timezone: 'UTC',
+            event_uid: 'tomb-rej@reeler.er-reeler.workers.dev',
+            expires_at: new Date(pinnedMs + 30 * 86400 * 1000).toISOString(),
+          }),
+        /CALENDAR_EXPORT_STALE_SCHEDULE/,
+      );
+    } finally {
+      Date.now = origNow;
+    }
     assert.strictEqual(
       await Repository.getCalendarExportTokenByHash(hashCalendarExportToken('Q'.repeat(43))),
       null,
