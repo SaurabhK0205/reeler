@@ -22,7 +22,7 @@ const SHARED_STYLES = `/* Hallmark · custom obsidian calendar export | floor: t
   --ink-secondary: #e2e8f0;
   --ink-muted: #94a3b8;
   --accent-linear: #5e6ad2;
-  --accent-linear-hover: #6d79de;
+  --accent-linear-hover: #4e5ac2;
   --accent-error-text: #ff7b87;
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", system-ui, sans-serif;
   --radius-lg: 16px;
@@ -257,7 +257,9 @@ export function renderCalendarExportPage(data: ResolvedCalendarExport, rawToken:
   const safeZone = escapeHtml(data.timeZone);
   const safeGoogleUrl = escapeHtml(data.googleCalendarUrl);
   const safeIcsHref = escapeHtml(`/calendar/reminder/${encodeURIComponent(rawToken)}.ics`);
-  const safeInstagramUrl = escapeHtml(data.canonicalInstagramUrl);
+  const safeInstagramUrl = data.canonicalInstagramUrl
+    ? escapeHtml(data.canonicalInstagramUrl)
+    : null;
 
   return `<!doctype html>
 <html lang="en">
@@ -320,11 +322,15 @@ export function renderCalendarExportPage(data: ResolvedCalendarExport, rawToken:
 
     <p class="note-copy">Opening Google Calendar or downloading the .ics file lets you review and save the event. Your calendar app may apply its own default alert settings.</p>
 
-    <div class="source-row">
+    ${
+      safeInstagramUrl
+        ? `<div class="source-row">
       <a class="source-link" href="${safeInstagramUrl}" target="_blank" rel="noopener noreferrer">
         Open original ${escapeHtml(data.mediaNoun)} on Instagram
       </a>
-    </div>
+    </div>`
+        : ''
+    }
   </main>
 </body>
 </html>`;

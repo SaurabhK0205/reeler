@@ -8,7 +8,10 @@ import {
   formatIcsUtcDateTime,
   generateGoogleCalendarUrl,
   generateIcsEvent,
+  resolveSafeCalendarDestinationUrl,
+  sanitizeCalendarDestinationUrl,
 } from '../src/utils/calendarExport.ts';
+import { zonedDateTimeToUtc } from '../src/utils/timezone.ts';
 import {
   CalendarExportService,
   hashCalendarExportToken,
@@ -76,8 +79,10 @@ test('ICS escaping, UTF-8 75-octet line folding, and RFC 5545 event generation',
   assert.ok(ics.includes('VERSION:2.0\r\n'));
   assert.ok(ics.includes('UID:uid-stable-123@reeler.er-reeler.workers.dev\r\n'));
   assert.ok(ics.includes(`DTSTAMP:${formatIcsUtcDateTime(now)}\r\n`));
-  assert.ok(ics.includes('DTSTART;TZID=Asia/Kolkata:20270202T090000\r\n'));
-  assert.ok(ics.includes('DTEND;TZID=Asia/Kolkata:20270202T091500\r\n'));
+  // RFC 5545 compliance: emit UTC DTSTART/DTEND without TZID when no VTIMEZONE is present
+  assert.ok(!ics.includes('TZID='), 'ICS must not emit TZID without VTIMEZONE');
+  assert.ok(ics.includes('DTSTART:20270202T033000Z\r\n'));
+  assert.ok(ics.includes('DTEND:20270202T034500Z\r\n'));
   assert.ok(ics.includes('BEGIN:VALARM\r\n'));
   assert.ok(ics.includes('ACTION:DISPLAY\r\n'));
   assert.ok(ics.includes('TRIGGER:PT0S\r\n'));
@@ -95,9 +100,112 @@ test('ICS escaping, UTF-8 75-octet line folding, and RFC 5545 event generation',
   });
   assert.ok(utcIcs.includes('DTSTART:20270202T033000Z\r\n'));
   assert.ok(utcIcs.includes('DTEND:20270202T034500Z\r\n'));
+
+  // DST transitions (America/New_York & Europe/London), month/year boundary, leap-year
+  const nySpring = zonedDateTimeToUtc(
+    { year: 2027, month: 2, day: 14, hour: 3, minute: 30, second: 0 },
+    'America/New_York',
+  ); // 3:30 AM EDT = 07:30Z
+  const nySpringIcs = generateIcsEvent({
+    uid: 'uid-ny-spring@reeler.er-reeler.workers.dev',
+    startDate: nySpring,
+    now,
+    timeZone: 'America/New_York',
+    summary: 'NY Spring DST',
+    description: 'DST check',
+  });
+  assert.ok(nySpringIcs.includes('DTSTART:20270314T073000Z\r\n'));
+  assert.ok(nySpringIcs.includes('DTEND:20270314T074500Z\r\n'));
+  assert.ok(!nySpringIcs.includes('URL:'), 'Omitted URL must omit URL property');
+
+  const londonFall = zonedDateTimeToUtc(
+    { year: 2027, month: 9, day: 31, hour: 9, minute: 0, second: 0 },
+    'Europe/London',
+  ); // 9:00 AM GMT = 09:00Z
+  const londonFallIcs = generateIcsEvent({
+    uid: 'uid-london-fall@reeler.er-reeler.workers.dev',
+    startDate: londonFall,
+    now,
+    timeZone: 'Europe/London',
+    summary: 'London Fall DST',
+    description: 'DST check',
+  });
+  assert.ok(londonFallIcs.includes('DTSTART:20271031T090000Z\r\n'));
+  assert.ok(londonFallIcs.includes('DTEND:20271031T091500Z\r\n'));
+
+  // Year boundary & leap-day rollover
+  const yearBoundary = new Date('2026-12-31T23:50:00.000Z');
+  const yearIcs = generateIcsEvent({
+    uid: 'uid-year-end@reeler.er-reeler.workers.dev',
+    startDate: yearBoundary,
+    now,
+    timeZone: 'UTC',
+    summary: 'Year Boundary',
+    description: 'New year',
+  });
+  assert.ok(yearIcs.includes('DTSTART:20261231T235000Z\r\n'));
+  assert.ok(yearIcs.includes('DTEND:20270101T000500Z\r\n'));
+
+  const leapDay = new Date('2028-02-29T23:50:00.000Z');
+  const leapIcs = generateIcsEvent({
+    uid: 'uid-leap-day@reeler.er-reeler.workers.dev',
+    startDate: leapDay,
+    now,
+    timeZone: 'UTC',
+    summary: 'Leap Day',
+    description: 'Leap year',
+  });
+  assert.ok(leapIcs.includes('DTSTART:20280229T235000Z\r\n'));
+  assert.ok(leapIcs.includes('DTEND:20280301T000500Z\r\n'));
 });
 
-test('Google Calendar URL generation preserves timezone, encoding, and rejects invalid dates', () => {
+test('Destination URL validation enforces HTTPS, strict Instagram host allowlist, and safe shortcode fallback', () => {
+  for (const goodUrl of [
+    'https://www.instagram.com/reel/Abc123/',
+    'https://instagram.com/p/Xyz456/',
+    'https://m.instagram.com/reel/Mob123/',
+    'https://instagr.am/p/Short1/',
+  ]) {
+    assert.strictEqual(sanitizeCalendarDestinationUrl(goodUrl), goodUrl);
+  }
+
+  for (const badUrl of [
+    '',
+    'not-a-url',
+    'http://www.instagram.com/reel/Abc123/',
+    'javascript:alert(1)',
+    'https://evil.com/reel/Abc123/',
+    'https://instagram.com.evil.com/reel/Abc123/',
+    'https://evilinstagram.com/reel/Abc123/',
+    'https://1nstagram.com/reel/Abc123/',
+    'https://user:pass@www.instagram.com/reel/Abc123/',
+    'https://www.instagram.com:8443/reel/Abc123/',
+  ]) {
+    assert.throws(() => sanitizeCalendarDestinationUrl(badUrl), `Expected rejection for: ${badUrl}`);
+  }
+
+  // Canonical fallback on unsafe stored URL when shortcode is valid
+  assert.strictEqual(
+    resolveSafeCalendarDestinationUrl({
+      rawUrl: 'https://evil.com/phish',
+      shortcode: 'ValidCode_12',
+      mediaType: 'post',
+    }),
+    'https://www.instagram.com/p/ValidCode_12/',
+  );
+
+  // Invalid shortcode + unsafe URL omits destination cleanly
+  assert.strictEqual(
+    resolveSafeCalendarDestinationUrl({
+      rawUrl: 'http://evil.com/phish',
+      shortcode: '../admin?x=1',
+      mediaType: 'reel',
+    }),
+    null,
+  );
+});
+
+test('Google Calendar URL generation preserves timezone, encoding, DST intervals, and rejects invalid dates', () => {
   const start = new Date('2027-02-02T03:30:00.000Z'); // 2027-02-02 09:00:00 IST
   const urlStr = generateGoogleCalendarUrl({
     title: 'Reeler: Saved Reel & Notes',
@@ -109,9 +217,22 @@ test('Google Calendar URL generation preserves timezone, encoding, and rejects i
   assert.strictEqual(parsed.hostname, 'calendar.google.com');
   assert.strictEqual(parsed.searchParams.get('action'), 'TEMPLATE');
   assert.strictEqual(parsed.searchParams.get('text'), 'Reeler: Saved Reel & Notes');
-  assert.strictEqual(parsed.searchParams.get('dates'), '20270202T090000/20270202T091500');
+  assert.strictEqual(parsed.searchParams.get('dates'), '20270202T033000Z/20270202T034500Z');
   assert.strictEqual(parsed.searchParams.get('ctz'), 'Asia/Kolkata');
   assert.ok(parsed.searchParams.get('details')?.includes('https://www.instagram.com/reel/Test123/'));
+
+  // Fall-back DST transition in America/New_York (01:55 EDT -> 01:10 EST) must keep UTC start < end
+  const nyFall = new Date('2027-11-07T05:55:00.000Z');
+  const nyFallUrl = new URL(
+    generateGoogleCalendarUrl({
+      title: 'Reeler: Fall DST',
+      startDate: nyFall,
+      description: 'Open original: https://www.instagram.com/reel/DstFall1/',
+      timeZone: 'America/New_York',
+    }),
+  );
+  assert.strictEqual(nyFallUrl.searchParams.get('dates'), '20271107T055500Z/20271107T061000Z');
+  assert.strictEqual(nyFallUrl.searchParams.get('ctz'), 'America/New_York');
 
   assert.strictEqual(formatIcsLocalDateTime(start, 'Asia/Kolkata'), '20270202T090000');
   assert.throws(() =>
@@ -148,6 +269,7 @@ test('CalendarExportService enforces 256-bit hashed tokens, expiration, revocati
   });
 
   const targetDate = new Date(Date.now() + 10 * 24 * 3600 * 1000);
+  await Repository.updateReminderSchedule(reelA.id, targetDate.toISOString(), 10 * 86400);
   const issued = await CalendarExportService.issueExportForReminder({
     savedReelId: reelA.id,
     senderId: senderA,
@@ -183,13 +305,23 @@ test('CalendarExportService enforces 256-bit hashed tokens, expiration, revocati
     { ok: false, reason: 'invalid' },
   );
 
-  // Rescheduling revokes old token and issues a fresh one
+  // Rescheduling updates schedule, revokes old token, and rejects stale issuers
+  const newTargetDate = new Date(Date.now() + 20 * 24 * 3600 * 1000);
+  await Repository.updateReminderSchedule(reelA.id, newTargetDate.toISOString(), 20 * 86400);
   const issued2 = await CalendarExportService.issueExportForReminder({
     savedReelId: reelA.id,
     senderId: senderA,
-    targetDate: new Date(Date.now() + 20 * 24 * 3600 * 1000),
+    targetDate: newTargetDate,
     timeZone: 'Asia/Kolkata',
   });
+  await assert.rejects(() =>
+    CalendarExportService.issueExportForReminder({
+      savedReelId: reelA.id,
+      senderId: senderA,
+      targetDate,
+      timeZone: 'Asia/Kolkata',
+    }),
+  );
   assert.deepStrictEqual(await CalendarExportService.resolveExport(issued.token), {
     ok: false,
     reason: 'revoked',
@@ -227,6 +359,15 @@ test('CalendarExportService enforces 256-bit hashed tokens, expiration, revocati
     ok: false,
     reason: 'expired',
   });
+
+  // Cancelled or watched reminder revokes export resolution even if token row exists
+  await Repository.updateWatchStatus(reelA.id, 'unwatched');
+  assert.deepStrictEqual(await CalendarExportService.resolveExport(issued2.token), {
+    ok: false,
+    reason: 'revoked',
+  });
+  await Repository.updateWatchStatus(reelA.id, 'watch_later');
+  assert.strictEqual((await CalendarExportService.resolveExport(issued2.token)).ok, true);
 
   // Sender deletion hard-deletes export tokens so access is completely invalidated
   await Repository.deleteUserDataForSender(senderA);
@@ -292,7 +433,7 @@ test('End-to-end Instagram webhook >24h reminder -> Add to Calendar DM -> export
     assert.ok(sentDms.length >= 1);
     const dm = sentDms[0];
     assert.ok(dm.includes('Add to Calendar: https://reeler.er-reeler.workers.dev/calendar/reminder/'));
-    assert.ok(!dm.includes('—'), 'DM copy must not contain em-dashes');
+    assert.ok(!dm.includes('\u2014'), 'DM copy must not contain em-dashes');
     assert.ok(dm.length < 950, 'DM must fit under 950 chars');
 
     const tokenMatch = dm.match(/\/calendar\/reminder\/([A-Za-z0-9_-]+)/);

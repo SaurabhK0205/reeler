@@ -6870,12 +6870,6 @@ export class Repository {
     };
 
     if (!isSupabaseConfigured()) {
-      const nowMs = Date.now();
-      for (const [hash, existing] of memoryStore.calendarExportTokens.entries()) {
-        if (Date.parse(existing.expires_at) <= nowMs) {
-          memoryStore.calendarExportTokens.delete(hash);
-        }
-      }
       memoryStore.calendarExportTokens.set(record.token_hash, record);
       return { ...record };
     }

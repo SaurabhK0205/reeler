@@ -757,10 +757,13 @@ export function formatReminderSetMessage(
 
   let msg = heading + `\n\nReply "watched" when done.`;
   if (isBeyond24Hours) {
-    if (calendarExportUrl) {
-      msg += `\n\nAdd to Calendar: ${calendarExportUrl}`;
+    const calendarBlock = calendarExportUrl ? `\n\nAdd to Calendar: ${calendarExportUrl}` : '';
+    const noticeBlock = `\n\n${format24HourWindowNotice()}`;
+    if ((msg + calendarBlock + noticeBlock).length <= 940) {
+      msg += calendarBlock + noticeBlock;
+    } else if ((msg + calendarBlock).length <= 940) {
+      msg += calendarBlock;
     }
-    msg += `\n\n${format24HourWindowNotice()}`;
   }
   return msg;
 }

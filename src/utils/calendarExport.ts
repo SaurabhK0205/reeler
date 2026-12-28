@@ -3,6 +3,14 @@ import { getTimeInZone, isValidTimeZone } from './timezone.ts';
 const DEFAULT_EVENT_DURATION_MS = 15 * 60 * 1000;
 const GOOGLE_CALENDAR_BASE_URL = 'https://calendar.google.com/calendar/render';
 const ALLOWED_GOOGLE_HOSTS = new Set(['calendar.google.com']);
+const ALLOWED_INSTAGRAM_HOSTS = new Set([
+  'instagram.com',
+  'www.instagram.com',
+  'm.instagram.com',
+  'instagr.am',
+  'www.instagr.am',
+]);
+const VALID_SHORTCODE_PATTERN = /^[A-Za-z0-9_-]{4,64}$/;
 
 function pad2(value: number): string {
   return String(value).padStart(2, '0');
@@ -117,8 +125,8 @@ export function generateGoogleCalendarUrl(input: GoogleCalendarUrlInput): string
   }
 
   const safeZone = normalizeTimeZone(input.timeZone);
-  const startLocal = formatIcsLocalDateTime(input.startDate, safeZone);
-  const endLocal = formatIcsLocalDateTime(endDate, safeZone);
+  const startUtc = formatIcsUtcDateTime(input.startDate);
+  const endUtc = formatIcsUtcDateTime(endDate);
 
   const url = new URL(GOOGLE_CALENDAR_BASE_URL);
   if (!ALLOWED_GOOGLE_HOSTS.has(url.hostname)) {
@@ -127,7 +135,7 @@ export function generateGoogleCalendarUrl(input: GoogleCalendarUrlInput): string
 
   url.searchParams.set('action', 'TEMPLATE');
   url.searchParams.set('text', String(input.title || '').trim());
-  url.searchParams.set('dates', `${startLocal}/${endLocal}`);
+  url.searchParams.set('dates', `${startUtc}/${endUtc}`);
   url.searchParams.set('ctz', safeZone);
   url.searchParams.set('details', String(input.description || '').trim());
 
@@ -139,15 +147,18 @@ export interface IcsEventInput {
   startDate: Date;
   endDate?: Date;
   now?: Date;
-  timeZone: string;
+  timeZone?: string;
   summary: string;
   description: string;
-  url: string;
+  url?: string;
   alarmDescription?: string;
 }
 
 /**
- * Generates an RFC 5545 compliant VCALENDAR payload with CRLF endings and 75-octet folding.
+ * Generates an RFC 5545 compliant VCALENDAR payload with UTC DTSTART/DTEND,
+ * CRLF endings, and 75-octet UTF-8-safe line folding.
+ * Emits UTC timestamps so no VTIMEZONE block is required and the exact instant
+ * is preserved across all calendar clients and DST transitions.
  */
 export function generateIcsEvent(input: IcsEventInput): string {
   assertValidDate(input.startDate, 'startDate');
@@ -158,7 +169,6 @@ export function generateIcsEvent(input: IcsEventInput): string {
   }
 
   const dtStamp = formatIcsUtcDateTime(input.now ?? new Date());
-  const safeZone = normalizeTimeZone(input.timeZone);
   const safeUid = String(input.uid || '')
     .trim()
     .replace(/[\r\n\s]+/g, '');
@@ -166,15 +176,10 @@ export function generateIcsEvent(input: IcsEventInput): string {
     throw new Error('ICS UID is required');
   }
 
-  const useUtc = safeZone === 'UTC' || safeZone === 'Etc/UTC';
-  const dtStartLine = useUtc
-    ? `DTSTART:${formatIcsUtcDateTime(input.startDate)}`
-    : `DTSTART;TZID=${safeZone}:${formatIcsLocalDateTime(input.startDate, safeZone)}`;
-  const dtEndLine = useUtc
-    ? `DTEND:${formatIcsUtcDateTime(endDate)}`
-    : `DTEND;TZID=${safeZone}:${formatIcsLocalDateTime(endDate, safeZone)}`;
+  const dtStartLine = `DTSTART:${formatIcsUtcDateTime(input.startDate)}`;
+  const dtEndLine = `DTEND:${formatIcsUtcDateTime(endDate)}`;
 
-  const safeUrl = sanitizeCalendarDestinationUrl(input.url);
+  const safeUrl = input.url ? sanitizeCalendarDestinationUrl(input.url) : null;
 
   const rawLines = [
     'BEGIN:VCALENDAR',
@@ -189,7 +194,7 @@ export function generateIcsEvent(input: IcsEventInput): string {
     dtEndLine,
     `SUMMARY:${escapeIcsText(input.summary)}`,
     `DESCRIPTION:${escapeIcsText(input.description)}`,
-    `URL:${safeUrl}`,
+    ...(safeUrl ? [`URL:${safeUrl}`] : []),
     'BEGIN:VALARM',
     'ACTION:DISPLAY',
     `DESCRIPTION:${escapeIcsText(input.alarmDescription || input.summary)}`,
@@ -203,12 +208,53 @@ export function generateIcsEvent(input: IcsEventInput): string {
 }
 
 /**
- * Validates that a calendar event URL points only to an https/http Instagram or Reeler URL.
+ * Validates that a calendar destination URL uses HTTPS, has no embedded credentials or
+ * explicit port, and targets an explicitly allowlisted Instagram domain.
  */
 export function sanitizeCalendarDestinationUrl(rawUrl: string): string {
-  const parsed = new URL(String(rawUrl || '').trim());
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error('Invalid calendar destination URL protocol');
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    throw new Error('Calendar destination URL is empty');
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Invalid calendar destination URL protocol: HTTPS required');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Calendar destination URL must not contain credentials');
+  }
+  if (parsed.port) {
+    throw new Error('Calendar destination URL must not specify a custom port');
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!ALLOWED_INSTAGRAM_HOSTS.has(hostname)) {
+    throw new Error(`Disallowed calendar destination hostname: ${hostname}`);
   }
   return parsed.toString();
+}
+
+/**
+ * Resolves a safe Instagram destination URL from a stored URL or falls back to a canonical URL
+ * built from a validated shortcode. Returns null if neither is safe/valid.
+ */
+export function resolveSafeCalendarDestinationUrl(params: {
+  rawUrl?: string | null;
+  shortcode?: string | null;
+  mediaType?: 'reel' | 'post';
+}): string | null {
+  if (params.rawUrl) {
+    try {
+      return sanitizeCalendarDestinationUrl(params.rawUrl);
+    } catch {
+      // Fall through to validated shortcode canonical fallback
+    }
+  }
+  const cleanShortcode = String(params.shortcode || '').trim();
+  if (VALID_SHORTCODE_PATTERN.test(cleanShortcode)) {
+    const segment = params.mediaType === 'post' ? 'p' : 'reel';
+    return sanitizeCalendarDestinationUrl(
+      `https://www.instagram.com/${segment}/${cleanShortcode}/`,
+    );
+  }
+  return null;
 }

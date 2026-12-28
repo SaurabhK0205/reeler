@@ -1,12 +1,34 @@
 import crypto from 'node:crypto';
 import { Repository } from '../db/repository.ts';
+import { isSameInstant } from '../utils/duration.ts';
 import { isPlaceholderCreator } from '../utils/reelMessages.ts';
 import { isValidTimeZone } from '../utils/timezone.ts';
 import {
   generateGoogleCalendarUrl,
   generateIcsEvent,
-  sanitizeCalendarDestinationUrl,
+  resolveSafeCalendarDestinationUrl,
 } from '../utils/calendarExport.ts';
+
+const reelIssueLocks = new Map<string, Promise<unknown>>();
+
+async function serializeReelExportOp<T>(reelId: string, op: () => Promise<T>): Promise<T> {
+  const prev = reelIssueLocks.get(reelId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => current);
+  reelIssueLocks.set(reelId, chained);
+  await prev;
+  try {
+    return await op();
+  } finally {
+    release();
+    if (reelIssueLocks.get(reelId) === chained) {
+      reelIssueLocks.delete(reelId);
+    }
+  }
+}
 
 const EXPORT_TOKEN_BYTES = 32; // 256 bits of entropy
 const MIN_EXPORT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -25,7 +47,7 @@ export interface ResolvedCalendarExport {
   formattedReminderTime: string;
   timeZone: string;
   title: string;
-  canonicalInstagramUrl: string;
+  canonicalInstagramUrl: string | null;
   googleCalendarUrl: string;
   icsPayload: string;
 }
@@ -101,32 +123,46 @@ export class CalendarExportService {
     }
 
     const safeZone = isValidTimeZone(params.timeZone) ? params.timeZone : 'UTC';
-    if (params.revokeExistingForReel !== false) {
-      await Repository.revokeCalendarExportTokensForReel(cleanReelId, cleanSenderId);
-    }
+    const targetIso = params.targetDate.toISOString();
 
-    const token = crypto.randomBytes(EXPORT_TOKEN_BYTES).toString('base64url');
-    const tokenHash = hashCalendarExportToken(token);
-    const nowMs = Date.now();
-    const expiresAtMs = Math.max(
-      nowMs + MIN_EXPORT_TTL_MS,
-      params.targetDate.getTime() + POST_EVENT_GRACE_MS,
-    );
-    const expiresAt = new Date(expiresAtMs).toISOString();
-    const eventUid = `${crypto.randomUUID()}@reeler.er-reeler.workers.dev`;
+    return serializeReelExportOp(cleanReelId, async () => {
+      const currentReel = await Repository.getSavedItemById(cleanReelId);
+      if (
+        !currentReel ||
+        currentReel.instagram_sender_id !== cleanSenderId ||
+        currentReel.watch_status !== 'watch_later' ||
+        (currentReel.next_reminder_at && !isSameInstant(currentReel.next_reminder_at, targetIso))
+      ) {
+        throw new Error('Stale reminder schedule; skipping calendar export token issuance');
+      }
 
-    await Repository.createCalendarExportToken({
-      token_hash: tokenHash,
-      saved_reel_id: cleanReelId,
-      instagram_sender_id: cleanSenderId,
-      reminder_target_at: params.targetDate.toISOString(),
-      timezone: safeZone,
-      event_uid: eventUid,
-      expires_at: expiresAt,
+      if (params.revokeExistingForReel !== false) {
+        await Repository.revokeCalendarExportTokensForReel(cleanReelId, cleanSenderId);
+      }
+
+      const token = crypto.randomBytes(EXPORT_TOKEN_BYTES).toString('base64url');
+      const tokenHash = hashCalendarExportToken(token);
+      const nowMs = Date.now();
+      const expiresAtMs = Math.max(
+        nowMs + MIN_EXPORT_TTL_MS,
+        params.targetDate.getTime() + POST_EVENT_GRACE_MS,
+      );
+      const expiresAt = new Date(expiresAtMs).toISOString();
+      const eventUid = `${crypto.randomUUID()}@reeler.er-reeler.workers.dev`;
+
+      await Repository.createCalendarExportToken({
+        token_hash: tokenHash,
+        saved_reel_id: cleanReelId,
+        instagram_sender_id: cleanSenderId,
+        reminder_target_at: targetIso,
+        timezone: safeZone,
+        event_uid: eventUid,
+        expires_at: expiresAt,
+      });
+
+      const exportUrl = `${resolvePublicBaseUrl()}/calendar/reminder/${encodeURIComponent(token)}`;
+      return { token, exportUrl, expiresAt };
     });
-
-    const exportUrl = `${resolvePublicBaseUrl()}/calendar/reminder/${encodeURIComponent(token)}`;
-    return { token, exportUrl, expiresAt };
   }
 
   /**
@@ -162,6 +198,12 @@ export class CalendarExportService {
     if (!reel || reel.instagram_sender_id !== record.instagram_sender_id) {
       return { ok: false, reason: 'unavailable' };
     }
+    if (
+      reel.watch_status !== 'watch_later' ||
+      (reel.next_reminder_at && !isSameInstant(reel.next_reminder_at, record.reminder_target_at))
+    ) {
+      return { ok: false, reason: 'revoked' };
+    }
 
     const startDate = new Date(record.reminder_target_at);
     if (Number.isNaN(startDate.getTime())) {
@@ -171,11 +213,14 @@ export class CalendarExportService {
     const mediaType: 'reel' | 'post' = reel.media_type === 'post' ? 'post' : 'reel';
     const mediaNoun: 'Reel' | 'Post' = mediaType === 'post' ? 'Post' : 'Reel';
     const title = `Reeler: Your saved Instagram ${mediaNoun} is ready`;
-    const canonicalInstagramUrl = sanitizeCalendarDestinationUrl(
-      reel.reel_url ||
-        `https://www.instagram.com/${mediaType === 'post' ? 'p' : 'reel'}/${encodeURIComponent(reel.shortcode)}/`,
-    );
-    const description = `You asked Reeler to remind you about this saved Instagram ${mediaNoun}. Open the original content: ${canonicalInstagramUrl}`;
+    const canonicalInstagramUrl = resolveSafeCalendarDestinationUrl({
+      rawUrl: reel.reel_url,
+      shortcode: reel.shortcode,
+      mediaType,
+    });
+    const description = canonicalInstagramUrl
+      ? `You asked Reeler to remind you about this saved Instagram ${mediaNoun}. Open the original content: ${canonicalInstagramUrl}`
+      : `You asked Reeler to remind you about this saved Instagram ${mediaNoun}.`;
     const safeZone = isValidTimeZone(record.timezone) ? record.timezone : 'UTC';
 
     const creatorHandle =
@@ -196,7 +241,7 @@ export class CalendarExportService {
       timeZone: safeZone,
       summary: title,
       description,
-      url: canonicalInstagramUrl,
+      url: canonicalInstagramUrl ?? undefined,
       alarmDescription: `Reeler: Saved Instagram ${mediaNoun} reminder`,
     });
 

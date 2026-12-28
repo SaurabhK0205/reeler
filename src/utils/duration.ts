@@ -187,9 +187,8 @@ function addCalendarMonths(
  */
 export function isAmbiguousNumericDate(rawText: string): string | null {
   if (!rawText) return null;
-  const text = rawText.trim();
-  if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}\b/.test(text)) return null;
-  const m = text.match(/\b(\d{1,2})[-/](\d{1,2})(?:[-/](\d{4}))?\b/);
+  const textWithoutIso = rawText.trim().replace(/\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b/g, ' ');
+  const m = textWithoutIso.match(/\b(\d{1,2})[-/](\d{1,2})(?:[-/](\d{4}))?\b/);
   if (!m) return null;
   const first = parseInt(m[1], 10);
   const second = parseInt(m[2], 10);
@@ -286,9 +285,12 @@ export function parseDuration(
 
     let targetDate: Date;
     let effectiveMs: number;
+    const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
     if (parsedUnit.calendarMonths !== undefined) {
+      if (parsedUnit.calendarMonths > 1200) return null;
       const baseParts = getTimeInZone(baseDate, safeZone);
       const nextParts = addCalendarMonths(baseParts, parsedUnit.calendarMonths);
+      if (nextParts.year < 1970 || nextParts.year > 9999) return null;
       if (explicitTimeText) {
         const t = parseTimePart(explicitTimeText);
         if (!t) return null;
@@ -297,30 +299,36 @@ export function parseDuration(
         nextParts.second = 0;
       }
       targetDate = zonedDateTimeToUtc(nextParts, safeZone);
+      if (Number.isNaN(targetDate.getTime())) return null;
       effectiveMs = targetDate.getTime() - now.getTime();
       if (effectiveMs <= 0) return null;
     } else {
-      const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
       const baseMs = parsedUnit.ms!;
+      if (baseMs > 100 * 365 * TWENTY_FOUR_HOURS_MS) return null;
       if (explicitTimeText) {
         const t = parseTimePart(explicitTimeText);
         if (!t) return null;
         const shiftedParts = getTimeInZone(new Date(baseDate.getTime() + baseMs), safeZone);
+        if (shiftedParts.year < 1970 || shiftedParts.year > 9999) return null;
         targetDate = zonedDateTimeToUtc(
           { ...shiftedParts, hour: t.hour, minute: t.minute, second: 0 },
           safeZone,
         );
+        if (Number.isNaN(targetDate.getTime())) return null;
         effectiveMs = targetDate.getTime() - now.getTime();
         if (effectiveMs <= 0) return null;
       } else {
-        effectiveMs =
-          baseDate === now && baseMs === TWENTY_FOUR_HOURS_MS
-            ? TWENTY_FOUR_HOURS_MS - 2 * 60 * 1000
-            : baseMs;
-        targetDate = new Date(baseDate.getTime() + effectiveMs);
+        targetDate = new Date(baseDate.getTime() + baseMs);
+        if (Number.isNaN(targetDate.getTime())) return null;
         effectiveMs = targetDate.getTime() - now.getTime();
         if (effectiveMs <= 0) return null;
       }
+    }
+
+    // Clamp exact 24h reminders to 23h 58m regardless of whether explicit time was given
+    if (baseDate === now && effectiveMs === TWENTY_FOUR_HOURS_MS) {
+      effectiveMs = TWENTY_FOUR_HOURS_MS - 2 * 60 * 1000;
+      targetDate = new Date(now.getTime() + effectiveMs);
     }
 
     return {

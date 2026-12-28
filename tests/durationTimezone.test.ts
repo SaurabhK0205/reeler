@@ -635,6 +635,19 @@ test('parseDuration handles arbitrary days, weeks, calendar months/years, end-of
   assert.strictEqual(isAmbiguousNumericDate('2027-01-12'), null);
   assert.strictEqual(isAmbiguousNumericDate('25/01/2027'), null);
 
+  // Complete ISO dates inside compound expressions must not trigger ambiguity
+  const compoundIso = parseDuration('2h after 2027-01-12', ref, 'UTC');
+  assert.ok(compoundIso);
+  assert.strictEqual(compoundIso.targetDate.toISOString(), '2027-01-12T12:00:00.000Z');
+
+  // Out-of-range offsets must return null instead of throwing RangeError
+  assert.strictEqual(parseDuration('300000 years', ref, 'UTC'), null);
+
+  // Exact 24h with explicit time still clamps to 23h 58m
+  const exactWithTime = parseDuration('1 day at 10am', new Date('2026-12-27T10:00:00.000Z'), 'UTC');
+  assert.ok(exactWithTime);
+  assert.strictEqual(exactWithTime.seconds, 23 * 3600 + 58 * 60);
+
   // Impossible calendar dates and past dates rejected
   assert.strictEqual(parseDuration('2027-02-29', ref, 'UTC'), null);
   assert.strictEqual(parseDuration('2027-04-31', ref, 'UTC'), null);

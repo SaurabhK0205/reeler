@@ -21,7 +21,7 @@
 2. **Pure Utilities (`src/utils/duration.ts`, `src/utils/calendarExport.ts`):**
    - Extend `src/utils/duration.ts` with calendar-accurate month/year arithmetic in the user's IANA timezone (clamping end-of-month e.g. Jan 31 + 1m -> Feb 28/29, Feb 29 + 1y -> Feb 28), `<rel> at <time>`, `on the 12th`, `12 January 2027`, `January 12, 2027`, and explicit ambiguity detection (`isAmbiguousNumericDate`) for inputs like `12/01/2027` so the bot asks for clarification (`YYYY-MM-DD` or `Jan 12, 2027`).
    - Preserve the `23h 58m` clamp for exact `24h` / `1 day`.
-   - Add `src/utils/calendarExport.ts` with RFC 5545 escaping, UTF-8 75-octet line folding, `CRLF` ICS generation (`VALARM` `TRIGGER:PT0S`), and `URL`/`URLSearchParams` Google Calendar template URL generation (`calendar.google.com`).
+   - Add `src/utils/calendarExport.ts` with RFC 5545 escaping, UTF-8 75-octet line folding, `CRLF` ICS generation (UTC `DTSTART`/`DTEND` so no `VTIMEZONE` block is required, `VALARM` `TRIGGER:PT0S`), strict HTTPS-only Instagram destination URL allowlisting (`sanitizeCalendarDestinationUrl` / `resolveSafeCalendarDestinationUrl`), and `URL`/`URLSearchParams` Google Calendar template URL generation (`calendar.google.com`).
 3. **Service (`src/services/calendarExportService.ts`):**
    - Issues 256-bit (`32` random bytes, `base64url`) opaque tokens, stores SHA-256 hashes, revokes previous tokens for a reel when rescheduled, validates ownership + non-expired + non-revoked + non-deleted sender/item on lookup, and builds export view models + ICS payloads.
 4. **Routes & Export Page (`src/server.ts`, `src/worker.ts`):**
@@ -37,6 +37,7 @@
 - Lookup verifies `token.instagram_sender_id === reel.instagram_sender_id`, `revoked_at === null`, `expires_at > now`, and sender not deleted.
 - Zero internal IDs, sender IDs, shortcodes, or raw Instagram captions are leaked in ICS/URLs or error responses.
 - Token-bearing routes set `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and `noindex, nofollow`.
+- Destination URLs are strictly validated (HTTPS only, no credentials, no custom ports, explicit allowlist of official Instagram domains, or safe shortcode canonical fallback / omission).
 
 ## 4. Acceptance Criteria & Tests
 

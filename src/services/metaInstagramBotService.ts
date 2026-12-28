@@ -951,7 +951,12 @@ export class MetaInstagramBotService {
     );
     if (!isScheduleBeyond24Hours(params.targetDate)) return reply;
     const calendarLine = calendarUrl ? `\n\nAdd to Calendar: ${calendarUrl}` : '';
-    return `${reply}${calendarLine}\n\n${format24HourWindowNotice()}`;
+    const notice = format24HourWindowNotice();
+    const withBoth = `${reply}${calendarLine}\n\n${notice}`;
+    if (withBoth.length <= 940) return withBoth;
+    const withCalendarOnly = `${reply}${calendarLine}`;
+    if (withCalendarOnly.length <= 940) return withCalendarOnly;
+    return reply;
   }
 
   async maybeSendNotificationOptInPrompt(
@@ -2416,6 +2421,15 @@ export class MetaInstagramBotService {
         const { shortcode, pathType, matchedText } = mediaLink;
         const remaining = text.replace(matchedText, '').trim();
         const isRetryAttempt = delivery && 'pinnedShareDuration' in delivery.retryState;
+        const ambiguousInShare = !isRetryAttempt ? isAmbiguousNumericDate(remaining) : null;
+        if (ambiguousInShare) {
+          await this.deliverReply(
+            senderId,
+            `Could not tell whether "${ambiguousInShare}" is day/month or month/day. Please reply with "YYYY-MM-DD" or e.g. "Jan 12, 2027".`,
+            delivery,
+          );
+          return;
+        }
         let customDuration = isRetryAttempt
           ? delivery.retryState.pinnedShareDuration
           : parseDuration(remaining, new Date(), senderTz);
@@ -3690,6 +3704,15 @@ export class MetaInstagramBotService {
         return;
       }
       if (targetedUpdate.invalidDurationText) {
+        const ambiguousTarget = isAmbiguousNumericDate(targetedUpdate.invalidDurationText);
+        if (ambiguousTarget) {
+          await this.deliverReply(
+            senderId,
+            `Could not tell whether "${ambiguousTarget}" is day/month or month/day. Please reply with "YYYY-MM-DD" or e.g. "Jan 12, 2027".`,
+            delivery,
+          );
+          return;
+        }
         await this.deliverReply(
           senderId,
           `ℹ️ Could not understand reminder time "${targetedUpdate.invalidDurationText}". Reply with a valid time (e.g. "30m", "2h", "tomorrow at 5pm").`,
