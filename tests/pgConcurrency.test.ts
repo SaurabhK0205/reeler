@@ -1560,7 +1560,11 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
       } catch (err: any) {
         staleScheduleCaught = /CALENDAR_EXPORT_STALE_SCHEDULE/.test(String(err?.message || ''));
       }
-      assert.strictEqual(staleScheduleCaught, true, 'RPC must reject stale reminder_target_at inside transaction');
+      assert.strictEqual(
+        staleScheduleCaught,
+        true,
+        'RPC must reject stale reminder_target_at inside transaction',
+      );
 
       // Wrong sender inside RPC must fail with CALENDAR_EXPORT_UNAVAILABLE_OWNER
       let wrongOwnerCaught = false;
@@ -1574,7 +1578,11 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
       } catch (err: any) {
         wrongOwnerCaught = /CALENDAR_EXPORT_UNAVAILABLE_OWNER/.test(String(err?.message || ''));
       }
-      assert.strictEqual(wrongOwnerCaught, true, 'RPC must reject owner mismatch inside transaction');
+      assert.strictEqual(
+        wrongOwnerCaught,
+        true,
+        'RPC must reject owner mismatch inside transaction',
+      );
 
       // Failed replacement insert (missing reel) must not revoke existing valid token_b
       let calInsertFailed = false;
@@ -1653,6 +1661,142 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
         0,
         'delete_sender_data_atomic must hard-delete calendar_export_tokens with zero leaked rows',
       );
+
+      // Phase 4E: revoke_calendar_export_tokens_if_schedule_matches must NOT revoke a newer >24h token
+      const condSender = `cond_rev_pg_${tag}`;
+      const condShortIso = new Date(Date.now() + 3600 * 1000).toISOString();
+      const condLongIso = new Date(Date.now() + 5 * 86400 * 1000).toISOString();
+      const condReelId = await runPsql(`
+        INSERT INTO public.saved_reels (
+          instagram_media_id, reel_url, shortcode, creator_id, instagram_sender_id,
+          taken_at, first_detected_at, save_order_rank, watch_status, next_reminder_at, reminder_interval_seconds
+        ) VALUES (
+          'pg_cond_${tag}', 'https://www.instagram.com/reel/PgCond${tag}/', 'PgCond${tag}',
+          '${creatorId}', '${condSender}', now(), now(), 1, 'watch_later', '${condLongIso}'::timestamptz, 432000
+        ) RETURNING id;
+      `);
+      await runPsql(`
+        SELECT public.replace_calendar_export_token(
+          'cond_tok_${tag}', '${condReelId}'::uuid, '${condSender}',
+          '${condLongIso}'::timestamptz, 'UTC', 'uid_cond_${tag}', now() + interval '30 days', true
+        );
+      `);
+      const sessCondLock = new PsqlSession(TEST_DB_URL);
+      try {
+        await sessCondLock.exec('BEGIN;');
+        await sessCondLock.exec(
+          `SELECT public.replace_calendar_export_token(
+            'cond_tok2_${tag}', '${condReelId}'::uuid, '${condSender}',
+            '${condLongIso}'::timestamptz, 'UTC', 'uid_cond2_${tag}', now() + interval '30 days', true
+          );`,
+        );
+        const staleRevokePromise = runPsql(
+          `SELECT public.revoke_calendar_export_tokens_if_schedule_matches('${condReelId}'::uuid, '${condSender}', '${condShortIso}'::timestamptz);`,
+        );
+        await waitForQueryLockWaiter('revoke_calendar_export_tokens_if_schedule_matches');
+        await sessCondLock.exec('COMMIT;');
+        assert.strictEqual(
+          Number(await staleRevokePromise),
+          0,
+          'Stale short-schedule revocation must return 0 and preserve >24h token',
+        );
+        assert.strictEqual(
+          await runPsql(
+            `SELECT token_hash FROM public.calendar_export_tokens WHERE saved_reel_id = '${condReelId}'::uuid AND revoked_at IS NULL;`,
+          ),
+          `cond_tok2_${tag}`,
+        );
+      } finally {
+        await sessCondLock.close();
+      }
+
+      // Schedule revision state transitions in PostgreSQL:
+      // 1) replace_calendar_export_token records saved_reels.schedule_revision
+      const tokRev = Number(
+        await runPsql(
+          `SELECT schedule_revision FROM public.calendar_export_tokens WHERE token_hash = 'cond_tok2_${tag}';`,
+        ),
+      );
+      assert.strictEqual(tokRev, 1, 'Initial token must record schedule_revision = 1');
+
+      // 2) Recurrence advancement + metadata update keep schedule_revision = 1
+      await runPsql(`
+        UPDATE public.saved_reels
+        SET last_reminded_at = now(),
+            next_reminder_at = now() + interval '24 hours',
+            reminder_delivery_status = 'scheduled',
+            caption = 'Metadata updated after send',
+            updated_at = now() + interval '1 second'
+        WHERE id = '${condReelId}'::uuid;
+      `);
+      assert.strictEqual(
+        Number(
+          await runPsql(
+            `SELECT schedule_revision FROM public.saved_reels WHERE id = '${condReelId}'::uuid;`,
+          ),
+        ),
+        1,
+        'Recurrence advancement and metadata update must preserve schedule_revision = 1',
+      );
+
+      // 3) Explicit reschedule increments schedule_revision atomically, invalidating old token revision
+      const sessRev1 = new PsqlSession(TEST_DB_URL);
+      const sessRev2 = new PsqlSession(TEST_DB_URL);
+      try {
+        await sessRev1.exec('BEGIN;');
+        const r1 = await sessRev1.exec(
+          `UPDATE public.saved_reels
+           SET next_reminder_at = now() + interval '4 days',
+               schedule_revision = schedule_revision + 1
+           WHERE id = '${condReelId}'::uuid AND schedule_revision = 1
+           RETURNING schedule_revision;`,
+        );
+        assert.strictEqual(Number(r1), 2);
+        const r2Promise = sessRev2.exec(
+          `UPDATE public.saved_reels
+           SET next_reminder_at = now() + interval '6 days',
+               schedule_revision = schedule_revision + 1
+           WHERE id = '${condReelId}'::uuid AND schedule_revision = 1
+           RETURNING schedule_revision;`,
+        );
+        await waitForQueryLockWaiter('schedule_revision = schedule_revision + 1');
+        await sessRev1.exec('COMMIT;');
+        const r2 = await r2Promise;
+        assert.strictEqual(
+          r2,
+          '',
+          'Concurrent schedule mutation against stale schedule_revision = 1 must update 0 rows',
+        );
+        assert.strictEqual(
+          Number(
+            await runPsql(
+              `SELECT schedule_revision FROM public.saved_reels WHERE id = '${condReelId}'::uuid;`,
+            ),
+          ),
+          2,
+        );
+
+        // 4) replace_calendar_export_token captures updated schedule_revision = 2 on the new token
+        const newTargetIso = await runPsql(
+          `SELECT next_reminder_at AT TIME ZONE 'UTC' FROM public.saved_reels WHERE id = '${condReelId}'::uuid;`,
+        );
+        await runPsql(`
+          SELECT public.replace_calendar_export_token(
+            'cond_tok_rev2_${tag}', '${condReelId}'::uuid, '${condSender}',
+            ('${newTargetIso}' || '+00')::timestamptz, 'UTC', 'uid_rev2_${tag}', now() + interval '30 days', true
+          );
+        `);
+        assert.strictEqual(
+          await runPsql(
+            `SELECT schedule_revision FROM public.calendar_export_tokens WHERE token_hash = 'cond_tok_rev2_${tag}';`,
+          ),
+          '2',
+          'replace_calendar_export_token must bind new token to schedule_revision = 2',
+        );
+      } finally {
+        await sessRev1.close();
+        await sessRev2.close();
+      }
     } finally {
       await sessTokA.close();
     }

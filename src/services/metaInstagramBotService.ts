@@ -328,6 +328,14 @@ interface WebhookRetryState {
     targetIso: string;
     timeZone: string;
   } | null;
+  /** Preserves beyond-24h notification opt-in prompt context when calendar provisioning deferred. */
+  pendingNotificationOptIn?: {
+    recipientId: string;
+    reelId: string;
+    timeZone: string;
+  } | null;
+  /** Preserves targeted creator context across retries when clarifying an ambiguous update date. */
+  pinnedTargetedClarificationCreator?: string | null;
 }
 
 interface WebhookDeliveryContext {
@@ -364,6 +372,11 @@ interface PendingWebhookReply {
     targetIso: string;
     timeZone: string;
   } | null;
+  pendingNotificationOptIn?: {
+    recipientId: string;
+    reelId: string;
+    timeZone: string;
+  } | null;
 }
 
 interface InFlightShareContext {
@@ -392,6 +405,23 @@ export class MetaInstagramBotService {
   private lastConfirmedAdditionReelId = new Map<string, string>();
   private reshareChoiceDeadlines = new Map<string, number>();
   private recentReshareReelIds = new Map<string, number>();
+  private pendingTargetedDateClarifications = new Map<
+    string,
+    { targetCreator: string; expiresAt: number }
+  >();
+
+  private setPendingTargetedDateClarification(senderId: string, targetCreator: string): void {
+    if (
+      this.pendingTargetedDateClarifications.size >= MetaInstagramBotService.MAX_RECENT_ADDITIONS
+    ) {
+      const oldest = this.pendingTargetedDateClarifications.keys().next().value;
+      if (oldest !== undefined) this.pendingTargetedDateClarifications.delete(oldest);
+    }
+    this.pendingTargetedDateClarifications.set(senderId, {
+      targetCreator,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+  }
 
   private recordReshareInteraction(reelId: string): void {
     if (this.recentReshareReelIds.size >= MetaInstagramBotService.MAX_RECENT_ADDITIONS) {
@@ -501,6 +531,7 @@ export class MetaInstagramBotService {
     this.lastConfirmedAdditionReelId.clear();
     this.reshareChoiceDeadlines.clear();
     this.recentReshareReelIds.clear();
+    this.pendingTargetedDateClarifications.clear();
   }
 
   private async persistAndScheduleDeferredPromptRetry(
@@ -838,6 +869,7 @@ export class MetaInstagramBotService {
     isStatusReply?: boolean,
     expectedNextReminderAt?: string | null,
     calendarExportRef?: PendingWebhookReply['calendarExportRef'],
+    pendingNotificationOptIn?: PendingWebhookReply['pendingNotificationOptIn'],
   ): void {
     const now = Date.now();
     if (this.pendingRepliesByMid.size >= WEBHOOK_PENDING_REPLY_MAX_ENTRIES) {
@@ -858,6 +890,7 @@ export class MetaInstagramBotService {
       expiresAt: now + WEBHOOK_PENDING_REPLY_TTL_MS,
       ...(otpCode ? { otpCode } : {}),
       ...(calendarExportRef ? { calendarExportRef } : {}),
+      ...(pendingNotificationOptIn ? { pendingNotificationOptIn } : {}),
       ...(targetReelId
         ? {
             targetReelId,
@@ -1026,7 +1059,11 @@ export class MetaInstagramBotService {
       }
   > {
     if (!isScheduleBeyond24Hours(targetDate)) {
-      await Repository.revokeCalendarExportTokensForReel(savedReelId, senderId).catch(() => {});
+      await Repository.revokeCalendarExportTokensIfScheduleMatches(
+        savedReelId,
+        senderId,
+        targetDate.toISOString(),
+      ).catch(() => 0);
       return { status: 'not_beyond_24h' };
     }
     const calendarExportRef = {
@@ -1083,6 +1120,11 @@ export class MetaInstagramBotService {
       });
       if (params.delivery) {
         params.delivery.retryState.pendingCalendarExportRef = handoff.calendarExportRef;
+        params.delivery.retryState.pendingNotificationOptIn = {
+          recipientId: params.senderId,
+          reelId: params.savedReelId,
+          timeZone: params.timeZone,
+        };
         params.delivery.anyDeliveryFailed = true;
         params.delivery.unsentMessages.push(deferredReply);
       }
@@ -1853,6 +1895,16 @@ export class MetaInstagramBotService {
           }
         }
         if (!failed) {
+          if (
+            pending.pendingNotificationOptIn &&
+            pending.pendingNotificationOptIn.recipientId === senderId
+          ) {
+            await this.maybeSendNotificationOptInPrompt(
+              pending.pendingNotificationOptIn.recipientId,
+              pending.pendingNotificationOptIn.reelId,
+              pending.pendingNotificationOptIn.timeZone,
+            ).catch(() => {});
+          }
           this.markWebhookMidCompleted(opId);
           if (persistInInboxMode) {
             await Repository.clearWebhookOperationPendingReplies(opId);
@@ -1871,6 +1923,7 @@ export class MetaInstagramBotService {
           isStatusReply: pending.isStatusReply,
           expectedNextReminderAt: pending.expectedNextReminderAt,
           calendarExportRef: pending.calendarExportRef ?? null,
+          pendingNotificationOptIn: pending.pendingNotificationOptIn ?? null,
         };
         this.recordPendingWebhookReplies(
           opId,
@@ -1882,6 +1935,7 @@ export class MetaInstagramBotService {
           pending.isStatusReply,
           pending.expectedNextReminderAt,
           pending.calendarExportRef ?? null,
+          pending.pendingNotificationOptIn ?? null,
         );
         if (!pending.otpCode) {
           if (persistInInboxMode) {
@@ -2012,6 +2066,7 @@ export class MetaInstagramBotService {
               isStatusReply,
               expectedNextReminderAt: delivery.retryState.expectedNextReminderAt,
               calendarExportRef: delivery.retryState.pendingCalendarExportRef ?? null,
+              pendingNotificationOptIn: delivery.retryState.pendingNotificationOptIn ?? null,
             };
             this.recordPendingWebhookReplies(
               opId,
@@ -2023,6 +2078,7 @@ export class MetaInstagramBotService {
               isStatusReply,
               delivery.retryState.expectedNextReminderAt,
               delivery.retryState.pendingCalendarExportRef ?? null,
+              delivery.retryState.pendingNotificationOptIn ?? null,
             );
             if (!delivery.issuedOtpCode) {
               if (persistInInboxMode) {
@@ -2614,6 +2670,7 @@ export class MetaInstagramBotService {
       return;
     }
     if (mediaLink) {
+      this.pendingTargetedDateClarifications.delete(senderId);
       const currentShareId = `share_${senderId}_${Date.now()}_${Math.random()}`;
       const shareCtx: InFlightShareContext = {
         shareId: currentShareId,
@@ -3934,6 +3991,7 @@ export class MetaInstagramBotService {
     const targetedUpdate = parseTargetedReminderUpdateCommand(text, new Date(), senderTz);
     if (targetedUpdate) {
       if (targetedUpdate.invalidCreatorTarget) {
+        this.pendingTargetedDateClarifications.delete(senderId);
         await this.deliverReply(
           senderId,
           `ℹ️ Could not find a valid creator handle in "${targetedUpdate.invalidCreatorTarget}". Reply e.g. "update reminder for @[creator] to 2h".`,
@@ -3944,6 +4002,11 @@ export class MetaInstagramBotService {
       if (targetedUpdate.invalidDurationText) {
         const ambiguousTarget = isAmbiguousNumericDate(targetedUpdate.invalidDurationText);
         if (ambiguousTarget) {
+          if (targetedUpdate.targetCreator) {
+            this.setPendingTargetedDateClarification(senderId, targetedUpdate.targetCreator);
+          } else {
+            this.pendingTargetedDateClarifications.delete(senderId);
+          }
           await this.deliverReply(
             senderId,
             `Could not tell whether "${ambiguousTarget}" is day/month or month/day. Please reply with "YYYY-MM-DD" or e.g. "Jan 12, 2027".`,
@@ -3951,6 +4014,7 @@ export class MetaInstagramBotService {
           );
           return;
         }
+        this.pendingTargetedDateClarifications.delete(senderId);
         await this.deliverReply(
           senderId,
           `ℹ️ Could not understand reminder time "${targetedUpdate.invalidDurationText}". Reply with a valid time (e.g. "30m", "2h", "tomorrow at 5pm").`,
@@ -3960,6 +4024,7 @@ export class MetaInstagramBotService {
       }
 
       if (targetedUpdate.targetCreator && targetedUpdate.duration) {
+        this.pendingTargetedDateClarifications.delete(senderId);
         const isSenderAdmin = Boolean(this.adminUserId && senderId === this.adminUserId);
         let targetReel: SavedReel | null = delivery?.retryState?.pinnedDurationTargetReel ?? null;
         if (!targetReel) {
@@ -4079,6 +4144,121 @@ export class MetaInstagramBotService {
     if (customDuration) {
       const activeShare = this.inFlightShares.get(senderId);
       const pinnedTargetId = delivery?.retryState?.pinnedTargetReelId;
+      if (!activeShare && !pinnedTargetId) {
+        const pendingClarification = this.pendingTargetedDateClarifications.get(senderId);
+        const clarifiedCreator =
+          delivery?.retryState?.pinnedTargetedClarificationCreator ??
+          (pendingClarification && pendingClarification.expiresAt > Date.now()
+            ? pendingClarification.targetCreator
+            : null);
+        if (clarifiedCreator) {
+          this.pendingTargetedDateClarifications.delete(senderId);
+          const isSenderAdmin = Boolean(this.adminUserId && senderId === this.adminUserId);
+          let targetReel: SavedReel | null =
+            delivery?.retryState?.pinnedDurationTargetReel !== undefined
+              ? delivery.retryState.pinnedDurationTargetReel
+              : null;
+          if (delivery && delivery.retryState.pinnedDurationTargetReel === undefined) {
+            targetReel = await Repository.getActiveWatchLaterReelForCreator(
+              senderId,
+              clarifiedCreator,
+              {
+                includeUnattributedFallback: isSenderAdmin,
+                fallbackToUnattributedItem: true,
+                preferredReelId: this.lastConfirmedAdditionReelId.get(senderId),
+              },
+            );
+            delivery.retryState.pinnedDurationTargetReel = targetReel;
+            delivery.retryState.pinnedDuration = customDuration;
+            delivery.retryState.pinnedDurationUpdatesReshare = true;
+            delivery.retryState.pinnedTargetedCreator = clarifiedCreator;
+            delivery.retryState.pinnedTargetedClarificationCreator = clarifiedCreator;
+            if (targetReel && (targetReel as any).pendingNewCreator) {
+              delivery.retryState.pinnedPendingNewCreator = (targetReel as any).pendingNewCreator;
+            }
+          }
+          if (!targetReel) {
+            await this.deliverReply(
+              senderId,
+              `ℹ️ Could not find an active Watch Later reel from @${clarifiedCreator}. Share a reel from @${clarifiedCreator} first to set a reminder!`,
+              delivery,
+            );
+            return;
+          }
+          const effectiveDur = delivery?.retryState?.pinnedDuration || customDuration;
+          const pendingCreator =
+            (targetReel as any).pendingNewCreator || delivery?.retryState?.pinnedPendingNewCreator;
+          const applied = await Repository.updateReminderSchedule(
+            targetReel.id,
+            effectiveDur.targetDate.toISOString(),
+            effectiveDur.seconds,
+            {
+              expectedNextReminderAt: targetReel.next_reminder_at ?? null,
+              expectedIntervalSeconds: targetReel.reminder_interval_seconds ?? null,
+              expectedAwaitingReminderChoiceUntil:
+                targetReel.awaiting_reminder_choice_until ?? null,
+              ...(targetReel.watch_status ? { expectedWatchStatus: targetReel.watch_status } : {}),
+              ...(pendingCreator ? { newCreatorId: pendingCreator.id } : {}),
+            },
+          );
+          if (applied) {
+            if (pendingCreator) {
+              targetReel.creator_id = pendingCreator.id;
+              targetReel.creator = pendingCreator;
+            }
+            this.recordReshareInteraction(targetReel.id);
+            if (delivery) {
+              delivery.stateMutated = true;
+              delivery.retryState.pinnedDurationTargetReel = targetReel;
+              delivery.retryState.expectedNextReminderAt = effectiveDur.targetDate.toISOString();
+              delivery.retryState.pinnedDurationUpdatesReshare = true;
+            }
+            const isBeyond24 = isScheduleBeyond24Hours(effectiveDur.targetDate);
+            const tzTip =
+              senderTz === 'UTC'
+                ? `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`
+                : '';
+            const { abortedStale, provisioningDeferred } =
+              await this.deliverReminderReplyWithCalendarHandoff({
+                senderId,
+                savedReelId: targetReel.id,
+                targetDate: effectiveDur.targetDate,
+                timeZone: senderTz,
+                delivery,
+                buildReply: ({ isBeyond24: beyond24, calendarUrl, noticeOverride }) =>
+                  formatReminderSetMessage(
+                    targetReel,
+                    effectiveDur.label,
+                    effectiveDur.formattedTarget,
+                    true,
+                    beyond24,
+                    calendarUrl,
+                    noticeOverride,
+                    tzTip,
+                  ),
+              });
+            if (abortedStale) return;
+            if (isBeyond24 && !provisioningDeferred) {
+              await this.maybeSendNotificationOptInPrompt(
+                senderId,
+                targetReel.id,
+                senderTz,
+                delivery,
+              );
+            }
+            return;
+          }
+          const creatorDisplay =
+            formatCreatorDisplayLabel(targetReel.creator, { includeProfileUrl: false }) ||
+            `@${clarifiedCreator}`;
+          await this.deliverReply(
+            senderId,
+            `ℹ️ Reminder schedule for ${creatorDisplay} was updated by a newer command.`,
+            delivery,
+          );
+          return;
+        }
+      }
       if (activeShare || pinnedTargetId) {
         if (activeShare && !activeShare.saveCompleted && !pinnedTargetId) {
           activeShare.acceptedDuration = customDuration;
@@ -4436,6 +4616,12 @@ export class MetaInstagramBotService {
     // 2b. Ambiguous numeric date clarification (e.g. "12/01/2027")
     const ambiguousDate = isAmbiguousNumericDate(text);
     if (ambiguousDate) {
+      const pendingTargeted = this.pendingTargetedDateClarifications.get(senderId);
+      if (pendingTargeted && pendingTargeted.expiresAt > Date.now()) {
+        this.setPendingTargetedDateClarification(senderId, pendingTargeted.targetCreator);
+      } else {
+        this.pendingTargetedDateClarifications.delete(senderId);
+      }
       await this.deliverReply(
         senderId,
         `Could not tell whether "${ambiguousDate}" is day/month or month/day. Please reply with "YYYY-MM-DD" or e.g. "Jan 12, 2027".`,
@@ -4443,6 +4629,8 @@ export class MetaInstagramBotService {
       );
       return;
     }
+
+    this.pendingTargetedDateClarifications.delete(senderId);
 
     // 3. Creator reels & posts search (e.g. "@_docthor_", "reels by @_docthor_", "posts by @the_political_compass")
     const creatorQuery = extractCreatorQueryWithFilter(text);

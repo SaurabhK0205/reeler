@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS public.saved_reels (
   telegram_chat_id TEXT,
   instagram_sender_id TEXT,
   encrypted_note TEXT,
+  schedule_revision BIGINT NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ DEFAULT now() NOT NULL,
   updated_at TIMESTAMPTZ DEFAULT now() NOT NULL
 );
@@ -323,6 +324,7 @@ CREATE TABLE IF NOT EXISTS public.calendar_export_tokens (
   reminder_target_at TIMESTAMPTZ NOT NULL,
   timezone TEXT NOT NULL,
   event_uid TEXT NOT NULL,
+  schedule_revision BIGINT NOT NULL DEFAULT 1,
   revoked_at TIMESTAMPTZ,
   expires_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -996,7 +998,7 @@ BEGIN
     RAISE EXCEPTION 'CALENDAR_EXPORT_STALE_SCHEDULE' USING ERRCODE = 'P0001';
   END IF;
 
-  SELECT id, instagram_sender_id, watch_status, next_reminder_at
+  SELECT id, instagram_sender_id, watch_status, next_reminder_at, schedule_revision
   INTO v_reel
   FROM public.saved_reels
   WHERE id = p_saved_reel_id
@@ -1024,6 +1026,7 @@ BEGIN
     reminder_target_at,
     timezone,
     event_uid,
+    schedule_revision,
     expires_at
   )
   VALUES (
@@ -1033,6 +1036,7 @@ BEGIN
     p_reminder_target_at,
     p_timezone,
     p_event_uid,
+    COALESCE(v_reel.schedule_revision, 1),
     p_expires_at
   )
   RETURNING * INTO v_row;
@@ -1047,6 +1051,58 @@ BEGIN
   END IF;
 
   RETURN v_row;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.revoke_calendar_export_tokens_if_schedule_matches(
+  p_saved_reel_id UUID,
+  p_instagram_sender_id TEXT,
+  p_expected_next_reminder_at TIMESTAMPTZ DEFAULT NULL
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_now TIMESTAMPTZ := clock_timestamp();
+  v_reel RECORD;
+  v_revoked_count INTEGER := 0;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('webhook_op:' || p_instagram_sender_id));
+  PERFORM pg_advisory_xact_lock(hashtext('calendar_export:' || p_saved_reel_id::TEXT));
+
+  SELECT id, instagram_sender_id, watch_status, next_reminder_at, schedule_revision
+  INTO v_reel
+  FROM public.saved_reels
+  WHERE id = p_saved_reel_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_reel.instagram_sender_id IS DISTINCT FROM p_instagram_sender_id THEN
+    RETURN 0;
+  END IF;
+
+  IF p_expected_next_reminder_at IS NOT NULL THEN
+    IF v_reel.watch_status <> 'watch_later'
+       OR v_reel.next_reminder_at IS DISTINCT FROM p_expected_next_reminder_at THEN
+      RETURN 0;
+    END IF;
+  ELSIF v_reel.next_reminder_at IS NOT NULL THEN
+    RETURN 0;
+  END IF;
+
+  IF v_reel.next_reminder_at IS NOT NULL AND v_reel.next_reminder_at > (v_now + INTERVAL '24 hours') THEN
+    RETURN 0;
+  END IF;
+
+  UPDATE public.calendar_export_tokens
+  SET revoked_at = v_now
+  WHERE saved_reel_id = p_saved_reel_id
+    AND instagram_sender_id = p_instagram_sender_id
+    AND revoked_at IS NULL;
+
+  GET DIAGNOSTICS v_revoked_count = ROW_COUNT;
+  RETURN v_revoked_count;
 END;
 $$;
 
@@ -1411,6 +1467,7 @@ REVOKE ALL ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BO
 REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT, BOOLEAN) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.replace_calendar_export_token(TEXT, UUID, TEXT, TIMESTAMPTZ, TEXT, TEXT, TIMESTAMPTZ, BOOLEAN) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.revoke_calendar_export_tokens_if_schedule_matches(UUID, TEXT, TIMESTAMPTZ) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.consume_vault_magic_token(TEXT) FROM PUBLIC;
@@ -1456,6 +1513,7 @@ BEGIN
     REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM anon;
     REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT, BOOLEAN) FROM anon;
     REVOKE ALL ON FUNCTION public.replace_calendar_export_token(TEXT, UUID, TEXT, TIMESTAMPTZ, TEXT, TEXT, TIMESTAMPTZ, BOOLEAN) FROM anon;
+    REVOKE ALL ON FUNCTION public.revoke_calendar_export_tokens_if_schedule_matches(UUID, TEXT, TIMESTAMPTZ) FROM anon;
     REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM anon;
     REVOKE ALL ON FUNCTION public.set_vault_pin_atomic(TEXT, TEXT) FROM anon;
     REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM anon;
@@ -1501,6 +1559,7 @@ BEGIN
     REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM authenticated;
     REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT, BOOLEAN) FROM authenticated;
     REVOKE ALL ON FUNCTION public.replace_calendar_export_token(TEXT, UUID, TEXT, TIMESTAMPTZ, TEXT, TEXT, TIMESTAMPTZ, BOOLEAN) FROM authenticated;
+    REVOKE ALL ON FUNCTION public.revoke_calendar_export_tokens_if_schedule_matches(UUID, TEXT, TIMESTAMPTZ) FROM authenticated;
     REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM authenticated;
     REVOKE ALL ON FUNCTION public.set_vault_pin_atomic(TEXT, TEXT) FROM authenticated;
     REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM authenticated;
@@ -1543,6 +1602,7 @@ BEGIN
     GRANT EXECUTE ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) TO service_role;
     GRANT EXECUTE ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT, BOOLEAN) TO service_role;
     GRANT EXECUTE ON FUNCTION public.replace_calendar_export_token(TEXT, UUID, TEXT, TIMESTAMPTZ, TEXT, TEXT, TIMESTAMPTZ, BOOLEAN) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.revoke_calendar_export_tokens_if_schedule_matches(UUID, TEXT, TIMESTAMPTZ) TO service_role;
     GRANT EXECUTE ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
     GRANT EXECUTE ON FUNCTION public.set_vault_pin_atomic(TEXT, TEXT) TO service_role;
     GRANT EXECUTE ON FUNCTION public.enqueue_webhook_events_batch(JSONB) TO service_role;

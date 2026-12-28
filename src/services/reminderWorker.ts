@@ -1115,6 +1115,7 @@ export class ReminderWorker {
                   expectedIntervalSeconds: freshReel.reminder_interval_seconds ?? null,
                   expectedIntervalHours: freshReel.reminder_interval_hours ?? null,
                   expectedClaimToken: claimToken,
+                  preserveScheduleRevision: true,
                 },
               );
               const existingCheckpoint = this.deliveredPersistenceCheckpoints.get(suppressionKey);

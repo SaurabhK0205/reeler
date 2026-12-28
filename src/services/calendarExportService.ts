@@ -10,6 +10,7 @@ import {
   redactCalendarExportUrls,
   redactCalendarExportUrlsInMessages,
   resolveSafeCalendarDestinationUrl,
+  parseScheduleRevision,
 } from '../utils/calendarExport.ts';
 export {
   CALENDAR_EXPORT_URL_PLACEHOLDER,
@@ -258,16 +259,30 @@ export class CalendarExportService {
     }
     const targetMs = Date.parse(record.reminder_target_at);
     const deliveryStatus = reel.reminder_delivery_status || '';
+    const reelRev = parseScheduleRevision(reel.schedule_revision);
+    const tokenRev = parseScheduleRevision(record.schedule_revision);
+    const sameScheduleRevision = reelRev !== null && tokenRev !== null && reelRev === tokenRev;
     const deliveryAttemptedAfterDue =
+      sameScheduleRevision &&
       Number.isFinite(targetMs) &&
       targetMs <= Date.now() &&
       ((!reel.next_reminder_at &&
         ['delivered', 'window_blocked', 'failed', 'ambiguous'].includes(deliveryStatus)) ||
         deliveryStatus === 'retry_scheduled');
+    const advancedRecurringReminder =
+      sameScheduleRevision &&
+      Number.isFinite(targetMs) &&
+      targetMs <= Date.now() &&
+      deliveryStatus === 'scheduled' &&
+      Boolean(reel.next_reminder_at) &&
+      Boolean(reel.last_reminded_at) &&
+      Date.parse(reel.last_reminded_at!) >= targetMs;
 
     if (
       reel.watch_status !== 'watch_later' ||
+      !sameScheduleRevision ||
       (!deliveryAttemptedAfterDue &&
+        !advancedRecurringReminder &&
         (!reel.next_reminder_at ||
           !isSameInstant(reel.next_reminder_at, record.reminder_target_at)))
     ) {

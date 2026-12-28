@@ -5,20 +5,25 @@
   "compatibility_date": "2026-12-24",
   "compatibility_flags": ["nodejs_compat"],
   "alias": {
-    "iconv-lite": "./src/utils/iconvLiteShim.ts"
+    "iconv-lite": "./src/utils/iconvLiteShim.ts",
   },
   "assets": {
     "directory": "./public",
-    "binding": "ASSETS"
+    "binding": "ASSETS",
   },
   "triggers": {
-    "crons": ["* * * * *"]
+    "crons": ["* * * * *"],
   },
   "observability": {
     "enabled": true,
+    "redact_query_string": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false,
+    },
     "traces": {
-      "enabled": true
-    }
+      "enabled": false,
+    },
   },
   "vars": {
     "NODE_ENV": "production",
@@ -27,13 +32,13 @@
     "META_GRAPH_API_VERSION": "v27.0",
     "TRUST_PROXY": "1",
     "ALLOW_INSECURE_WEBHOOK": "false",
-    "ALLOW_LEGACY_VAULT_TOKENS": "false"
+    "ALLOW_LEGACY_VAULT_TOKENS": "false",
   },
   "env": {
     "staging": {
       "name": "reeler-staging",
       "triggers": {
-        "crons": []
+        "crons": [],
       },
       "vars": {
         "NODE_ENV": "staging",
@@ -42,8 +47,8 @@
         "META_GRAPH_API_VERSION": "v27.0",
         "TRUST_PROXY": "1",
         "ALLOW_INSECURE_WEBHOOK": "false",
-        "ALLOW_LEGACY_VAULT_TOKENS": "false"
-      }
-    }
-  }
+        "ALLOW_LEGACY_VAULT_TOKENS": "false",
+      },
+    },
+  },
 }

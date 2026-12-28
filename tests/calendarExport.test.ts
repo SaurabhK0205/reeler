@@ -386,7 +386,9 @@ test('CalendarExportService enforces 256-bit hashed tokens, expiration, revocati
     reason: 'revoked',
   });
   await Repository.updateWatchStatus(reelA.id, 'watch_later');
-  await Repository.updateReminderSchedule(reelA.id, newTargetDate.toISOString(), 20 * 86400);
+  await Repository.updateReminderSchedule(reelA.id, newTargetDate.toISOString(), 20 * 86400, {
+    preserveScheduleRevision: true,
+  });
   assert.strictEqual((await CalendarExportService.resolveExport(issued2.token)).ok, true);
 
   // Sender deletion hard-deletes export tokens so access is completely invalidated
@@ -1356,11 +1358,29 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
     });
 
     for (const outcomeStatus of ['window_blocked', 'failed', 'ambiguous'] as const) {
-      await Repository.updateReminderSchedule(stateReel.id, duePast.toISOString(), 86400 * 3);
-      await Repository.recordReminderDeliveryOutcome(stateReel.id, 'tok', {
-        status: outcomeStatus,
-        expectedNextReminderAt: duePast.toISOString(),
+      await Repository.updateReminderSchedule(stateReel.id, duePast.toISOString(), 86400 * 3, {
+        preserveScheduleRevision: true,
       });
+      const claim = await Repository.claimDueReminder(stateReel.id, duePast.toISOString());
+      assert.ok(
+        claim.claimed && claim.claimToken,
+        `claimDueReminder should succeed for ${outcomeStatus}`,
+      );
+      const recorded = await Repository.recordReminderDeliveryOutcome(
+        stateReel.id,
+        claim.claimToken!,
+        {
+          status: outcomeStatus,
+          expectedNextReminderAt: duePast.toISOString(),
+        },
+      );
+      assert.strictEqual(
+        recorded,
+        true,
+        `recordReminderDeliveryOutcome should accept ${outcomeStatus}`,
+      );
+      const persisted = await Repository.getSavedItemById(stateReel.id);
+      assert.strictEqual(persisted?.reminder_delivery_status, outcomeStatus);
       assert.strictEqual(
         (await CalendarExportService.resolveExport(issuedStateTok.token)).ok,
         true,
@@ -1368,12 +1388,25 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
       );
     }
 
-    await Repository.updateReminderSchedule(stateReel.id, duePast.toISOString(), 86400 * 3);
-    await Repository.recordReminderDeliveryOutcome(stateReel.id, 'tok', {
-      status: 'retry_scheduled',
-      nextRetryAt: new Date(Date.now() + 120_000).toISOString(),
-      expectedNextReminderAt: duePast.toISOString(),
+    await Repository.updateReminderSchedule(stateReel.id, duePast.toISOString(), 86400 * 3, {
+      preserveScheduleRevision: true,
     });
+    const retryClaim = await Repository.claimDueReminder(stateReel.id, duePast.toISOString());
+    assert.ok(retryClaim.claimed && retryClaim.claimToken);
+    const retryRecorded = await Repository.recordReminderDeliveryOutcome(
+      stateReel.id,
+      retryClaim.claimToken!,
+      {
+        status: 'retry_scheduled',
+        nextRetryAt: new Date(Date.now() + 120_000).toISOString(),
+        expectedNextReminderAt: duePast.toISOString(),
+      },
+    );
+    assert.strictEqual(retryRecorded, true);
+    assert.strictEqual(
+      (await Repository.getSavedItemById(stateReel.id))?.reminder_delivery_status,
+      'retry_scheduled',
+    );
     assert.strictEqual(
       (await CalendarExportService.resolveExport(issuedStateTok.token)).ok,
       true,
@@ -1647,6 +1680,377 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
       ok: false,
       reason: 'revoked',
     });
+
+    // 7. Phase 1: Multi-marker redaction must never leak final bearer token
+    const multiMarker =
+      'https://evil.com/calendar/reminder/decoy123/calendar/reminder/REAL_SECRET_TOKEN_987';
+    assert.strictEqual(redactCalendarExportUrls(multiMarker), '{{REELER_CALENDAR_EXPORT_URL}}');
+    assert.ok(!redactCalendarExportUrls(multiMarker).includes('REAL_SECRET_TOKEN_987'));
+    assert.strictEqual(
+      redactCalendarExportUrls(
+        'https://reeler.er-reeler.workers.dev/calendar/reminder/TOK_ONE/calendar/reminder/TOK_TWO).',
+      ),
+      '{{REELER_CALENDAR_EXPORT_URL}}).',
+    );
+    assert.strictEqual(
+      redactCalendarExportUrls(
+        'First https://reeler.er-reeler.workers.dev/calendar/reminder/A1/calendar/reminder/B2 and second https://reeler.er-reeler.workers.dev/calendar/reminder/C3!',
+      ),
+      'First {{REELER_CALENDAR_EXPORT_URL}} and second {{REELER_CALENDAR_EXPORT_URL}}!',
+    );
+
+    // 8. Phase 3: Targeted update ambiguous date clarification preserves @bob context (never mutates @alice)
+    const senderClarify = 'sender_targeted_clarify';
+    const aliceCreator = await Repository.upsertCreator({
+      instagram_user_id: 'ig_alice_clarify',
+      username: 'alice',
+      display_name: 'Alice',
+    });
+    const bobCreator = await Repository.upsertCreator({
+      instagram_user_id: 'ig_bob_clarify',
+      username: 'bob',
+      display_name: 'Bob',
+    });
+    const bobReel = await Repository.upsertSavedReel({
+      instagram_media_id: 'dm_bob_clarify',
+      reel_url: 'https://www.instagram.com/reel/BobClarify1/',
+      shortcode: 'BobClarify1',
+      creator_id: bobCreator.id,
+      instagram_sender_id: senderClarify,
+      watch_status: 'watch_later',
+      next_reminder_at: new Date(Date.now() + 2 * 3600 * 1000).toISOString(),
+      reminder_interval_seconds: 7200,
+    });
+    const aliceOrigTarget = new Date(Date.now() + 4 * 3600 * 1000).toISOString();
+    const aliceReel = await Repository.upsertSavedReel({
+      instagram_media_id: 'dm_alice_clarify',
+      reel_url: 'https://www.instagram.com/reel/AliceClarify1/',
+      shortcode: 'AliceClarify1',
+      creator_id: aliceCreator.id,
+      instagram_sender_id: senderClarify,
+      watch_status: 'watch_later',
+      next_reminder_at: aliceOrigTarget,
+      reminder_interval_seconds: 14400,
+    });
+    sentDms.length = 0;
+    await bot.handleWebhookPayload({
+      object: 'instagram',
+      entry: [
+        {
+          id: 'ig_bot_clarify',
+          time: Date.now(),
+          messaging: [
+            {
+              sender: { id: senderClarify },
+              recipient: { id: 'ig_bot_clarify' },
+              timestamp: Date.now(),
+              message: { mid: 'mid_clarify_targeted_1', text: 'update @bob 12/01/2030' },
+            },
+          ],
+        },
+      ],
+    });
+    assert.ok(
+      sentDms.some((m) => m.includes('12/01/2030')),
+      'Targeted ambiguous date must request clarification',
+    );
+    sentDms.length = 0;
+    await bot.handleWebhookPayload({
+      object: 'instagram',
+      entry: [
+        {
+          id: 'ig_bot_clarify',
+          time: Date.now(),
+          messaging: [
+            {
+              sender: { id: senderClarify },
+              recipient: { id: 'ig_bot_clarify' },
+              timestamp: Date.now(),
+              message: { mid: 'mid_clarify_targeted_2', text: '2030-01-12' },
+            },
+          ],
+        },
+      ],
+    });
+    assert.strictEqual(
+      (await Repository.getSavedItemById(aliceReel.id))?.next_reminder_at,
+      aliceOrigTarget,
+      '@alice reel must NOT be mutated by @bob clarification follow-up',
+    );
+    assert.ok(
+      (await Repository.getSavedItemById(bobReel.id))?.next_reminder_at?.startsWith('2030-01-12'),
+      '@bob reel must be updated to 2030-01-12',
+    );
+
+    // Unrelated command clears pending targeted clarification so subsequent duration does not reuse stale @bob context
+    sentDms.length = 0;
+    await bot.handleWebhookPayload({
+      object: 'instagram',
+      entry: [
+        {
+          id: 'ig_bot_clarify',
+          time: Date.now(),
+          messaging: [
+            {
+              sender: { id: senderClarify },
+              recipient: { id: 'ig_bot_clarify' },
+              timestamp: Date.now(),
+              message: { mid: 'mid_clarify_targeted_3', text: 'update @bob 12/02/2030' },
+            },
+          ],
+        },
+      ],
+    });
+    await bot.handleWebhookPayload({
+      object: 'instagram',
+      entry: [
+        {
+          id: 'ig_bot_clarify',
+          time: Date.now(),
+          messaging: [
+            {
+              sender: { id: 'sender_targeted_clarify' },
+              recipient: { id: 'ig_bot_clarify' },
+              timestamp: Date.now(),
+              message: { mid: 'mid_clarify_targeted_4', text: 'help' },
+            },
+          ],
+        },
+      ],
+    });
+
+    // 9. Phase 4A: Deferred calendar provisioning replays notification opt-in prompt after reply delivery succeeds
+    const senderOptIn = 'sender_optin_replay';
+    const optInReel = await Repository.upsertSavedReel({
+      instagram_media_id: 'dm_optin_replay_1',
+      reel_url: 'https://www.instagram.com/reel/OptInReplay1/',
+      shortcode: 'OptInReplay1',
+      creator_id: creator.id,
+      instagram_sender_id: senderOptIn,
+      watch_status: 'watch_later',
+      next_reminder_at: new Date(Date.now() + 2 * 3600 * 1000).toISOString(),
+      reminder_interval_seconds: 7200,
+    });
+    const origReplaceTok = Repository.replaceCalendarExportToken;
+    let failReplaceOnce = true;
+    Repository.replaceCalendarExportToken = async (input, revokeExisting) => {
+      if (failReplaceOnce) {
+        failReplaceOnce = false;
+        throw new Error('transient provisioning failure');
+      }
+      return origReplaceTok.call(Repository, input, revokeExisting);
+    };
+    const origSendWithResult = bot.sendDirectMessageWithResult.bind(bot);
+    const optInPayloads: any[] = [];
+    (bot as any).sendDirectMessageWithResult = async (
+      recipientId: string,
+      msgText: string,
+      opts?: any,
+    ) => {
+      if (opts?.attachment?.payload?.template_type === 'notification_messages') {
+        optInPayloads.push({ recipientId, opts });
+        return { delivered: true, ambiguous: false, retryable: false };
+      }
+      return origSendWithResult(recipientId, msgText, opts);
+    };
+    try {
+      await assert.rejects(() =>
+        (bot as any).dispatchWebhookMessage(
+          senderOptIn,
+          'mid_optin_replay_1',
+          'remind in 5 days',
+          undefined,
+          'test',
+          0,
+          undefined,
+          {},
+          { persistInInboxMode: true },
+        ),
+      );
+      assert.strictEqual(
+        optInPayloads.length,
+        0,
+        'Opt-in must not fire before provisioning succeeds',
+      );
+      await (bot as any).dispatchWebhookMessage(
+        senderOptIn,
+        'mid_optin_replay_1',
+        'remind in 5 days',
+        undefined,
+        'test',
+        0,
+        undefined,
+        {},
+        { persistInInboxMode: true },
+      );
+      assert.strictEqual(
+        optInPayloads.length,
+        1,
+        'Opt-in prompt must fire after deferred calendar provisioning reply succeeds on retry',
+      );
+      assert.strictEqual(
+        optInPayloads[0].opts.attachment.payload.payload,
+        `REMIND:${optInReel.id}`,
+      );
+    } finally {
+      Repository.replaceCalendarExportToken = origReplaceTok;
+      (bot as any).sendDirectMessageWithResult = origSendWithResult;
+    }
+
+    // 10. Phase 4D: Recurring reminder advancement preserves export link; user reschedule/cancel revokes it
+    const senderRec = 'sender_recurring_cal';
+    const dueRec = new Date(Date.now() - 60_000);
+    const recReel = await Repository.upsertSavedReel({
+      instagram_media_id: 'dm_rec_cal_1',
+      reel_url: 'https://www.instagram.com/reel/RecCal1/',
+      shortcode: 'RecCal1',
+      creator_id: creator.id,
+      instagram_sender_id: senderRec,
+      watch_status: 'watch_later',
+      next_reminder_at: dueRec.toISOString(),
+      reminder_interval_seconds: 86400 * 3,
+    });
+    const recTok = await CalendarExportService.issueExportForReminder({
+      savedReelId: recReel.id,
+      senderId: senderRec,
+      targetDate: dueRec,
+      timeZone: 'UTC',
+    });
+    await Repository.recordReminderSent(
+      recReel.id,
+      new Date(Date.now() + 86400 * 1000).toISOString(),
+    );
+    assert.strictEqual(
+      (await CalendarExportService.resolveExport(recTok.token)).ok,
+      true,
+      'Recurring reminder advancement via recordReminderSent must preserve active export link',
+    );
+    // Unrelated metadata update advancing updated_at must NOT invalidate recurring export
+    await Repository.upsertSavedReel({
+      instagram_media_id: 'dm_rec_cal_1',
+      reel_url: 'https://www.instagram.com/reel/RecCal1/',
+      shortcode: 'RecCal1',
+      creator_id: creator.id,
+      instagram_sender_id: senderRec,
+      caption: 'Updated caption metadata',
+    });
+    assert.strictEqual(
+      (await CalendarExportService.resolveExport(recTok.token)).ok,
+      true,
+      'Metadata update must not affect recurring export validity',
+    );
+    // Explicit reschedule increments schedule_revision and immediately invalidates old export without timestamp delay
+    await Repository.updateReminderSchedule(
+      recReel.id,
+      new Date(Date.now() + 7200 * 1000).toISOString(),
+      7200,
+    );
+    assert.deepStrictEqual(await CalendarExportService.resolveExport(recTok.token), {
+      ok: false,
+      reason: 'revoked',
+    });
+
+    // Concurrent Repository.updateReminderSchedule mutations: only one wins and old token is revoked
+    const concSender = 'sender_conc_sched_rev';
+    const concOrig = new Date(Date.now() + 3 * 86400 * 1000).toISOString();
+    const concReel = await Repository.upsertSavedReel({
+      instagram_media_id: 'dm_conc_sched_rev_1',
+      reel_url: 'https://www.instagram.com/reel/ConcSched1/',
+      shortcode: 'ConcSched1',
+      creator_id: creator.id,
+      instagram_sender_id: concSender,
+      watch_status: 'watch_later',
+      next_reminder_at: concOrig,
+      reminder_interval_seconds: 3 * 86400,
+    });
+    const concTok = await CalendarExportService.issueExportForReminder({
+      savedReelId: concReel.id,
+      senderId: concSender,
+      targetDate: new Date(concOrig),
+      timeZone: 'UTC',
+    });
+    const [u1, u2] = await Promise.all([
+      Repository.updateReminderSchedule(
+        concReel.id,
+        new Date(Date.now() + 4 * 86400 * 1000).toISOString(),
+        4 * 86400,
+        { expectedNextReminderAt: concOrig },
+      ),
+      Repository.updateReminderSchedule(
+        concReel.id,
+        new Date(Date.now() + 5 * 86400 * 1000).toISOString(),
+        5 * 86400,
+        { expectedNextReminderAt: concOrig },
+      ),
+    ]);
+    assert.strictEqual([u1, u2].filter(Boolean).length, 1);
+    assert.deepStrictEqual(await CalendarExportService.resolveExport(concTok.token), {
+      ok: false,
+      reason: 'revoked',
+    });
+
+    // BIGINT precision test: 9007199254740993 !== 9007199254740992 must not collide
+    const bigFuture = new Date(Date.now() + 6 * 86400 * 1000).toISOString();
+    await Repository.updateReminderSchedule(concReel.id, bigFuture, 6 * 86400, {
+      preserveScheduleRevision: true,
+    });
+    const bigTok = await CalendarExportService.issueExportForReminder({
+      savedReelId: concReel.id,
+      senderId: concSender,
+      targetDate: new Date(bigFuture),
+      timeZone: 'UTC',
+    });
+    const origGetById = Repository.getSavedItemById;
+    const origGetTokByHash = Repository.getCalendarExportTokenByHash;
+    let mockReelRev = '9007199254740993';
+    const mockTokRev = '9007199254740992';
+    Repository.getSavedItemById = async (id: string) => {
+      const item = await origGetById.call(Repository, id);
+      return item && id === concReel.id ? { ...item, schedule_revision: mockReelRev } : item;
+    };
+    Repository.getCalendarExportTokenByHash = async (hash: string) => {
+      const tok = await origGetTokByHash.call(Repository, hash);
+      return tok ? { ...tok, schedule_revision: mockTokRev } : tok;
+    };
+    try {
+      assert.deepStrictEqual(await CalendarExportService.resolveExport(bigTok.token), {
+        ok: false,
+        reason: 'revoked',
+      });
+      mockReelRev = '9007199254740992';
+      assert.strictEqual((await CalendarExportService.resolveExport(bigTok.token)).ok, true);
+    } finally {
+      Repository.getSavedItemById = origGetById;
+      Repository.getCalendarExportTokenByHash = origGetTokByHash;
+    }
+
+    // 11. Phase 4E: Conditional revocation must not revoke a newer >24h token
+    const senderCond = 'sender_cond_revoke';
+    const shortTarget = new Date(Date.now() + 3600 * 1000);
+    const longTarget = new Date(Date.now() + 5 * 86400 * 1000);
+    const condReel = await Repository.upsertSavedReel({
+      instagram_media_id: 'dm_cond_rev_1',
+      reel_url: 'https://www.instagram.com/reel/CondRev1/',
+      shortcode: 'CondRev1',
+      creator_id: creator.id,
+      instagram_sender_id: senderCond,
+      watch_status: 'watch_later',
+      next_reminder_at: longTarget.toISOString(),
+      reminder_interval_seconds: 5 * 86400,
+    });
+    const condTok = await CalendarExportService.issueExportForReminder({
+      savedReelId: condReel.id,
+      senderId: senderCond,
+      targetDate: longTarget,
+      timeZone: 'UTC',
+    });
+    const staleRevoked = await Repository.revokeCalendarExportTokensIfScheduleMatches(
+      condReel.id,
+      senderCond,
+      shortTarget.toISOString(),
+    );
+    assert.strictEqual(staleRevoked, 0);
+    assert.strictEqual((await CalendarExportService.resolveExport(condTok.token)).ok, true);
   } finally {
     bot.clearTimersForTesting();
     if (origToken !== undefined) process.env.META_PAGE_ACCESS_TOKEN = origToken;

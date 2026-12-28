@@ -14,6 +14,33 @@ const VALID_SHORTCODE_PATTERN = /^[A-Za-z0-9_-]{4,64}$/;
 export const CALENDAR_EXPORT_URL_PLACEHOLDER = '{{REELER_CALENDAR_EXPORT_URL}}';
 
 /**
+ * Parses a PostgreSQL BIGINT or in-memory schedule revision into an exact bigint.
+ * Returns null if a non-nullish value is malformed so comparisons fail closed.
+ */
+export function parseScheduleRevision(value: unknown): bigint | null {
+  if (value === undefined || value === null) return 1n;
+  if (typeof value === 'bigint') return value >= 0n ? value : null;
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      return BigInt(trimmed);
+    }
+  }
+  return null;
+}
+
+/**
+ * Computes the next schedule revision string using exact 64-bit integer arithmetic.
+ */
+export function nextScheduleRevisionString(current: unknown): string {
+  const parsed = parseScheduleRevision(current);
+  return ((parsed ?? 1n) + 1n).toString();
+}
+
+/**
  * Redacts replayable calendar bearer URLs from text in strict O(n) linear time
  * across arbitrary APP_URL path depths before durable checkpoint persistence.
  */
@@ -21,15 +48,26 @@ export function redactCalendarExportUrls(text: string): string {
   const raw = String(text || '');
   if (!raw.toLowerCase().includes('/calendar/reminder/')) return raw;
   return raw.replace(/https?:\/\/\S+/gi, (match) => {
-    const markerIdx = match.toLowerCase().indexOf('/calendar/reminder/');
-    if (markerIdx === -1) return match;
-    // Require a valid scheme://host prefix before /calendar/reminder/ (not e.g. https:///calendar/reminder/...)
     const schemeEnd = match.indexOf('://');
-    if (schemeEnd === -1 || markerIdx <= schemeEnd + 3) return match;
-    const afterMarker = match.slice(markerIdx + '/calendar/reminder/'.length);
-    const tokenMatch = afterMarker.match(/^[A-Za-z0-9_-]+/);
-    if (!tokenMatch) return match;
-    const trailing = afterMarker.slice(tokenMatch[0].length);
+    if (schemeEnd === -1) return match;
+    const lowerMatch = match.toLowerCase();
+    const marker = '/calendar/reminder/';
+    let searchFrom = schemeEnd + 3;
+    let lastValidEnd = -1;
+    while (searchFrom < lowerMatch.length) {
+      const markerIdx = lowerMatch.indexOf(marker, searchFrom);
+      if (markerIdx === -1) break;
+      if (markerIdx > schemeEnd + 3) {
+        const tokenStart = markerIdx + marker.length;
+        const tokenMatch = match.slice(tokenStart).match(/^[A-Za-z0-9_-]+/);
+        if (tokenMatch) {
+          lastValidEnd = tokenStart + tokenMatch[0].length;
+        }
+      }
+      searchFrom = markerIdx + marker.length;
+    }
+    if (lastValidEnd === -1) return match;
+    const trailing = match.slice(lastValidEnd);
     return `${CALENDAR_EXPORT_URL_PLACEHOLDER}${trailing}`;
   });
 }
