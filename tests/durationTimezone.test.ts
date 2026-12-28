@@ -802,6 +802,35 @@ test('parseDuration enforces universal (23h 58m, 24h] boundary clamp across all 
   assert.ok(dec30At9am);
   assert.strictEqual(dec30At9am.targetDate.toISOString(), '2026-12-30T03:30:00.000Z');
 
+  // 10. Same-day date-only compound anchors (including non-zero milliseconds) must resolve positive offsets
+  const at448IstWithMs = new Date('2026-12-28T11:18:00.500Z'); // 4:48:00.500 PM IST
+  const compSameDayIso = parseDuration('2 hours after 2026-12-28', at448IstWithMs, 'Asia/Kolkata');
+  assert.ok(compSameDayIso);
+  assert.strictEqual(compSameDayIso.targetDate.toISOString(), '2026-12-28T13:18:00.000Z');
+
+  const compSameDayNum = parseDuration('2 hours after 28/12/2026', at448IstWithMs, 'Asia/Kolkata');
+  assert.ok(compSameDayNum);
+  assert.strictEqual(compSameDayNum.targetDate.toISOString(), '2026-12-28T13:18:00.000Z');
+
+  const compSameDayNamed = parseDuration(
+    '2 hours after Dec 28, 2026',
+    at448IstWithMs,
+    'Asia/Kolkata',
+  );
+  assert.ok(compSameDayNamed);
+  assert.strictEqual(compSameDayNamed.targetDate.toISOString(), '2026-12-28T13:18:00.000Z');
+
+  // Ordinary same-day date-only reminder without an offset must remain rejected when <= now
+  assert.strictEqual(parseDuration('2026-12-28', at448IstWithMs, 'Asia/Kolkata'), null);
+  assert.strictEqual(parseDuration('28/12/2026', at448IstWithMs, 'Asia/Kolkata'), null);
+  assert.strictEqual(parseDuration('Dec 28, 2026', at448IstWithMs, 'Asia/Kolkata'), null);
+
+  // Yesterday's date anchor must remain rejected even with a positive compound offset
+  assert.strictEqual(
+    parseDuration('2 hours after 2026-12-27', at448IstWithMs, 'Asia/Kolkata'),
+    null,
+  );
+
   // Anchor > 24h (4:59:00 PM IST -> tomorrow 5pm) + 2h -> 7:00:00 PM tomorrow
   const compOverAnchor = parseDuration('2h after tomorrow at 5pm', at45900Ist, 'Asia/Kolkata');
   assert.ok(compOverAnchor);

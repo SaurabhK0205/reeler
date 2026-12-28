@@ -301,7 +301,12 @@ export function parseDuration(
   return clampTwentyFourHourBoundary(parseDurationRaw(rawText, now, safeZone), now, safeZone);
 }
 
-function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedDuration | null {
+function parseDurationRaw(
+  rawText: string,
+  now: Date,
+  safeZone: string,
+  options?: { allowSameInstantAnchor?: boolean },
+): ParsedDuration | null {
   const text = rawText
     .toLowerCase()
     .trim()
@@ -381,7 +386,9 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
     /^(\d+(?:\.\d*)?\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months|y|yr|yrs|year|years))\s+(?:from|after)\s+(.+)$/i,
   );
   if (compoundMatch && compoundMatch[2].trim() !== 'now') {
-    const anchor = parseDurationRaw(compoundMatch[2].trim(), now, safeZone);
+    const anchor = parseDurationRaw(compoundMatch[2].trim(), now, safeZone, {
+      allowSameInstantAnchor: true,
+    });
     if (anchor?.targetDate) {
       const shifted = resolveRelativeTarget(compoundMatch[1], anchor.targetDate);
       if (shifted) {
@@ -613,10 +620,14 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
     }
 
     const ms = target.getTime() - now.getTime();
-    if (ms > 0) {
+    const canUseSameInstantAnchor =
+      Boolean(options?.allowSameInstantAnchor) &&
+      !parsedTime &&
+      target.getTime() === zonedDateTimeToUtc(nowParts, safeZone).getTime();
+    if (ms > 0 || canUseSameInstantAnchor) {
       return {
-        ms,
-        seconds: Math.round(ms / 1000),
+        ms: Math.max(0, ms),
+        seconds: Math.max(0, Math.round(ms / 1000)),
         label: formatTargetTime(target, now, safeZone),
         targetDate: target,
         formattedTarget: formatTargetTime(target, now, safeZone),
@@ -674,10 +685,14 @@ function parseDurationRaw(rawText: string, now: Date, safeZone: string): ParsedD
       }
 
       const ms = target.getTime() - now.getTime();
-      if (ms > 0) {
+      const canUseSameInstantAnchor =
+        Boolean(options?.allowSameInstantAnchor) &&
+        !parsedTime &&
+        target.getTime() === zonedDateTimeToUtc(nowParts, safeZone).getTime();
+      if (ms > 0 || canUseSameInstantAnchor) {
         return {
-          ms,
-          seconds: Math.round(ms / 1000),
+          ms: Math.max(0, ms),
+          seconds: Math.max(0, Math.round(ms / 1000)),
           label: `${rawDay} ${rawMonth.charAt(0).toUpperCase() + rawMonth.slice(1)}`,
           targetDate: target,
           formattedTarget: formatTargetTime(target, now, safeZone),
