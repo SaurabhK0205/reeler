@@ -735,6 +735,14 @@ export function format24HourWindowNotice(): string {
 }
 
 /**
+ * Notice used when a >24h reminder is scheduled for a senderless/non-DM-attributed item,
+ * where a per-sender calendar export token cannot be safely bound.
+ */
+export function formatSenderlessCalendarLimitationNotice(): string {
+  return `💡 Note: Calendar export links are only available for items shared directly in DMs. Say "hi" or type "queue" anytime to check your items!`;
+}
+
+/**
  * Formats the reminder confirmation DM with creator attribution, clickable profile URL (when available),
  * and human-readable reel or post context (never shortcodes).
  */
@@ -748,6 +756,7 @@ export function formatReminderSetMessage(
   updatesReshare = false,
   isBeyond24Hours = false,
   calendarExportUrl?: string,
+  beyond24hNoticeOverride?: string,
 ): string {
   const creatorDisplay = formatCreatorDisplayLabel(reel.creator, { includeProfileUrl: false });
   const targetText = creatorDisplay || formatHumanReelLabel(reel, 40);
@@ -758,7 +767,7 @@ export function formatReminderSetMessage(
   let msg = heading + `\n\nReply "watched" when done.`;
   if (isBeyond24Hours) {
     const calendarBlock = calendarExportUrl ? `\n\nAdd to Calendar: ${calendarExportUrl}` : '';
-    const noticeBlock = `\n\n${format24HourWindowNotice()}`;
+    const noticeBlock = `\n\n${beyond24hNoticeOverride || format24HourWindowNotice()}`;
     if ((msg + calendarBlock + noticeBlock).length <= 940) {
       msg += calendarBlock + noticeBlock;
     } else if ((msg + calendarBlock).length <= 940) {

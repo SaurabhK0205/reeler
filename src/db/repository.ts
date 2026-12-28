@@ -173,6 +173,12 @@ export interface WebhookOperationCheckpointRecord {
     expectedAwaitingUntil?: string | null;
     isStatusReply?: boolean;
     expectedNextReminderAt?: string | null;
+    calendarExportRef?: {
+      savedReelId: string;
+      senderId: string;
+      targetIso: string;
+      timeZone: string;
+    } | null;
   } | null;
   reply_expires_at?: string | null;
   created_at: string;
@@ -6897,6 +6903,54 @@ export class Repository {
     return data as CalendarExportToken;
   }
 
+  /**
+   * Atomically inserts a replacement calendar export token and revokes prior active tokens
+   * for the same (saved_reel_id, instagram_sender_id) under a per-reel PostgreSQL advisory lock.
+   */
+  static async replaceCalendarExportToken(
+    input: Omit<CalendarExportToken, 'created_at' | 'revoked_at'>,
+    revokeExisting = true,
+  ): Promise<CalendarExportToken> {
+    if (!isSupabaseConfigured()) {
+      const created = await Repository.createCalendarExportToken(input);
+      if (revokeExisting) {
+        try {
+          await Repository.revokeCalendarExportTokensForReel(
+            input.saved_reel_id,
+            input.instagram_sender_id,
+            input.token_hash,
+          );
+        } catch (revokeErr: any) {
+          console.warn(
+            '[CalendarExport] Failed to revoke prior calendar export tokens after issuing replacement:',
+            revokeErr?.message || revokeErr,
+          );
+        }
+      }
+      return created;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase.rpc('replace_calendar_export_token', {
+      p_token_hash: input.token_hash,
+      p_saved_reel_id: input.saved_reel_id,
+      p_instagram_sender_id: input.instagram_sender_id,
+      p_reminder_target_at: input.reminder_target_at,
+      p_timezone: input.timezone,
+      p_event_uid: input.event_uid,
+      p_expires_at: input.expires_at,
+      p_revoke_existing: revokeExisting,
+    });
+
+    if (error || !data) {
+      throw new Error(
+        `Failed to replace calendar export token: ${error?.message || 'unknown error'}`,
+      );
+    }
+    const row = Array.isArray(data) ? data[0] : data;
+    return row as CalendarExportToken;
+  }
+
   static async getCalendarExportTokenByHash(
     tokenHash: string,
   ): Promise<CalendarExportToken | null> {
@@ -6924,9 +6978,11 @@ export class Repository {
   static async revokeCalendarExportTokensForReel(
     savedReelId: string,
     senderId: string,
+    excludeTokenHash?: string,
   ): Promise<void> {
     const cleanReelId = String(savedReelId || '').trim();
     const cleanSenderId = String(senderId || '').trim();
+    const cleanExcludeHash = String(excludeTokenHash || '').trim();
     if (!cleanReelId || !cleanSenderId) return;
 
     const nowIso = new Date().toISOString();
@@ -6935,7 +6991,8 @@ export class Repository {
         if (
           tok.saved_reel_id === cleanReelId &&
           tok.instagram_sender_id === cleanSenderId &&
-          !tok.revoked_at
+          !tok.revoked_at &&
+          (!cleanExcludeHash || tok.token_hash !== cleanExcludeHash)
         ) {
           tok.revoked_at = nowIso;
         }
@@ -6944,12 +7001,16 @@ export class Repository {
     }
 
     const supabase = getSupabase();
-    const { error } = await supabase
+    let query = supabase
       .from('calendar_export_tokens')
       .update({ revoked_at: nowIso })
       .eq('saved_reel_id', cleanReelId)
       .eq('instagram_sender_id', cleanSenderId)
       .is('revoked_at', null);
+    if (cleanExcludeHash) {
+      query = query.neq('token_hash', cleanExcludeHash);
+    }
+    const { error } = await query;
 
     if (error) {
       throw new Error(`Failed to revoke calendar export tokens for reel: ${error.message}`);
@@ -7176,6 +7237,16 @@ export class Repository {
     }
     const now = new Date().toISOString();
     const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+    // Never persist raw /calendar/reminder/<token> bearer URLs in durable webhook checkpoints.
+    const sanitizedPending: NonNullable<WebhookOperationCheckpointRecord['pending_replies']> = {
+      ...pending,
+      messages: pending.messages.map((msg) =>
+        String(msg || '').replace(
+          /https?:\/\/[^\s]+\/calendar\/reminder\/[A-Za-z0-9_-]+/gi,
+          '{{REELER_CALENDAR_EXPORT_URL}}',
+        ),
+      ),
+    };
 
     if (!isSupabaseConfigured()) {
       const existing = memoryStore.webhookOperationCheckpoints.get(cleanOpId);
@@ -7184,7 +7255,7 @@ export class Repository {
         sender_id: cleanSender,
         state_mutated: existing?.state_mutated ?? true,
         mutation_committed_at: existing?.mutation_committed_at ?? now,
-        pending_replies: pending,
+        pending_replies: sanitizedPending,
         reply_expires_at: expiresAt,
         created_at: existing?.created_at ?? now,
         updated_at: now,
@@ -7197,7 +7268,7 @@ export class Repository {
       p_op_id: cleanOpId,
       p_sender_id: cleanSender,
       p_state_mutated: true,
-      p_pending_replies: pending,
+      p_pending_replies: sanitizedPending,
       p_reply_expires_at: expiresAt,
       p_event_created_at: eventCreatedAt || now,
     });

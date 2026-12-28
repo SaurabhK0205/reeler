@@ -133,3 +133,72 @@ BEGIN
   RETURN v_deleted_reels;
 END;
 $$;
+
+CREATE OR REPLACE FUNCTION public.replace_calendar_export_token(
+  p_token_hash TEXT,
+  p_saved_reel_id UUID,
+  p_instagram_sender_id TEXT,
+  p_reminder_target_at TIMESTAMPTZ,
+  p_timezone TEXT,
+  p_event_uid TEXT,
+  p_expires_at TIMESTAMPTZ,
+  p_revoke_existing BOOLEAN DEFAULT true
+)
+RETURNS public.calendar_export_tokens
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_now TIMESTAMPTZ := clock_timestamp();
+  v_row public.calendar_export_tokens;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('calendar_export:' || p_saved_reel_id::TEXT));
+
+  INSERT INTO public.calendar_export_tokens (
+    token_hash,
+    saved_reel_id,
+    instagram_sender_id,
+    reminder_target_at,
+    timezone,
+    event_uid,
+    expires_at
+  )
+  VALUES (
+    p_token_hash,
+    p_saved_reel_id,
+    p_instagram_sender_id,
+    p_reminder_target_at,
+    p_timezone,
+    p_event_uid,
+    p_expires_at
+  )
+  RETURNING * INTO v_row;
+
+  IF p_revoke_existing THEN
+    UPDATE public.calendar_export_tokens
+    SET revoked_at = v_now
+    WHERE saved_reel_id = p_saved_reel_id
+      AND instagram_sender_id = p_instagram_sender_id
+      AND revoked_at IS NULL
+      AND token_hash <> p_token_hash;
+  END IF;
+
+  RETURN v_row;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.replace_calendar_export_token(TEXT, UUID, TEXT, TIMESTAMPTZ, TEXT, TEXT, TIMESTAMPTZ, BOOLEAN) FROM PUBLIC;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+    REVOKE ALL ON FUNCTION public.replace_calendar_export_token(TEXT, UUID, TEXT, TIMESTAMPTZ, TEXT, TEXT, TIMESTAMPTZ, BOOLEAN) FROM anon;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+    REVOKE ALL ON FUNCTION public.replace_calendar_export_token(TEXT, UUID, TEXT, TIMESTAMPTZ, TEXT, TEXT, TIMESTAMPTZ, BOOLEAN) FROM authenticated;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    GRANT EXECUTE ON FUNCTION public.replace_calendar_export_token(TEXT, UUID, TEXT, TIMESTAMPTZ, TEXT, TEXT, TIMESTAMPTZ, BOOLEAN) TO service_role;
+  END IF;
+END $$;

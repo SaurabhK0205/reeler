@@ -35,6 +35,46 @@ const MIN_EXPORT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const POST_EVENT_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const OPAQUE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
 
+export const CALENDAR_EXPORT_URL_PLACEHOLDER = '{{REELER_CALENDAR_EXPORT_URL}}';
+
+const CALENDAR_EXPORT_URL_PATTERN = /https?:\/\/[^\s]+\/calendar\/reminder\/[A-Za-z0-9_-]+/gi;
+
+export class CalendarExportStaleScheduleError extends Error {
+  constructor(message = 'Stale reminder schedule; skipping calendar export token issuance') {
+    super(message);
+    this.name = 'CalendarExportStaleScheduleError';
+  }
+}
+
+export class CalendarExportUnavailableError extends Error {
+  public readonly reason: 'senderless' | 'owner_mismatch';
+
+  constructor(reason: 'senderless' | 'owner_mismatch', message?: string) {
+    super(
+      message ||
+        (reason === 'senderless'
+          ? 'Calendar export is unavailable for senderless Watch Later items'
+          : 'Calendar export is unavailable for items owned by another sender'),
+    );
+    this.name = 'CalendarExportUnavailableError';
+    this.reason = reason;
+  }
+}
+
+/**
+ * Redacts replayable calendar bearer URLs from text before durable checkpoint persistence.
+ */
+export function redactCalendarExportUrls(text: string): string {
+  return String(text || '').replace(CALENDAR_EXPORT_URL_PATTERN, CALENDAR_EXPORT_URL_PLACEHOLDER);
+}
+
+/**
+ * Redacts replayable calendar bearer URLs across an array of DM strings.
+ */
+export function redactCalendarExportUrlsInMessages(messages: string[]): string[] {
+  return messages.map(redactCalendarExportUrls);
+}
+
 export type CalendarExportErrorReason = 'invalid' | 'expired' | 'revoked' | 'unavailable';
 
 export interface ResolvedCalendarExport {
@@ -126,18 +166,23 @@ export class CalendarExportService {
     const targetIso = params.targetDate.toISOString();
 
     return serializeReelExportOp(cleanReelId, async () => {
+      if (Repository.isSenderDeletionActive(cleanSenderId)) {
+        throw new CalendarExportStaleScheduleError();
+      }
       const currentReel = await Repository.getSavedItemById(cleanReelId);
       if (
         !currentReel ||
-        currentReel.instagram_sender_id !== cleanSenderId ||
         currentReel.watch_status !== 'watch_later' ||
-        (currentReel.next_reminder_at && !isSameInstant(currentReel.next_reminder_at, targetIso))
+        !currentReel.next_reminder_at ||
+        !isSameInstant(currentReel.next_reminder_at, targetIso)
       ) {
-        throw new Error('Stale reminder schedule; skipping calendar export token issuance');
+        throw new CalendarExportStaleScheduleError();
       }
-
-      if (params.revokeExistingForReel !== false) {
-        await Repository.revokeCalendarExportTokensForReel(cleanReelId, cleanSenderId);
+      if (!currentReel.instagram_sender_id) {
+        throw new CalendarExportUnavailableError('senderless');
+      }
+      if (currentReel.instagram_sender_id !== cleanSenderId) {
+        throw new CalendarExportUnavailableError('owner_mismatch');
       }
 
       const token = crypto.randomBytes(EXPORT_TOKEN_BYTES).toString('base64url');
@@ -150,15 +195,20 @@ export class CalendarExportService {
       const expiresAt = new Date(expiresAtMs).toISOString();
       const eventUid = `${crypto.randomUUID()}@reeler.er-reeler.workers.dev`;
 
-      await Repository.createCalendarExportToken({
-        token_hash: tokenHash,
-        saved_reel_id: cleanReelId,
-        instagram_sender_id: cleanSenderId,
-        reminder_target_at: targetIso,
-        timezone: safeZone,
-        event_uid: eventUid,
-        expires_at: expiresAt,
-      });
+      // Atomically insert replacement token and revoke prior tokens under a per-reel lock.
+      // In-memory store also inserts before revoking so insertion failure never invalidates prior tokens.
+      await Repository.replaceCalendarExportToken(
+        {
+          token_hash: tokenHash,
+          saved_reel_id: cleanReelId,
+          instagram_sender_id: cleanSenderId,
+          reminder_target_at: targetIso,
+          timezone: safeZone,
+          event_uid: eventUid,
+          expires_at: expiresAt,
+        },
+        params.revokeExistingForReel !== false,
+      );
 
       const exportUrl = `${resolvePublicBaseUrl()}/calendar/reminder/${encodeURIComponent(token)}`;
       return { token, exportUrl, expiresAt };
@@ -195,12 +245,17 @@ export class CalendarExportService {
     }
 
     const reel = await Repository.getSavedItemById(record.saved_reel_id);
-    if (!reel || reel.instagram_sender_id !== record.instagram_sender_id) {
+    if (
+      !reel ||
+      !reel.instagram_sender_id ||
+      reel.instagram_sender_id !== record.instagram_sender_id
+    ) {
       return { ok: false, reason: 'unavailable' };
     }
     if (
       reel.watch_status !== 'watch_later' ||
-      (reel.next_reminder_at && !isSameInstant(reel.next_reminder_at, record.reminder_target_at))
+      !reel.next_reminder_at ||
+      !isSameInstant(reel.next_reminder_at, record.reminder_target_at)
     ) {
       return { ok: false, reason: 'revoked' };
     }
