@@ -12,11 +12,17 @@ import type {
   WebhookEventRecord,
   WebhookEventStatus,
   SenderNotificationToken,
+  CalendarExportToken,
   NotificationTokenType,
   NotificationTokenStatus,
 } from '../types.ts';
 import { classifySavedMediaType } from '../utils/mediaType.ts';
 import { isPlaceholderCreator } from '../utils/reelMessages.ts';
+import {
+  redactCalendarExportUrlsInMessages,
+  parseScheduleRevision,
+  nextScheduleRevisionString,
+} from '../utils/calendarExport.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { resolveTimeZone } from '../utils/timezone.ts';
 import { getSupabase, isSupabaseConfigured } from './client.ts';
@@ -172,6 +178,17 @@ export interface WebhookOperationCheckpointRecord {
     expectedAwaitingUntil?: string | null;
     isStatusReply?: boolean;
     expectedNextReminderAt?: string | null;
+    calendarExportRef?: {
+      savedReelId: string;
+      senderId: string;
+      targetIso: string;
+      timeZone: string;
+    } | null;
+    pendingNotificationOptIn?: {
+      recipientId: string;
+      reelId: string;
+      timeZone: string;
+    } | null;
   } | null;
   reply_expires_at?: string | null;
   created_at: string;
@@ -187,6 +204,7 @@ class InMemoryStore {
   webhookOperationCheckpoints: Map<string, WebhookOperationCheckpointRecord> = new Map();
   senderDeletionTombstones: Map<string, { deleted_at: string; generation: number }> = new Map();
   notificationTokens: Map<string, SenderNotificationToken> = new Map();
+  calendarExportTokens: Map<string, CalendarExportToken> = new Map();
   webhookEventSeq = 0;
 
   async upsertCreator(data: {
@@ -340,6 +358,7 @@ class InMemoryStore {
           existing.reminder_attempt_count = 0;
           existing.reminder_last_error_category = null;
           existing.reminder_last_error = null;
+          existing.schedule_revision = nextScheduleRevisionString(existing.schedule_revision);
         }
         if (data.awaiting_reminder_choice_until !== undefined)
           existing.awaiting_reminder_choice_until = data.awaiting_reminder_choice_until;
@@ -1409,6 +1428,11 @@ export class Repository {
             updatePayload.reminder_attempt_count = 0;
             updatePayload.reminder_last_error_category = null;
             updatePayload.reminder_last_error = null;
+            if (data.next_reminder_at !== undefined) {
+              updatePayload.schedule_revision = nextScheduleRevisionString(
+                existing.schedule_revision,
+              );
+            }
           }
           if (data.watch_status) {
             updatePayload.watch_status = data.watch_status;
@@ -2779,6 +2803,8 @@ export class Repository {
       expectedAwaitingReminderChoiceUntil?: string | null;
       expectedClaimToken?: string;
       newCreatorId?: string;
+      preserveScheduleRevision?: boolean;
+      lastRemindedAt?: string | null;
     },
   ): Promise<boolean> {
     const now = new Date().toISOString();
@@ -2841,6 +2867,12 @@ export class Repository {
       reel.reminder_last_error_category = null;
       reel.reminder_last_error = null;
       reel.updated_at = now;
+      if (!options?.preserveScheduleRevision) {
+        reel.schedule_revision = nextScheduleRevisionString(reel.schedule_revision);
+      }
+      if (options?.lastRemindedAt !== undefined) {
+        reel.last_reminded_at = options.lastRemindedAt;
+      }
       if (options?.newCreatorId) {
         reel.creator_id = options.newCreatorId;
       }
@@ -2852,6 +2884,24 @@ export class Repository {
     }
 
     const supabase = getSupabase();
+    let currentScheduleRevision: string | null = null;
+    if (!options?.preserveScheduleRevision) {
+      const { data: revRow, error: revErr } = await supabase
+        .from('saved_reels')
+        .select('schedule_revision')
+        .eq('id', id)
+        .maybeSingle();
+      if (revErr) {
+        throw new Error(`Supabase updateReminderSchedule revision check failed: ${revErr.message}`);
+      }
+      if (!revRow) return false;
+      const parsedRev = parseScheduleRevision(revRow.schedule_revision);
+      if (parsedRev === null) {
+        throw new Error('Supabase updateReminderSchedule encountered invalid schedule_revision');
+      }
+      currentScheduleRevision = parsedRev.toString();
+    }
+
     const updatePayload: Record<string, any> = {
       next_reminder_at: nextReminderAt,
       watch_status: 'watch_later',
@@ -2865,6 +2915,12 @@ export class Repository {
       reminder_last_error: null,
       updated_at: now,
     };
+    if (currentScheduleRevision !== null) {
+      updatePayload.schedule_revision = nextScheduleRevisionString(currentScheduleRevision);
+    }
+    if (options?.lastRemindedAt !== undefined) {
+      updatePayload.last_reminded_at = options.lastRemindedAt;
+    }
     if (options?.newCreatorId) {
       updatePayload.creator_id = options.newCreatorId;
     }
@@ -2914,6 +2970,9 @@ export class Repository {
       if (options.expectedClaimToken !== undefined) {
         query = query.eq('reminder_claim_token', options.expectedClaimToken);
       }
+    }
+    if (currentScheduleRevision !== null) {
+      query = query.eq('schedule_revision', currentScheduleRevision);
     }
 
     const { data, error } = await query.select('id');
@@ -3543,6 +3602,7 @@ export class Repository {
       }
       stored.next_reminder_at = null;
       stored.awaiting_reminder_choice_until = null;
+      stored.reminder_delivery_status = 'idle';
       stored.updated_at = now;
       return { updatedReel: { ...stored, creator: memoryStore.creators.get(stored.creator_id) } };
     }
@@ -3606,6 +3666,7 @@ export class Repository {
       .update({
         next_reminder_at: null,
         awaiting_reminder_choice_until: null,
+        reminder_delivery_status: 'idle',
         updated_at: now,
       })
       .eq('id', target.id)
@@ -3668,6 +3729,7 @@ export class Repository {
           .update({
             next_reminder_at: null,
             awaiting_reminder_choice_until: null,
+            reminder_delivery_status: 'idle',
             updated_at: now,
           })
           .eq('id', target.id)
@@ -5229,6 +5291,7 @@ export class Repository {
       memoryStore.webhookOperationCheckpoints.clear();
       memoryStore.senderDeletionTombstones.clear();
       memoryStore.notificationTokens.clear();
+      memoryStore.calendarExportTokens.clear();
       memoryStore.webhookEventSeq = 0;
     }
   }
@@ -5595,6 +5658,7 @@ export class Repository {
         reel.reminder_last_error_category = null;
         reel.reminder_last_error = null;
         reel.updated_at = now.toISOString();
+        reel.schedule_revision = nextScheduleRevisionString(reel.schedule_revision);
         return {
           reel: { ...reel, creator: memoryStore.creators.get(reel.creator_id) },
           targetTime,
@@ -5604,6 +5668,18 @@ export class Repository {
     }
 
     const supabase = getSupabase();
+    const { data: revRow, error: revErr } = await supabase
+      .from('saved_reels')
+      .select('schedule_revision')
+      .eq('id', id)
+      .maybeSingle();
+    if (revErr) {
+      throw new Error(`Failed to read schedule revision for default reminder: ${revErr.message}`);
+    }
+    if (!revRow) {
+      return { reel: null, targetTime };
+    }
+    const currentRev = (parseScheduleRevision(revRow.schedule_revision) ?? 1n).toString();
     const { data, error } = await supabase
       .from('saved_reels')
       .update({
@@ -5618,10 +5694,12 @@ export class Repository {
         reminder_attempt_count: 0,
         reminder_last_error_category: null,
         reminder_last_error: null,
+        schedule_revision: nextScheduleRevisionString(currentRev),
         updated_at: now.toISOString(),
       })
       .eq('id', id)
       .eq('awaiting_reminder_choice_until', expectedDeadline)
+      .eq('schedule_revision', currentRev)
       .select('*, creator:creators(*)')
       .maybeSingle();
 
@@ -6248,6 +6326,11 @@ export class Repository {
             memoryStore.notificationTokens.delete(k);
           }
         }
+        for (const [k, tok] of memoryStore.calendarExportTokens.entries()) {
+          if (tok.instagram_sender_id === trimmed) {
+            memoryStore.calendarExportTokens.delete(k);
+          }
+        }
         for (const [id, evt] of memoryStore.webhookEvents.entries()) {
           if (evt.sender_id === trimmed) {
             if (
@@ -6736,6 +6819,12 @@ export class Repository {
           memoryStore.webhookOperationCheckpoints.delete(opId);
         }
       }
+      const calRetentionCutoffIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+      for (const [tokHash, tok] of memoryStore.calendarExportTokens.entries()) {
+        if (tok.expires_at < calRetentionCutoffIso) {
+          memoryStore.calendarExportTokens.delete(tokHash);
+        }
+      }
       return deleted;
     }
 
@@ -6752,8 +6841,10 @@ export class Repository {
     }
 
     const cpCutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const calRetentionCutoffIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
     const nowIso = new Date().toISOString();
     await supabase.from('webhook_operation_checkpoints').delete().lt('created_at', cpCutoffIso);
+    await supabase.from('calendar_export_tokens').delete().lt('expires_at', calRetentionCutoffIso);
     await supabase.from('vault_rate_limits').delete().lte('reset_at', nowIso);
     await supabase.from('vault_rate_limit_attempts').delete().lte('expires_at', nowIso);
     await supabase.from('vault_otps').delete().lte('expires_at', nowIso);
@@ -6849,6 +6940,316 @@ export class Repository {
       throw new Error(`Failed to check active webhooks for sender: ${error.message}`);
     }
     return Boolean(count && count > 0);
+  }
+
+  static async createCalendarExportToken(
+    input: Omit<CalendarExportToken, 'created_at' | 'revoked_at'>,
+  ): Promise<CalendarExportToken> {
+    const nowIso = new Date().toISOString();
+    const record: CalendarExportToken = {
+      ...input,
+      revoked_at: null,
+      created_at: nowIso,
+    };
+
+    if (!isSupabaseConfigured()) {
+      memoryStore.calendarExportTokens.set(record.token_hash, record);
+      return { ...record };
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('calendar_export_tokens')
+      .insert({
+        token_hash: record.token_hash,
+        saved_reel_id: record.saved_reel_id,
+        instagram_sender_id: record.instagram_sender_id,
+        reminder_target_at: record.reminder_target_at,
+        timezone: record.timezone,
+        event_uid: record.event_uid,
+        expires_at: record.expires_at,
+      })
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      throw new Error(
+        `Failed to persist calendar export token: ${error?.message || 'unknown error'}`,
+      );
+    }
+    return data as CalendarExportToken;
+  }
+
+  /**
+   * Atomically inserts a replacement calendar export token and revokes prior active tokens
+   * for the same (saved_reel_id, instagram_sender_id) under a per-reel PostgreSQL advisory lock.
+   */
+  static async replaceCalendarExportToken(
+    input: Omit<CalendarExportToken, 'created_at' | 'revoked_at'>,
+    revokeExisting = true,
+  ): Promise<CalendarExportToken> {
+    if (!isSupabaseConfigured()) {
+      if (
+        Repository.isSenderDeletionActive(input.instagram_sender_id) ||
+        Repository.isBlockedByMemoryTombstone(input.instagram_sender_id)
+      ) {
+        throw new Error('CALENDAR_EXPORT_STALE_SCHEDULE');
+      }
+      const reel = memoryStore.reels.get(input.saved_reel_id);
+      if (
+        !reel ||
+        reel.watch_status !== 'watch_later' ||
+        !reel.next_reminder_at ||
+        Date.parse(reel.next_reminder_at) !== Date.parse(input.reminder_target_at)
+      ) {
+        throw new Error('CALENDAR_EXPORT_STALE_SCHEDULE');
+      }
+      if (!reel.instagram_sender_id) {
+        throw new Error('CALENDAR_EXPORT_UNAVAILABLE_SENDERLESS');
+      }
+      if (reel.instagram_sender_id !== input.instagram_sender_id) {
+        throw new Error('CALENDAR_EXPORT_UNAVAILABLE_OWNER');
+      }
+      if (memoryStore.calendarExportTokens.has(input.token_hash)) {
+        throw new Error(
+          'duplicate key value violates unique constraint "calendar_export_tokens_pkey"',
+        );
+      }
+      const priorRevokedSnapshot = new Map<string, string | null>();
+      for (const [hash, tok] of memoryStore.calendarExportTokens.entries()) {
+        if (
+          tok.saved_reel_id === input.saved_reel_id &&
+          tok.instagram_sender_id === input.instagram_sender_id
+        ) {
+          priorRevokedSnapshot.set(hash, tok.revoked_at);
+        }
+      }
+      const created = await Repository.createCalendarExportToken({
+        ...input,
+        schedule_revision: (parseScheduleRevision(reel.schedule_revision) ?? 1n).toString(),
+      });
+      if (revokeExisting) {
+        try {
+          await Repository.revokeCalendarExportTokensForReel(
+            input.saved_reel_id,
+            input.instagram_sender_id,
+            input.token_hash,
+          );
+        } catch (revokeErr: any) {
+          memoryStore.calendarExportTokens.delete(input.token_hash);
+          for (const [hash, prevRevokedAt] of priorRevokedSnapshot.entries()) {
+            const existingTok = memoryStore.calendarExportTokens.get(hash);
+            if (existingTok) existingTok.revoked_at = prevRevokedAt;
+          }
+          throw revokeErr;
+        }
+      }
+      return created;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase.rpc('replace_calendar_export_token', {
+      p_token_hash: input.token_hash,
+      p_saved_reel_id: input.saved_reel_id,
+      p_instagram_sender_id: input.instagram_sender_id,
+      p_reminder_target_at: input.reminder_target_at,
+      p_timezone: input.timezone,
+      p_event_uid: input.event_uid,
+      p_expires_at: input.expires_at,
+      p_revoke_existing: revokeExisting,
+    });
+
+    if (error || !data) {
+      throw new Error(
+        `Failed to replace calendar export token: ${error?.message || 'unknown error'}`,
+      );
+    }
+    const row = Array.isArray(data) ? data[0] : data;
+    return row as CalendarExportToken;
+  }
+
+  static async getCalendarExportTokenByHash(
+    tokenHash: string,
+  ): Promise<CalendarExportToken | null> {
+    const cleanHash = String(tokenHash || '').trim();
+    if (!cleanHash) return null;
+
+    if (!isSupabaseConfigured()) {
+      const existing = memoryStore.calendarExportTokens.get(cleanHash);
+      return existing ? { ...existing } : null;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('calendar_export_tokens')
+      .select('*')
+      .eq('token_hash', cleanHash)
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`Failed to fetch calendar export token: ${error.message}`);
+    }
+    return (data as CalendarExportToken | null) ?? null;
+  }
+
+  static async revokeCalendarExportTokensForReel(
+    savedReelId: string,
+    senderId: string,
+    excludeTokenHash?: string,
+  ): Promise<void> {
+    const cleanReelId = String(savedReelId || '').trim();
+    const cleanSenderId = String(senderId || '').trim();
+    const cleanExcludeHash = String(excludeTokenHash || '').trim();
+    if (!cleanReelId || !cleanSenderId) return;
+
+    const nowIso = new Date().toISOString();
+    if (!isSupabaseConfigured()) {
+      for (const tok of memoryStore.calendarExportTokens.values()) {
+        if (
+          tok.saved_reel_id === cleanReelId &&
+          tok.instagram_sender_id === cleanSenderId &&
+          !tok.revoked_at &&
+          (!cleanExcludeHash || tok.token_hash !== cleanExcludeHash)
+        ) {
+          tok.revoked_at = nowIso;
+        }
+      }
+      return;
+    }
+
+    const supabase = getSupabase();
+    let query = supabase
+      .from('calendar_export_tokens')
+      .update({ revoked_at: nowIso })
+      .eq('saved_reel_id', cleanReelId)
+      .eq('instagram_sender_id', cleanSenderId)
+      .is('revoked_at', null);
+    if (cleanExcludeHash) {
+      query = query.neq('token_hash', cleanExcludeHash);
+    }
+    const { error } = await query;
+
+    if (error) {
+      throw new Error(`Failed to revoke calendar export tokens for reel: ${error.message}`);
+    }
+  }
+
+  static async revokeCalendarExportTokensIfScheduleMatches(
+    savedReelId: string,
+    senderId: string,
+    expectedNextReminderAt: string | null,
+  ): Promise<number> {
+    const cleanReelId = String(savedReelId || '').trim();
+    const cleanSenderId = String(senderId || '').trim();
+    if (!cleanReelId || !cleanSenderId) return 0;
+
+    const cleanExpected = expectedNextReminderAt ? String(expectedNextReminderAt).trim() : null;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    if (!isSupabaseConfigured()) {
+      const reel = memoryStore.reels.get(cleanReelId);
+      if (!reel || reel.instagram_sender_id !== cleanSenderId) {
+        return 0;
+      }
+      if (cleanExpected !== null) {
+        if (reel.watch_status !== 'watch_later' || !reel.next_reminder_at) {
+          return 0;
+        }
+        const actualMs = Date.parse(reel.next_reminder_at);
+        const expectedMs = Date.parse(cleanExpected);
+        if (!Number.isFinite(actualMs) || !Number.isFinite(expectedMs) || actualMs !== expectedMs) {
+          return 0;
+        }
+      } else if (reel.next_reminder_at !== null && reel.next_reminder_at !== undefined) {
+        return 0;
+      }
+      if (reel.next_reminder_at) {
+        const currentMs = Date.parse(reel.next_reminder_at);
+        if (Number.isFinite(currentMs) && currentMs > nowMs + 24 * 60 * 60 * 1000) {
+          return 0;
+        }
+      }
+      let revoked = 0;
+      for (const tok of memoryStore.calendarExportTokens.values()) {
+        if (
+          tok.saved_reel_id === cleanReelId &&
+          tok.instagram_sender_id === cleanSenderId &&
+          !tok.revoked_at
+        ) {
+          tok.revoked_at = nowIso;
+          revoked++;
+        }
+      }
+      return revoked;
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase.rpc(
+      'revoke_calendar_export_tokens_if_schedule_matches',
+      {
+        p_saved_reel_id: cleanReelId,
+        p_instagram_sender_id: cleanSenderId,
+        p_expected_next_reminder_at: cleanExpected,
+      },
+    );
+    if (error) {
+      throw new Error(`Failed to conditionally revoke calendar export tokens: ${error.message}`);
+    }
+    return typeof data === 'number' ? data : Number(data || 0);
+  }
+
+  static async revokeCalendarExportTokensForSender(senderId: string): Promise<void> {
+    const cleanSenderId = String(senderId || '').trim();
+    if (!cleanSenderId) return;
+
+    const nowIso = new Date().toISOString();
+    if (!isSupabaseConfigured()) {
+      for (const tok of memoryStore.calendarExportTokens.values()) {
+        if (tok.instagram_sender_id === cleanSenderId && !tok.revoked_at) {
+          tok.revoked_at = nowIso;
+        }
+      }
+      return;
+    }
+
+    const supabase = getSupabase();
+    const { error } = await supabase
+      .from('calendar_export_tokens')
+      .update({ revoked_at: nowIso })
+      .eq('instagram_sender_id', cleanSenderId)
+      .is('revoked_at', null);
+
+    if (error) {
+      throw new Error(`Failed to revoke calendar export tokens for sender: ${error.message}`);
+    }
+  }
+
+  static async isTokenBlockedBySenderDeletion(
+    senderId: string,
+    issuedAtIso: string,
+  ): Promise<boolean> {
+    const cleanSenderId = String(senderId || '').trim();
+    if (!cleanSenderId) return false;
+
+    if (!isSupabaseConfigured()) {
+      return Repository.isBlockedByMemoryTombstone(cleanSenderId, issuedAtIso);
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('sender_deletion_tombstones')
+      .select('deleted_at')
+      .eq('sender_id', cleanSenderId)
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`Failed to check sender deletion tombstone: ${error.message}`);
+    }
+    if (!data?.deleted_at) return false;
+    const deletedMs = Date.parse(String(data.deleted_at));
+    const issuedMs = Date.parse(issuedAtIso);
+    return Number.isFinite(deletedMs) && Number.isFinite(issuedMs) && deletedMs >= issuedMs;
   }
 
   /**
@@ -7018,6 +7419,11 @@ export class Repository {
     }
     const now = new Date().toISOString();
     const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+    // Never persist raw /calendar/reminder/<token> bearer URLs in durable webhook checkpoints.
+    const sanitizedPending: NonNullable<WebhookOperationCheckpointRecord['pending_replies']> = {
+      ...pending,
+      messages: redactCalendarExportUrlsInMessages(pending.messages),
+    };
 
     if (!isSupabaseConfigured()) {
       const existing = memoryStore.webhookOperationCheckpoints.get(cleanOpId);
@@ -7026,7 +7432,7 @@ export class Repository {
         sender_id: cleanSender,
         state_mutated: existing?.state_mutated ?? true,
         mutation_committed_at: existing?.mutation_committed_at ?? now,
-        pending_replies: pending,
+        pending_replies: sanitizedPending,
         reply_expires_at: expiresAt,
         created_at: existing?.created_at ?? now,
         updated_at: now,
@@ -7039,7 +7445,7 @@ export class Repository {
       p_op_id: cleanOpId,
       p_sender_id: cleanSender,
       p_state_mutated: true,
-      p_pending_replies: pending,
+      p_pending_replies: sanitizedPending,
       p_reply_expires_at: expiresAt,
       p_event_created_at: eventCreatedAt || now,
     });

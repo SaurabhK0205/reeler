@@ -18,7 +18,20 @@ import {
 } from '../db/repository.ts';
 import { isSupabaseConfigured } from '../db/client.ts';
 import { fetchReelMetadata } from './reelMetadataResolver.ts';
-import { parseDuration, formatTargetTime, isSameInstant } from '../utils/duration.ts';
+import {
+  parseDuration,
+  formatTargetTime,
+  isSameInstant,
+  isAmbiguousNumericDate,
+  isBareCalendarDateTimeInput,
+} from '../utils/duration.ts';
+import {
+  CALENDAR_EXPORT_URL_PLACEHOLDER,
+  CalendarExportService,
+  CalendarExportStaleScheduleError,
+  CalendarExportUnavailableError,
+  redactCalendarExportUrlsInMessages,
+} from './calendarExportService.ts';
 import { getTimeZoneSummary } from '../utils/timezone.ts';
 import { getWorkerWaitUntil } from '../utils/workerContext.ts';
 import { extractCreatorQueryWithFilter, extractCreatorQuery } from '../utils/creatorQuery.ts';
@@ -49,6 +62,7 @@ import {
   formatWatchLaterQueueMessage,
   isScheduleBeyond24Hours,
   format24HourWindowNotice,
+  formatSenderlessCalendarLimitationNotice,
   isPlaceholderCreator,
 } from '../utils/reelMessages.ts';
 
@@ -240,6 +254,8 @@ interface WebhookRetryState {
   pinnedDuration?: ReturnType<typeof parseDuration>;
   /** Preserves the duration resolved for an inbound share across internal retries. */
   pinnedShareDuration?: ReturnType<typeof parseDuration>;
+  /** Preserves an ambiguous numeric date on an inbound share across internal retries before state mutation. */
+  pinnedAmbiguousShareDate?: string | null;
   /** Preserves the accepted duration in seconds for an inbound share across internal retries. */
   acceptedDurationSeconds?: number;
   /** Preserves the saved reel ID created during share upsert across internal retries. */
@@ -274,8 +290,8 @@ interface WebhookRetryState {
     addedHeading: string;
     creatorLine: string;
     /** Set when the last deliverReply call had an ambiguous transport outcome (avoid auto-retry). */
-  lastReplyAmbiguous?: boolean;
-  opId?: string;
+    lastReplyAmbiguous?: boolean;
+    opId?: string;
     rawMid?: string;
     shareId: string;
     isAlreadyInWatchLater?: boolean;
@@ -306,6 +322,19 @@ interface WebhookRetryState {
   pinnedPendingNewCreator?: Creator;
   /** Monotonic sequence assigned on initial reception of a timezone-set command to block stale retries. */
   timezoneCommandSeq?: number;
+  /** Non-secret metadata used to mint a fresh calendar export URL on webhook retry. */
+  pendingCalendarExportRef?: {
+    savedReelId: string;
+    senderId: string;
+    targetIso: string;
+    timeZone: string;
+  } | null;
+  /** Preserves beyond-24h notification opt-in prompt context when calendar provisioning deferred. */
+  pendingNotificationOptIn?: {
+    recipientId: string;
+    reelId: string;
+    timeZone: string;
+  } | null;
 }
 
 interface WebhookDeliveryContext {
@@ -336,6 +365,17 @@ interface PendingWebhookReply {
   expectedAwaitingUntil?: string | null;
   expectedNextReminderAt?: string | null;
   isStatusReply?: boolean;
+  calendarExportRef?: {
+    savedReelId: string;
+    senderId: string;
+    targetIso: string;
+    timeZone: string;
+  } | null;
+  pendingNotificationOptIn?: {
+    recipientId: string;
+    reelId: string;
+    timeZone: string;
+  } | null;
 }
 
 interface InFlightShareContext {
@@ -423,8 +463,8 @@ export class MetaInstagramBotService {
       defaultReminderFormatted: string;
       senderTz: string;
       /** Set when the last deliverReply call had an ambiguous transport outcome (avoid auto-retry). */
-  lastReplyAmbiguous?: boolean;
-  opId?: string;
+      lastReplyAmbiguous?: boolean;
+      opId?: string;
       rawMid?: string;
       shareId: string;
       isAlreadyInWatchLater?: boolean;
@@ -528,7 +568,7 @@ export class MetaInstagramBotService {
 
     try {
       await this.serializePromptOperation(senderId, async () => {
-        let isStillPending = true;
+        let isStillPending: boolean;
         const checkFreshness = async (): Promise<boolean> => {
           const freshItem = await Repository.getSavedItemById(pending.reel.id);
           if (
@@ -809,6 +849,8 @@ export class MetaInstagramBotService {
     expectedAwaitingUntil?: string | null,
     isStatusReply?: boolean,
     expectedNextReminderAt?: string | null,
+    calendarExportRef?: PendingWebhookReply['calendarExportRef'],
+    pendingNotificationOptIn?: PendingWebhookReply['pendingNotificationOptIn'],
   ): void {
     const now = Date.now();
     if (this.pendingRepliesByMid.size >= WEBHOOK_PENDING_REPLY_MAX_ENTRIES) {
@@ -825,9 +867,11 @@ export class MetaInstagramBotService {
     }
     this.pendingRepliesByMid.set(mid, {
       recipientId,
-      messages,
+      messages: redactCalendarExportUrlsInMessages(messages),
       expiresAt: now + WEBHOOK_PENDING_REPLY_TTL_MS,
       ...(otpCode ? { otpCode } : {}),
+      ...(calendarExportRef ? { calendarExportRef } : {}),
+      ...(pendingNotificationOptIn ? { pendingNotificationOptIn } : {}),
       ...(targetReelId
         ? {
             targetReelId,
@@ -909,6 +953,190 @@ export class MetaInstagramBotService {
    * and does not yet have an active notification token. Gracefully enters a 1h cooldown if Meta
    * rejects the template (e.g. feature not yet enabled on the Page).
    */
+  private formatBeyond24hShareReply(
+    baseReply: string,
+    calendarUrl?: string,
+    noticeOverride?: string,
+    trailingTip = '',
+  ): string {
+    const calendarLine = calendarUrl ? `\n\nAdd to Calendar: ${calendarUrl}` : '';
+    const notice = noticeOverride || format24HourWindowNotice();
+    const withAll = `${baseReply}${calendarLine}\n\n${notice}${trailingTip}`;
+    if (withAll.length <= 940) return withAll;
+    const withCalendarAndTip = `${baseReply}${calendarLine}${trailingTip}`;
+    if (withCalendarAndTip.length <= 940) return withCalendarAndTip;
+    const withCalendarOnly = `${baseReply}${calendarLine}`;
+    if (withCalendarOnly.length <= 940) return withCalendarOnly;
+    return baseReply;
+  }
+
+  private fitCalendarReplyTo940(text: string): string {
+    if (text.length <= 940) return text;
+    let candidate = text.replace(`\n\n${format24HourWindowNotice()}`, '');
+    if (candidate.length <= 940) return candidate;
+    // Strip optional UTC timezone tip while keeping calendar URL / senderless notice intact
+    candidate = candidate.replace(/\n\n💡 Tip:[^\n]+$/u, '');
+    if (candidate.length <= 940) return candidate;
+    // Preserve any trailing Add to Calendar / limitation notice by trimming the leading heading if still >940
+    const suffixMarker = candidate.includes('\n\nAdd to Calendar:')
+      ? '\n\nAdd to Calendar:'
+      : '\n\n💡 Note:';
+    const suffixIdx = candidate.indexOf(suffixMarker);
+    if (suffixIdx > 0) {
+      const preservedSuffix = candidate.slice(suffixIdx);
+      if (preservedSuffix.length <= 940) {
+        const prefixBudget = 940 - preservedSuffix.length - 1;
+        if (prefixBudget > 0) {
+          return `${candidate.slice(0, prefixBudget).trimEnd()}…${preservedSuffix}`;
+        }
+        return preservedSuffix.trimStart();
+      }
+    }
+    return candidate.slice(0, 940);
+  }
+
+  private applyCalendarUrlToPlaceholder(message: string, exportUrl: string): string {
+    const replaced = message.split(CALENDAR_EXPORT_URL_PLACEHOLDER).join(exportUrl);
+    return this.fitCalendarReplyTo940(replaced);
+  }
+
+  private applySenderlessNoticeToPlaceholder(message: string): string {
+    const calendarLinePattern = new RegExp(
+      `\\n\\nAdd to Calendar: ${CALENDAR_EXPORT_URL_PLACEHOLDER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`,
+      'g',
+    );
+    const senderlessNotice = formatSenderlessCalendarLimitationNotice();
+    let updated = message.replace(calendarLinePattern, '');
+    if (updated.includes(format24HourWindowNotice())) {
+      updated = updated.replace(format24HourWindowNotice(), senderlessNotice);
+    } else if (!updated.includes(senderlessNotice)) {
+      const tipIdx = updated.indexOf('\n\n💡 Tip:');
+      if (tipIdx >= 0) {
+        updated = `${updated.slice(0, tipIdx)}\n\n${senderlessNotice}${updated.slice(tipIdx)}`;
+      } else {
+        updated = `${updated}\n\n${senderlessNotice}`;
+      }
+    }
+    return this.fitCalendarReplyTo940(updated);
+  }
+
+  private async prepareBeyond24hCalendarHandoff(
+    savedReelId: string,
+    senderId: string,
+    targetDate: Date,
+    timeZone: string,
+  ): Promise<
+    | { status: 'not_beyond_24h' }
+    | {
+        status: 'issued';
+        exportUrl: string;
+        calendarExportRef: NonNullable<PendingWebhookReply['calendarExportRef']>;
+      }
+    | { status: 'unavailable_senderless' }
+    | { status: 'stale_schedule' }
+    | {
+        status: 'provisioning_failed';
+        calendarExportRef: NonNullable<PendingWebhookReply['calendarExportRef']>;
+      }
+  > {
+    if (!isScheduleBeyond24Hours(targetDate)) {
+      await Repository.revokeCalendarExportTokensIfScheduleMatches(
+        savedReelId,
+        senderId,
+        targetDate.toISOString(),
+      ).catch(() => 0);
+      return { status: 'not_beyond_24h' };
+    }
+    const calendarExportRef = {
+      savedReelId,
+      senderId,
+      targetIso: targetDate.toISOString(),
+      timeZone,
+    };
+    try {
+      const exported = await CalendarExportService.issueExportForReminder({
+        savedReelId,
+        senderId,
+        targetDate,
+        timeZone,
+      });
+      return { status: 'issued', exportUrl: exported.exportUrl, calendarExportRef };
+    } catch (err: any) {
+      if (err instanceof CalendarExportStaleScheduleError) {
+        return { status: 'stale_schedule' };
+      }
+      if (err instanceof CalendarExportUnavailableError) {
+        return { status: 'unavailable_senderless' };
+      }
+      console.warn('[MetaIG] Failed to issue calendar export token:', err?.message || err);
+      return { status: 'provisioning_failed', calendarExportRef };
+    }
+  }
+
+  private async deliverReminderReplyWithCalendarHandoff(params: {
+    senderId: string;
+    savedReelId: string;
+    targetDate: Date;
+    timeZone: string;
+    delivery?: WebhookDeliveryContext;
+    buildReply: (opts: {
+      isBeyond24: boolean;
+      calendarUrl?: string;
+      noticeOverride?: string;
+    }) => string;
+  }): Promise<{ abortedStale: boolean; provisioningDeferred: boolean }> {
+    const handoff = await this.prepareBeyond24hCalendarHandoff(
+      params.savedReelId,
+      params.senderId,
+      params.targetDate,
+      params.timeZone,
+    );
+    if (handoff.status === 'stale_schedule') {
+      return { abortedStale: true, provisioningDeferred: false };
+    }
+    if (handoff.status === 'provisioning_failed') {
+      const deferredReply = params.buildReply({
+        isBeyond24: true,
+        calendarUrl: CALENDAR_EXPORT_URL_PLACEHOLDER,
+      });
+      if (params.delivery) {
+        params.delivery.retryState.pendingCalendarExportRef = handoff.calendarExportRef;
+        params.delivery.retryState.pendingNotificationOptIn = {
+          recipientId: params.senderId,
+          reelId: params.savedReelId,
+          timeZone: params.timeZone,
+        };
+        params.delivery.anyDeliveryFailed = true;
+        params.delivery.unsentMessages.push(deferredReply);
+      }
+      return { abortedStale: false, provisioningDeferred: true };
+    }
+    if (handoff.status === 'unavailable_senderless') {
+      const reply = params.buildReply({
+        isBeyond24: true,
+        calendarUrl: undefined,
+        noticeOverride: formatSenderlessCalendarLimitationNotice(),
+      });
+      await this.deliverReply(params.senderId, reply, params.delivery);
+      return { abortedStale: false, provisioningDeferred: false };
+    }
+    if (handoff.status === 'issued') {
+      if (params.delivery) {
+        params.delivery.retryState.pendingCalendarExportRef = handoff.calendarExportRef;
+      }
+      const reply = params.buildReply({
+        isBeyond24: true,
+        calendarUrl: handoff.exportUrl,
+      });
+      await this.deliverReply(params.senderId, reply, params.delivery);
+      return { abortedStale: false, provisioningDeferred: false };
+    }
+
+    const reply = params.buildReply({ isBeyond24: false });
+    await this.deliverReply(params.senderId, reply, params.delivery);
+    return { abortedStale: false, provisioningDeferred: false };
+  }
+
   async maybeSendNotificationOptInPrompt(
     recipientId: string,
     reelId: string,
@@ -1582,12 +1810,56 @@ export class MetaInstagramBotService {
             remaining.push(msg);
             continue;
           }
+          let sendMsg = msg;
+          if (msg.includes(CALENDAR_EXPORT_URL_PLACEHOLDER)) {
+            const ref = pending.calendarExportRef;
+            const refTargetDate =
+              ref && typeof ref.targetIso === 'string' ? new Date(ref.targetIso) : null;
+            const isValidRef =
+              Boolean(ref) &&
+              typeof ref!.savedReelId === 'string' &&
+              ref!.savedReelId.trim().length > 0 &&
+              typeof ref!.senderId === 'string' &&
+              ref!.senderId.trim() === senderId &&
+              pending.recipientId === senderId &&
+              typeof ref!.timeZone === 'string' &&
+              refTargetDate !== null &&
+              !Number.isNaN(refTargetDate.getTime());
+            if (!isValidRef) {
+              // Corrupted, mismatched, or missing calendarExportRef in checkpoint; never send placeholder or mint cross-sender.
+              this.markWebhookMidCompleted(opId);
+              await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
+              return;
+            }
+            try {
+              const exported = await CalendarExportService.issueExportForReminder({
+                savedReelId: ref!.savedReelId,
+                senderId,
+                targetDate: refTargetDate!,
+                timeZone: ref!.timeZone,
+              });
+              sendMsg = this.applyCalendarUrlToPlaceholder(msg, exported.exportUrl);
+            } catch (err: any) {
+              if (err instanceof CalendarExportStaleScheduleError) {
+                this.markWebhookMidCompleted(opId);
+                await Repository.clearWebhookOperationPendingReplies(opId).catch(() => {});
+                return;
+              }
+              if (err instanceof CalendarExportUnavailableError) {
+                sendMsg = this.applySenderlessNoticeToPlaceholder(msg);
+              } else {
+                failed = true;
+                remaining.push(msg);
+                continue;
+              }
+            }
+          }
           const hasCustomWrapper =
             this.sendDirectMessage !== MetaInstagramBotService.prototype.sendDirectMessage;
           if (hasCustomWrapper) {
             let ok = false;
             try {
-              ok = await this.sendDirectMessage(pending.recipientId, msg);
+              ok = await this.sendDirectMessage(pending.recipientId, sendMsg);
             } catch {
               ok = false;
             }
@@ -1596,7 +1868,7 @@ export class MetaInstagramBotService {
               remaining.push(msg);
             }
           } else {
-            const result = await this.sendDirectMessageWithResult(pending.recipientId, msg);
+            const result = await this.sendDirectMessageWithResult(pending.recipientId, sendMsg);
             if (!result.delivered && !result.ambiguous) {
               failed = true;
               remaining.push(msg);
@@ -1604,6 +1876,16 @@ export class MetaInstagramBotService {
           }
         }
         if (!failed) {
+          if (
+            pending.pendingNotificationOptIn &&
+            pending.pendingNotificationOptIn.recipientId === senderId
+          ) {
+            await this.maybeSendNotificationOptInPrompt(
+              pending.pendingNotificationOptIn.recipientId,
+              pending.pendingNotificationOptIn.reelId,
+              pending.pendingNotificationOptIn.timeZone,
+            ).catch(() => {});
+          }
           this.markWebhookMidCompleted(opId);
           if (persistInInboxMode) {
             await Repository.clearWebhookOperationPendingReplies(opId);
@@ -1612,24 +1894,29 @@ export class MetaInstagramBotService {
           }
           return;
         }
+        const sanitizedRemaining = redactCalendarExportUrlsInMessages(remaining);
         const pendingPayload = {
           recipientId: pending.recipientId,
-          messages: remaining,
+          messages: sanitizedRemaining,
           otpCode: pending.otpCode,
           targetReelId: pending.targetReelId,
           expectedAwaitingUntil: pending.expectedAwaitingUntil,
           isStatusReply: pending.isStatusReply,
           expectedNextReminderAt: pending.expectedNextReminderAt,
+          calendarExportRef: pending.calendarExportRef ?? null,
+          pendingNotificationOptIn: pending.pendingNotificationOptIn ?? null,
         };
         this.recordPendingWebhookReplies(
           opId,
           pending.recipientId,
-          remaining,
+          sanitizedRemaining,
           pending.otpCode,
           pending.targetReelId,
           pending.expectedAwaitingUntil,
           pending.isStatusReply,
           pending.expectedNextReminderAt,
+          pending.calendarExportRef ?? null,
+          pending.pendingNotificationOptIn ?? null,
         );
         if (!pending.otpCode) {
           if (persistInInboxMode) {
@@ -1749,25 +2036,30 @@ export class MetaInstagramBotService {
               delivery.retryState.expectedNextReminderAt ||
               delivery.retryState.pinnedDurationUpdatesReshare,
             );
+            const sanitizedUnsent = redactCalendarExportUrlsInMessages(delivery.unsentMessages);
             const pendingPayload = {
               recipientId: senderId,
-              messages: delivery.unsentMessages,
+              messages: sanitizedUnsent,
               targetReelId: delivery.retryState.pinnedDurationTargetReel?.id,
               expectedAwaitingUntil: isStatusReply
                 ? null
                 : delivery.retryState.expectedAwaitingReminderChoiceUntil,
               isStatusReply,
               expectedNextReminderAt: delivery.retryState.expectedNextReminderAt,
+              calendarExportRef: delivery.retryState.pendingCalendarExportRef ?? null,
+              pendingNotificationOptIn: delivery.retryState.pendingNotificationOptIn ?? null,
             };
             this.recordPendingWebhookReplies(
               opId,
               senderId,
-              delivery.unsentMessages,
+              sanitizedUnsent,
               delivery.issuedOtpCode,
               delivery.retryState.pinnedDurationTargetReel?.id,
               isStatusReply ? null : delivery.retryState.expectedAwaitingReminderChoiceUntil,
               isStatusReply,
               delivery.retryState.expectedNextReminderAt,
+              delivery.retryState.pendingCalendarExportRef ?? null,
+              delivery.retryState.pendingNotificationOptIn ?? null,
             );
             if (!delivery.issuedOtpCode) {
               if (persistInInboxMode) {
@@ -2227,7 +2519,10 @@ export class MetaInstagramBotService {
             continue;
           }
           const editPayload =
-            !event.message && !event.postback && event.message_edit && typeof event.message_edit.text === 'string'
+            !event.message &&
+            !event.postback &&
+            event.message_edit &&
+            typeof event.message_edit.text === 'string'
               ? event.message_edit
               : null;
           if (!event.message && !event.postback && !editPayload) continue;
@@ -2368,11 +2663,16 @@ export class MetaInstagramBotService {
         const { shortcode, pathType, matchedText } = mediaLink;
         const remaining = text.replace(matchedText, '').trim();
         const isRetryAttempt = delivery && 'pinnedShareDuration' in delivery.retryState;
+        const ambiguousShareDate = isRetryAttempt
+          ? (delivery.retryState.pinnedAmbiguousShareDate ?? null)
+          : isAmbiguousNumericDate(remaining);
         let customDuration = isRetryAttempt
           ? delivery.retryState.pinnedShareDuration
-          : parseDuration(remaining, new Date(), senderTz);
+          : ambiguousShareDate
+            ? null
+            : parseDuration(remaining, new Date(), senderTz);
 
-        if (!customDuration && !isRetryAttempt) {
+        if (!customDuration && !ambiguousShareDate && !isRetryAttempt) {
           const hint = this.takeRecentDurationHint(senderId);
           if (hint) {
             customDuration = hint;
@@ -2381,6 +2681,7 @@ export class MetaInstagramBotService {
         }
         if (delivery && !isRetryAttempt) {
           delivery.retryState.pinnedShareDuration = customDuration;
+          delivery.retryState.pinnedAmbiguousShareDate = ambiguousShareDate;
         }
 
         // Fetch public metadata (probe /p/ first for post links, /reel/ first for reel/tv links)
@@ -2397,7 +2698,7 @@ export class MetaInstagramBotService {
           if (delivery) {
             delivery.retryState.pinnedShareDuration = customDuration;
           }
-        } else if (!customDuration) {
+        } else if (!customDuration && !ambiguousShareDate && !isRetryAttempt) {
           const hint = this.takeRecentDurationHint(senderId);
           if (hint) {
             customDuration = hint;
@@ -2656,6 +2957,10 @@ export class MetaInstagramBotService {
             }
 
             if (applied) {
+              savedReel.next_reminder_at = targetDuration.targetDate.toISOString();
+              savedReel.reminder_interval_seconds = targetDuration.seconds;
+              savedReel.reminder_delivery_status = 'scheduled';
+              savedReel.awaiting_reminder_choice_until = null;
               customDuration = targetDuration;
               if (delivery) {
                 delivery.retryState.pinnedShareDuration = customDuration;
@@ -2707,16 +3012,39 @@ export class MetaInstagramBotService {
           const reminderActionLabel = isAlreadyInWatchLater
             ? 'Reminder updated for:'
             : 'Reminder set for:';
-          let reply = `${addedHeading}${creatorLine}\n\n⏰ ${reminderActionLabel} ${customDuration.label} (${customDuration.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
-          if (isBeyond24) {
-            reply += `\n\n${format24HourWindowNotice()}`;
-          }
-          if (senderTz === 'UTC') {
-            reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
-          }
-          await this.deliverReply(senderId, reply, delivery);
-          if (isBeyond24 && savedReel) {
-            await this.maybeSendNotificationOptInPrompt(senderId, savedReel.id, senderTz, delivery);
+          const baseReply = `${addedHeading}${creatorLine}\n\n⏰ ${reminderActionLabel} ${customDuration.label} (${customDuration.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
+          const tzTip =
+            senderTz === 'UTC'
+              ? `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`
+              : '';
+          if (savedReel) {
+            if (delivery) {
+              delivery.retryState.pinnedDurationTargetReel = savedReel;
+              delivery.retryState.expectedNextReminderAt = customDuration.targetDate.toISOString();
+            }
+            const { abortedStale, provisioningDeferred } =
+              await this.deliverReminderReplyWithCalendarHandoff({
+                senderId,
+                savedReelId: savedReel.id,
+                targetDate: customDuration.targetDate,
+                timeZone: senderTz,
+                delivery,
+                buildReply: ({ isBeyond24: beyond24, calendarUrl, noticeOverride }) =>
+                  beyond24
+                    ? this.formatBeyond24hShareReply(baseReply, calendarUrl, noticeOverride, tzTip)
+                    : `${baseReply}${tzTip}`,
+              });
+            if (abortedStale) return;
+            if (isBeyond24 && !provisioningDeferred) {
+              await this.maybeSendNotificationOptInPrompt(
+                senderId,
+                savedReel.id,
+                senderTz,
+                delivery,
+              );
+            }
+          } else {
+            await this.deliverReply(senderId, `${baseReply}${tzTip}`, delivery);
           }
         } else if (isAlreadyInWatchLater) {
           if (savedReel) {
@@ -2727,7 +3055,9 @@ export class MetaInstagramBotService {
             ? savedReel.next_reminder_at
             : existingItem?.next_reminder_at;
           let reply = `${addedHeading}${creatorLine}\n\n`;
-          if (activeNextReminder) {
+          if (ambiguousShareDate) {
+            reply += `Could not tell whether "${ambiguousShareDate}" is day/month or month/day. Please reply with "YYYY-MM-DD" or e.g. "Jan 12, 2027".`;
+          } else if (activeNextReminder) {
             const scheduledTimeStr = formatTargetTime(
               new Date(activeNextReminder),
               new Date(),
@@ -2737,7 +3067,7 @@ export class MetaInstagramBotService {
           } else {
             reply += `⏰ No active reminder is set for this item.\n\nReply with a time (e.g. "30m", "2h", "tomorrow at 5pm") to set one, or "watched" when done!`;
           }
-          if (senderTz === 'UTC') {
+          if (senderTz === 'UTC' && !ambiguousShareDate) {
             reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz London" or "tz IST") to set your local timezone.`;
           }
 
@@ -2745,7 +3075,7 @@ export class MetaInstagramBotService {
             await this.flushPendingSharePrompt(senderId);
           }
 
-          if (hasShareAttachment && this.shareDebounceDelayMs > 0) {
+          if (!ambiguousShareDate && hasShareAttachment && this.shareDebounceDelayMs > 0) {
             await this.serializePromptOperation(senderId, async () => {
               if (customDuration || shareCtx.acceptedDuration) return;
               const promptReel = savedReel
@@ -2803,8 +3133,10 @@ export class MetaInstagramBotService {
               ? '⏰ When should I remind you to view this?'
               : '⏰ When should I remind you to watch this?';
 
-          let reply = `${addedHeading}${creatorLine}\n\n${promptQuestion}\nReply with a time (e.g. "30m", "2h", "tomorrow at 5pm", or "remind me in 5 days").\n\n⏳ If you don't reply within 10 mins, I'll automatically set a reminder for 10 hours from now (${defaultTriggerStr})!`;
-          if (senderTz === 'UTC') {
+          let reply = ambiguousShareDate
+            ? `${addedHeading}${creatorLine}\n\nCould not tell whether "${ambiguousShareDate}" is day/month or month/day. Please reply with "YYYY-MM-DD" or e.g. "Jan 12, 2027".`
+            : `${addedHeading}${creatorLine}\n\n${promptQuestion}\nReply with a time (e.g. "30m", "2h", "tomorrow at 5pm", or "remind me in 5 days").\n\n⏳ If you don't reply within 10 mins, I'll automatically set a reminder for 10 hours from now (${defaultTriggerStr})!`;
+          if (senderTz === 'UTC' && !ambiguousShareDate) {
             reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz London" or "tz IST") to set your local timezone.`;
           }
 
@@ -2812,7 +3144,7 @@ export class MetaInstagramBotService {
             await this.flushPendingSharePrompt(senderId);
           }
 
-          if (hasShareAttachment && this.shareDebounceDelayMs > 0) {
+          if (!ambiguousShareDate && hasShareAttachment && this.shareDebounceDelayMs > 0) {
             await this.serializePromptOperation(senderId, async () => {
               if (customDuration || shareCtx.acceptedDuration) return;
               const promptReel = savedReel
@@ -2913,15 +3245,25 @@ export class MetaInstagramBotService {
         const reminderActionLabel = promptInfo.isAlreadyInWatchLater
           ? 'Reminder updated for:'
           : 'Reminder set for:';
-        let reply = `${promptInfo.addedHeading}${promptInfo.creatorLine}\n\n⏰ ${reminderActionLabel} ${effectiveDur.label} (${effectiveDur.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
-        if (isBeyond24) {
-          reply += `\n\n${format24HourWindowNotice()}`;
-        }
-        if (senderTz === 'UTC') {
-          reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
-        }
-        await this.deliverReply(senderId, reply, delivery);
-        if (isBeyond24) {
+        const baseReply = `${promptInfo.addedHeading}${promptInfo.creatorLine}\n\n⏰ ${reminderActionLabel} ${effectiveDur.label} (${effectiveDur.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
+        const tzTip =
+          senderTz === 'UTC'
+            ? `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`
+            : '';
+        const { abortedStale, provisioningDeferred } =
+          await this.deliverReminderReplyWithCalendarHandoff({
+            senderId,
+            savedReelId: targetReel.id,
+            targetDate: effectiveDur.targetDate,
+            timeZone: senderTz,
+            delivery,
+            buildReply: ({ isBeyond24: beyond24, calendarUrl, noticeOverride }) =>
+              beyond24
+                ? this.formatBeyond24hShareReply(baseReply, calendarUrl, noticeOverride, tzTip)
+                : `${baseReply}${tzTip}`,
+          });
+        if (abortedStale) return;
+        if (isBeyond24 && !provisioningDeferred) {
           await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
         }
         return;
@@ -2964,18 +3306,31 @@ export class MetaInstagramBotService {
           this.recordReshareInteraction(targetReel.id);
         }
         const isBeyond24 = isScheduleBeyond24Hours(effectiveDur.targetDate);
-        let reply = formatReminderSetMessage(
-          targetReel,
-          effectiveDur.label,
-          effectiveDur.formattedTarget,
-          delivery.retryState.pinnedDurationUpdatesReshare,
-          isBeyond24,
-        );
-        if (senderTz === 'UTC') {
-          reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
-        }
-        await this.deliverReply(senderId, reply, delivery);
-        if (isBeyond24) {
+        const tzTip =
+          senderTz === 'UTC'
+            ? `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`
+            : '';
+        const { abortedStale, provisioningDeferred } =
+          await this.deliverReminderReplyWithCalendarHandoff({
+            senderId,
+            savedReelId: targetReel.id,
+            targetDate: effectiveDur.targetDate,
+            timeZone: senderTz,
+            delivery,
+            buildReply: ({ isBeyond24: beyond24, calendarUrl, noticeOverride }) =>
+              formatReminderSetMessage(
+                targetReel,
+                effectiveDur.label,
+                effectiveDur.formattedTarget,
+                delivery.retryState.pinnedDurationUpdatesReshare,
+                beyond24,
+                calendarUrl,
+                noticeOverride,
+                tzTip,
+              ),
+          });
+        if (abortedStale) return;
+        if (isBeyond24 && !provisioningDeferred) {
           await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
         }
         return;
@@ -3031,12 +3386,31 @@ export class MetaInstagramBotService {
       const isBeyond24 = isScheduleBeyond24Hours(targetDate);
       const formattedTarget = formatTargetTime(targetDate, new Date(), senderTz);
       const label = `${Math.round(disambiguationPick.seconds / 60)}m`;
-      let reply = formatReminderSetMessage(pickedReel, label, formattedTarget, true, isBeyond24);
-      if (senderTz === 'UTC') {
-        reply += `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`;
-      }
-      await this.deliverReply(senderId, reply, delivery);
-      if (isBeyond24) {
+      const tzTip =
+        senderTz === 'UTC'
+          ? `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`
+          : '';
+      const { abortedStale, provisioningDeferred } =
+        await this.deliverReminderReplyWithCalendarHandoff({
+          senderId,
+          savedReelId: pickedReel.id,
+          targetDate,
+          timeZone: senderTz,
+          delivery,
+          buildReply: ({ isBeyond24: beyond24, calendarUrl, noticeOverride }) =>
+            formatReminderSetMessage(
+              pickedReel,
+              label,
+              formattedTarget,
+              true,
+              beyond24,
+              calendarUrl,
+              noticeOverride,
+              tzTip,
+            ),
+        });
+      if (abortedStale) return;
+      if (isBeyond24 && !provisioningDeferred) {
         await this.maybeSendNotificationOptInPrompt(senderId, pickedReel.id, senderTz, delivery);
       }
       return;
@@ -3182,15 +3556,25 @@ export class MetaInstagramBotService {
             const reminderActionLabel = pending.isAlreadyInWatchLater
               ? 'Reminder updated for:'
               : 'Reminder set for:';
-            let reply = `${pending.addedHeading}${pending.creatorLine}\n\n⏰ ${reminderActionLabel} ${effectiveDur.label} (${effectiveDur.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
-            if (isBeyond24) {
-              reply += `\n\n${format24HourWindowNotice()}`;
-            }
-            if (senderTz === 'UTC') {
-              reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`;
-            }
-            await this.deliverReply(senderId, reply, delivery);
-            if (isBeyond24) {
+            const baseReply = `${pending.addedHeading}${pending.creatorLine}\n\n⏰ ${reminderActionLabel} ${effectiveDur.label} (${effectiveDur.formattedTarget})\n\nReply "watched" when done, or reply "cancel" to undo!`;
+            const tzTip =
+              senderTz === 'UTC'
+                ? `\n\n💡 Tip: Times are in UTC. Reply "tz <city>" (e.g. "tz New York" or "tz IST") to set your local timezone.`
+                : '';
+            const { abortedStale, provisioningDeferred } =
+              await this.deliverReminderReplyWithCalendarHandoff({
+                senderId,
+                savedReelId: targetReel.id,
+                targetDate: effectiveDur.targetDate,
+                timeZone: senderTz,
+                delivery,
+                buildReply: ({ isBeyond24: beyond24, calendarUrl, noticeOverride }) =>
+                  beyond24
+                    ? this.formatBeyond24hShareReply(baseReply, calendarUrl, noticeOverride, tzTip)
+                    : `${baseReply}${tzTip}`,
+              });
+            if (abortedStale) return;
+            if (isBeyond24 && !provisioningDeferred) {
               await this.maybeSendNotificationOptInPrompt(
                 senderId,
                 targetReel.id,
@@ -3595,6 +3979,14 @@ export class MetaInstagramBotService {
         return;
       }
       if (targetedUpdate.invalidDurationText) {
+        const ambiguousTarget = isAmbiguousNumericDate(targetedUpdate.invalidDurationText);
+        if (ambiguousTarget) {
+          const reply = targetedUpdate.targetCreator
+            ? `Could not tell whether "${ambiguousTarget}" is day/month or month/day. Please reply with "update @${targetedUpdate.targetCreator} YYYY-MM-DD" or e.g. "update @${targetedUpdate.targetCreator} Jan 12, 2027".`
+            : `Could not tell whether "${ambiguousTarget}" is day/month or month/day. Please reply with "YYYY-MM-DD" or e.g. "Jan 12, 2027".`;
+          await this.deliverReply(senderId, reply, delivery);
+          return;
+        }
         await this.deliverReply(
           senderId,
           `ℹ️ Could not understand reminder time "${targetedUpdate.invalidDurationText}". Reply with a valid time (e.g. "30m", "2h", "tomorrow at 5pm").`,
@@ -3657,18 +4049,31 @@ export class MetaInstagramBotService {
               delivery.retryState.pinnedDurationUpdatesReshare = true;
             }
             const isBeyond24 = isScheduleBeyond24Hours(effectiveDur.targetDate);
-            let reply = formatReminderSetMessage(
-              targetReel,
-              effectiveDur.label,
-              effectiveDur.formattedTarget,
-              true,
-              isBeyond24,
-            );
-            if (senderTz === 'UTC') {
-              reply += `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`;
-            }
-            await this.deliverReply(senderId, reply, delivery);
-            if (isBeyond24) {
+            const tzTip =
+              senderTz === 'UTC'
+                ? `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`
+                : '';
+            const { abortedStale, provisioningDeferred } =
+              await this.deliverReminderReplyWithCalendarHandoff({
+                senderId,
+                savedReelId: targetReel.id,
+                targetDate: effectiveDur.targetDate,
+                timeZone: senderTz,
+                delivery,
+                buildReply: ({ isBeyond24: beyond24, calendarUrl, noticeOverride }) =>
+                  formatReminderSetMessage(
+                    targetReel,
+                    effectiveDur.label,
+                    effectiveDur.formattedTarget,
+                    true,
+                    beyond24,
+                    calendarUrl,
+                    noticeOverride,
+                    tzTip,
+                  ),
+              });
+            if (abortedStale) return;
+            if (isBeyond24 && !provisioningDeferred) {
               await this.maybeSendNotificationOptInPrompt(
                 senderId,
                 targetReel.id,
@@ -3806,18 +4211,31 @@ export class MetaInstagramBotService {
               }
             }
             const isBeyond24 = isScheduleBeyond24Hours(customDuration.targetDate);
-            let reply = formatReminderSetMessage(
-              targetReel,
-              customDuration.label,
-              customDuration.formattedTarget,
-              false,
-              isBeyond24,
-            );
-            if (senderTz === 'UTC') {
-              reply += `\n\n💡 Tip: Times are in UTC. Reply "tz <your city>" to use your local time.`;
-            }
-            await this.deliverReply(senderId, reply, delivery);
-            if (isBeyond24) {
+            const tzTip =
+              senderTz === 'UTC'
+                ? `\n\n💡 Tip: Times are in UTC. Reply "tz <your city>" to use your local time.`
+                : '';
+            const { abortedStale, provisioningDeferred } =
+              await this.deliverReminderReplyWithCalendarHandoff({
+                senderId,
+                savedReelId: targetReel.id,
+                targetDate: customDuration.targetDate,
+                timeZone: senderTz,
+                delivery,
+                buildReply: ({ isBeyond24: beyond24, calendarUrl, noticeOverride }) =>
+                  formatReminderSetMessage(
+                    targetReel,
+                    customDuration.label,
+                    customDuration.formattedTarget,
+                    false,
+                    beyond24,
+                    calendarUrl,
+                    noticeOverride,
+                    tzTip,
+                  ),
+              });
+            if (abortedStale) return;
+            if (isBeyond24 && !provisioningDeferred) {
               await this.maybeSendNotificationOptInPrompt(
                 senderId,
                 targetReel.id,
@@ -3895,6 +4313,14 @@ export class MetaInstagramBotService {
         if (!resolved) {
           resolved = await Repository.getActiveAwaitingReelForSender(senderId);
         }
+        if (!resolved && isBareCalendarDateTimeInput(text)) {
+          await this.deliverReply(
+            senderId,
+            `ℹ️ Please include the creator handle to update an existing reminder (e.g. "update @[creator] ${text.trim()}").`,
+            delivery,
+          );
+          return;
+        }
         if (!resolved && lastConfirmedId) {
           const candidate = await Repository.getSavedItemById(lastConfirmedId);
           if (
@@ -3944,18 +4370,31 @@ export class MetaInstagramBotService {
           delivery.retryState.pinnedDurationUpdatesReshare = true;
         }
         const isBeyond24 = isScheduleBeyond24Hours(customDuration.targetDate);
-        let reply = formatReminderSetMessage(
-          targetReel,
-          customDuration.label,
-          customDuration.formattedTarget,
-          updatesReshare,
-          isBeyond24,
-        );
-        if (senderTz === 'UTC') {
-          reply += `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`;
-        }
-        await this.deliverReply(senderId, reply, delivery);
-        if (isBeyond24) {
+        const tzTip =
+          senderTz === 'UTC'
+            ? `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`
+            : '';
+        const { abortedStale, provisioningDeferred } =
+          await this.deliverReminderReplyWithCalendarHandoff({
+            senderId,
+            savedReelId: targetReel.id,
+            targetDate: customDuration.targetDate,
+            timeZone: senderTz,
+            delivery,
+            buildReply: ({ isBeyond24: beyond24, calendarUrl, noticeOverride }) =>
+              formatReminderSetMessage(
+                targetReel,
+                customDuration.label,
+                customDuration.formattedTarget,
+                updatesReshare,
+                beyond24,
+                calendarUrl,
+                noticeOverride,
+                tzTip,
+              ),
+          });
+        if (abortedStale) return;
+        if (isBeyond24 && !provisioningDeferred) {
           await this.maybeSendNotificationOptInPrompt(senderId, targetReel.id, senderTz, delivery);
         }
       } else if (/^(?:reschedule|snooze|update)\b/i.test(text.trim())) {
@@ -3996,18 +4435,31 @@ export class MetaInstagramBotService {
           delivery.retryState.pinnedDurationUpdatesReshare = true;
         }
         const isBeyond24 = isScheduleBeyond24Hours(customDuration.targetDate);
-        let reply = formatReminderSetMessage(
-          latestReel,
-          customDuration.label,
-          customDuration.formattedTarget,
-          true,
-          isBeyond24,
-        );
-        if (senderTz === 'UTC') {
-          reply += `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`;
-        }
-        await this.deliverReply(senderId, reply, delivery);
-        if (isBeyond24) {
+        const tzTip =
+          senderTz === 'UTC'
+            ? `\n\n💡 Tip: Times are currently shown in UTC. Reply e.g. "tz New York" or "tz IST" to set your local time!`
+            : '';
+        const { abortedStale, provisioningDeferred } =
+          await this.deliverReminderReplyWithCalendarHandoff({
+            senderId,
+            savedReelId: latestReel.id,
+            targetDate: customDuration.targetDate,
+            timeZone: senderTz,
+            delivery,
+            buildReply: ({ isBeyond24: beyond24, calendarUrl, noticeOverride }) =>
+              formatReminderSetMessage(
+                latestReel,
+                customDuration.label,
+                customDuration.formattedTarget,
+                true,
+                beyond24,
+                calendarUrl,
+                noticeOverride,
+                tzTip,
+              ),
+          });
+        if (abortedStale) return;
+        if (isBeyond24 && !provisioningDeferred) {
           await this.maybeSendNotificationOptInPrompt(senderId, latestReel.id, senderTz, delivery);
         }
       } else {
@@ -4022,6 +4474,17 @@ export class MetaInstagramBotService {
         }
         await this.deliverReply(senderId, reply, delivery);
       }
+      return;
+    }
+
+    // 2b. Ambiguous numeric date clarification (e.g. "12/01/2027")
+    const ambiguousDate = isAmbiguousNumericDate(text);
+    if (ambiguousDate) {
+      await this.deliverReply(
+        senderId,
+        `Could not tell whether "${ambiguousDate}" is day/month or month/day. Please reply with "YYYY-MM-DD" or e.g. "Jan 12, 2027".`,
+        delivery,
+      );
       return;
     }
 

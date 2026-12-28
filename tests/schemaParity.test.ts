@@ -104,7 +104,7 @@ async function snapshotCatalog(dbUrl: string): Promise<Record<string, string[]>>
   return out;
 }
 
-test('PostgreSQL Schema Parity: consolidated schema.sql matches sequential migrations 001..026 catalogs', async (t) => {
+test('PostgreSQL Schema Parity: consolidated schema.sql matches sequential migrations 001..027 catalogs', async (t) => {
   if (!TEST_DB_URL) {
     if (REQUIRE_PG_TESTS) {
       throw new Error('REQUIRE_PG_TESTS=true but TEST_DATABASE_URL is not configured');
@@ -151,7 +151,7 @@ test('PostgreSQL Schema Parity: consolidated schema.sql matches sequential migra
       assert.deepStrictEqual(
         catA[key],
         catB[key],
-        `Catalog mismatch in "${key}" between schema.sql and sequential migrations 001..026`
+        `Catalog mismatch in "${key}" between schema.sql and sequential migrations 001..027`
       );
     }
   } finally {

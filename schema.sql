@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS public.saved_reels (
   telegram_chat_id TEXT,
   instagram_sender_id TEXT,
   encrypted_note TEXT,
+  schedule_revision BIGINT NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ DEFAULT now() NOT NULL,
   updated_at TIMESTAMPTZ DEFAULT now() NOT NULL
 );
@@ -315,6 +316,28 @@ CREATE TABLE IF NOT EXISTS public.vault_magic_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_vault_magic_tokens_expires_at
   ON public.vault_magic_tokens (expires_at);
+
+CREATE TABLE IF NOT EXISTS public.calendar_export_tokens (
+  token_hash TEXT PRIMARY KEY,
+  saved_reel_id UUID NOT NULL REFERENCES public.saved_reels(id) ON DELETE CASCADE,
+  instagram_sender_id TEXT NOT NULL,
+  reminder_target_at TIMESTAMPTZ NOT NULL,
+  timezone TEXT NOT NULL,
+  event_uid TEXT NOT NULL,
+  schedule_revision BIGINT NOT NULL DEFAULT 1,
+  revoked_at TIMESTAMPTZ,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_export_tokens_saved_reel
+  ON public.calendar_export_tokens (saved_reel_id);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_export_tokens_sender
+  ON public.calendar_export_tokens (instagram_sender_id);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_export_tokens_expires_at
+  ON public.calendar_export_tokens (expires_at);
 
 CREATE TABLE IF NOT EXISTS public.vault_pins (
   principal_key TEXT PRIMARY KEY,
@@ -879,6 +902,9 @@ BEGIN
   DELETE FROM public.sender_notification_tokens
   WHERE instagram_sender_id = p_sender_id;
 
+  DELETE FROM public.calendar_export_tokens
+  WHERE instagram_sender_id = p_sender_id;
+
   DELETE FROM public.vault_pins
   WHERE principal_key = 'user:' || p_sender_id;
 
@@ -936,6 +962,147 @@ BEGIN
   WHERE sender_id = p_sender_id;
 
   RETURN v_deleted_reels;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.replace_calendar_export_token(
+  p_token_hash TEXT,
+  p_saved_reel_id UUID,
+  p_instagram_sender_id TEXT,
+  p_reminder_target_at TIMESTAMPTZ,
+  p_timezone TEXT,
+  p_event_uid TEXT,
+  p_expires_at TIMESTAMPTZ,
+  p_revoke_existing BOOLEAN DEFAULT true
+)
+RETURNS public.calendar_export_tokens
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_now TIMESTAMPTZ := clock_timestamp();
+  v_deleted_at TIMESTAMPTZ;
+  v_reel RECORD;
+  v_row public.calendar_export_tokens;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('webhook_op:' || p_instagram_sender_id));
+  PERFORM pg_advisory_xact_lock(hashtext('calendar_export:' || p_saved_reel_id::TEXT));
+
+  SELECT deleted_at
+  INTO v_deleted_at
+  FROM public.sender_deletion_tombstones
+  WHERE sender_id = p_instagram_sender_id;
+
+  IF FOUND AND v_now <= v_deleted_at THEN
+    RAISE EXCEPTION 'CALENDAR_EXPORT_STALE_SCHEDULE' USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT id, instagram_sender_id, watch_status, next_reminder_at, schedule_revision
+  INTO v_reel
+  FROM public.saved_reels
+  WHERE id = p_saved_reel_id
+  FOR UPDATE;
+
+  IF NOT FOUND
+     OR v_reel.watch_status <> 'watch_later'
+     OR v_reel.next_reminder_at IS NULL
+     OR v_reel.next_reminder_at <> p_reminder_target_at THEN
+    RAISE EXCEPTION 'CALENDAR_EXPORT_STALE_SCHEDULE' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF v_reel.instagram_sender_id IS NULL THEN
+    RAISE EXCEPTION 'CALENDAR_EXPORT_UNAVAILABLE_SENDERLESS' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF v_reel.instagram_sender_id <> p_instagram_sender_id THEN
+    RAISE EXCEPTION 'CALENDAR_EXPORT_UNAVAILABLE_OWNER' USING ERRCODE = 'P0001';
+  END IF;
+
+  INSERT INTO public.calendar_export_tokens (
+    token_hash,
+    saved_reel_id,
+    instagram_sender_id,
+    reminder_target_at,
+    timezone,
+    event_uid,
+    schedule_revision,
+    expires_at
+  )
+  VALUES (
+    p_token_hash,
+    p_saved_reel_id,
+    p_instagram_sender_id,
+    p_reminder_target_at,
+    p_timezone,
+    p_event_uid,
+    COALESCE(v_reel.schedule_revision, 1),
+    p_expires_at
+  )
+  RETURNING * INTO v_row;
+
+  IF p_revoke_existing THEN
+    UPDATE public.calendar_export_tokens
+    SET revoked_at = v_now
+    WHERE saved_reel_id = p_saved_reel_id
+      AND instagram_sender_id = p_instagram_sender_id
+      AND revoked_at IS NULL
+      AND token_hash <> p_token_hash;
+  END IF;
+
+  RETURN v_row;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.revoke_calendar_export_tokens_if_schedule_matches(
+  p_saved_reel_id UUID,
+  p_instagram_sender_id TEXT,
+  p_expected_next_reminder_at TIMESTAMPTZ DEFAULT NULL
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_now TIMESTAMPTZ := clock_timestamp();
+  v_reel RECORD;
+  v_revoked_count INTEGER := 0;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('webhook_op:' || p_instagram_sender_id));
+  PERFORM pg_advisory_xact_lock(hashtext('calendar_export:' || p_saved_reel_id::TEXT));
+
+  SELECT id, instagram_sender_id, watch_status, next_reminder_at, schedule_revision
+  INTO v_reel
+  FROM public.saved_reels
+  WHERE id = p_saved_reel_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_reel.instagram_sender_id IS DISTINCT FROM p_instagram_sender_id THEN
+    RETURN 0;
+  END IF;
+
+  IF p_expected_next_reminder_at IS NOT NULL THEN
+    IF v_reel.watch_status <> 'watch_later'
+       OR v_reel.next_reminder_at IS DISTINCT FROM p_expected_next_reminder_at THEN
+      RETURN 0;
+    END IF;
+  ELSIF v_reel.next_reminder_at IS NOT NULL THEN
+    RETURN 0;
+  END IF;
+
+  IF v_reel.next_reminder_at IS NOT NULL AND v_reel.next_reminder_at > (v_now + INTERVAL '24 hours') THEN
+    RETURN 0;
+  END IF;
+
+  UPDATE public.calendar_export_tokens
+  SET revoked_at = v_now
+  WHERE saved_reel_id = p_saved_reel_id
+    AND instagram_sender_id = p_instagram_sender_id
+    AND revoked_at IS NULL;
+
+  GET DIAGNOSTICS v_revoked_count = ROW_COUNT;
+  RETURN v_revoked_count;
 END;
 $$;
 
@@ -1278,6 +1445,9 @@ ALTER TABLE public.vault_token_revocations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_rate_limits ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_rate_limit_attempts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vault_magic_tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.calendar_export_tokens ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON public.calendar_export_tokens FROM PUBLIC;
 ALTER TABLE public.vault_pins ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sender_notification_tokens ENABLE ROW LEVEL SECURITY;
 
@@ -1296,6 +1466,8 @@ REVOKE ALL ON FUNCTION public.begin_webhook_operation(TEXT, TEXT, TIMESTAMPTZ) F
 REVOKE ALL ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BOOLEAN, JSONB, TIMESTAMPTZ, TIMESTAMPTZ) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT, BOOLEAN) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.replace_calendar_export_token(TEXT, UUID, TEXT, TIMESTAMPTZ, TEXT, TEXT, TIMESTAMPTZ, BOOLEAN) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.revoke_calendar_export_tokens_if_schedule_matches(UUID, TEXT, TIMESTAMPTZ) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.consume_vault_magic_token(TEXT) FROM PUBLIC;
@@ -1320,6 +1492,7 @@ BEGIN
     REVOKE ALL ON public.vault_rate_limits FROM anon;
     REVOKE ALL ON public.vault_rate_limit_attempts FROM anon;
     REVOKE ALL ON public.vault_magic_tokens FROM anon;
+    REVOKE ALL ON public.calendar_export_tokens FROM anon;
     REVOKE ALL ON public.vault_pins FROM anon;
     REVOKE ALL ON public.sender_notification_tokens FROM anon;
     REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM anon;
@@ -1339,6 +1512,8 @@ BEGIN
     REVOKE ALL ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BOOLEAN, JSONB, TIMESTAMPTZ, TIMESTAMPTZ) FROM anon;
     REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM anon;
     REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT, BOOLEAN) FROM anon;
+    REVOKE ALL ON FUNCTION public.replace_calendar_export_token(TEXT, UUID, TEXT, TIMESTAMPTZ, TEXT, TEXT, TIMESTAMPTZ, BOOLEAN) FROM anon;
+    REVOKE ALL ON FUNCTION public.revoke_calendar_export_tokens_if_schedule_matches(UUID, TEXT, TIMESTAMPTZ) FROM anon;
     REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM anon;
     REVOKE ALL ON FUNCTION public.set_vault_pin_atomic(TEXT, TEXT) FROM anon;
     REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM anon;
@@ -1363,6 +1538,7 @@ BEGIN
     REVOKE ALL ON public.vault_rate_limits FROM authenticated;
     REVOKE ALL ON public.vault_rate_limit_attempts FROM authenticated;
     REVOKE ALL ON public.vault_magic_tokens FROM authenticated;
+    REVOKE ALL ON public.calendar_export_tokens FROM authenticated;
     REVOKE ALL ON public.vault_pins FROM authenticated;
     REVOKE ALL ON public.sender_notification_tokens FROM authenticated;
     REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM authenticated;
@@ -1382,6 +1558,8 @@ BEGIN
     REVOKE ALL ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BOOLEAN, JSONB, TIMESTAMPTZ, TIMESTAMPTZ) FROM authenticated;
     REVOKE ALL ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) FROM authenticated;
     REVOKE ALL ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT, BOOLEAN) FROM authenticated;
+    REVOKE ALL ON FUNCTION public.replace_calendar_export_token(TEXT, UUID, TEXT, TIMESTAMPTZ, TEXT, TEXT, TIMESTAMPTZ, BOOLEAN) FROM authenticated;
+    REVOKE ALL ON FUNCTION public.revoke_calendar_export_tokens_if_schedule_matches(UUID, TEXT, TIMESTAMPTZ) FROM authenticated;
     REVOKE ALL ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) FROM authenticated;
     REVOKE ALL ON FUNCTION public.set_vault_pin_atomic(TEXT, TEXT) FROM authenticated;
     REVOKE ALL ON FUNCTION public.enqueue_webhook_events_batch(JSONB) FROM authenticated;
@@ -1403,6 +1581,7 @@ BEGIN
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_rate_limits TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_rate_limit_attempts TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_magic_tokens TO service_role;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.calendar_export_tokens TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.vault_pins TO service_role;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.sender_notification_tokens TO service_role;
     GRANT EXECUTE ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) TO service_role;
@@ -1422,6 +1601,8 @@ BEGIN
     GRANT EXECUTE ON FUNCTION public.commit_webhook_operation_checkpoint(TEXT, TEXT, BOOLEAN, JSONB, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
     GRANT EXECUTE ON FUNCTION public.release_reminder_claim(UUID, TEXT, TEXT, BOOLEAN) TO service_role;
     GRANT EXECUTE ON FUNCTION public.delete_sender_data_atomic(TEXT, UUID, TEXT, BOOLEAN) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.replace_calendar_export_token(TEXT, UUID, TEXT, TIMESTAMPTZ, TEXT, TEXT, TIMESTAMPTZ, BOOLEAN) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.revoke_calendar_export_tokens_if_schedule_matches(UUID, TEXT, TIMESTAMPTZ) TO service_role;
     GRANT EXECUTE ON FUNCTION public.save_sender_notification_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
     GRANT EXECUTE ON FUNCTION public.set_vault_pin_atomic(TEXT, TEXT) TO service_role;
     GRANT EXECUTE ON FUNCTION public.enqueue_webhook_events_batch(JSONB) TO service_role;

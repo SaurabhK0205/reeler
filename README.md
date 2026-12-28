@@ -23,7 +23,7 @@ Built on Meta's official Messenger API for Instagram (`graph.facebook.com/v27.0/
 | Share a Reel or Post | Adds the item to your Watch Later queue and prompts for a reminder time (10-minute reply window; defaults to 10 hours if no reply). Supports both Reel video (`ig_reel`) and Feed Post (`ig_post`) share attachments as well as direct link URLs. |
 | Re-sharing an existing item (Path A) | Resharing an item already in Watch Later preserves your existing reminder schedule, displays the currently scheduled time (or notes if none is active), and primes active context so replying with a new duration updates it without resetting. |
 | `remind @[creator] in 2h`, `update reminder for @[creator] to 5pm`, `snooze @[creator] 1h` (Path B) | Directly sets, reschedules, or snoozes the reminder for an active Watch Later item from that specific creator. |
-| `30m`, `2h`, `tomorrow at 5pm` | Sets, reschedules, or snoozes your reminder on the latest item. Supports natural duration phrases, relative times, and exact dates. |
+| `30m`, `2h`, `1 day`, `in 2 months`, `2027-01-12` | Sets, reschedules, or snoozes your reminder. Exact `24h` (`1 day`) reminders clamp to `23h 58m` inside Meta's 24h DM window; reminders `>24h` also return a private **Add to Calendar** link (Google Calendar + universal `.ics` download). |
 | `watched` or `done` | Marks your latest reminded item as watched and cancels active reminders for it. |
 | `queue`, `reminders`, `upcoming` | Lists active future upcoming reminders only (ordered by soonest alert time). Excludes past-due or unreminded items to keep your queue focused. |
 | `update @[creator] [time]`, `update [time]` | Reschedules or sets a reminder on an item by creator handle or latest active item (e.g. `update @warnerbrosindia tomorrow 10 am`, `update 2h`). Automatically attributes unattributed feed posts if matched. |
@@ -92,7 +92,7 @@ Open `http://localhost:3000`. Once Supabase is configured in `.env`, you can run
 ### 3. Available scripts
 - `npm start`: Run the server (`src/server.ts`)
 - `npm run dev`: Run the server in watch mode (`--watch`)
-- `npm test`: Run all 11 regression test suites (or `REQUIRE_PG_TESTS=true npm test` with `TEST_DATABASE_URL` set to run PostgreSQL concurrency & schema parity tests)
+- `npm test`: Run all 12 regression test suites (or `REQUIRE_PG_TESTS=true npm test` with `TEST_DATABASE_URL` set to run PostgreSQL concurrency & schema parity tests)
 - `npm run import`: Import an Instagram `saved_posts.json` export from the CLI
 - `npm run recover-posts`: Repair legacy `/reel/` URLs that are actually `/p/` posts
 - `npm run seed`: Populate sample data into a configured Supabase database
@@ -112,7 +112,7 @@ A complete, self-contained SQL script is maintained in [`schema.sql`](schema.sql
 > **Repository Invariant**: Whenever a new migration is created or any change is made to the database schema, `schema.sql` MUST be updated in sync so local and self-hosted environments always match the latest schema.
 
 ### Incremental Migrations
-Alternatively, apply the migrations in [`supabase/migrations/`](supabase/migrations/) sequentially (`001_initial_schema.sql` through `026_creator_cleanup_on_deletion.sql`).
+Alternatively, apply the migrations in [`supabase/migrations/`](supabase/migrations/) sequentially (`001_initial_schema.sql` through `027_calendar_export_tokens.sql`).
 
 ### Configure `.env`
 Copy your Project API URL and `service_role` key into `.env`:
@@ -145,7 +145,7 @@ Endpoints exposed by the server:
 Reeler enforces a multi-tier automated quality gate to guarantee senior engineering standards, protect database parity, and eliminate AI slop:
 
 ### 1. Pre-Push Local Suite
-Run `npm test` before committing. All 11 test suites must pass cleanly.
+Run `npm test` before committing. All 12 test suites must pass cleanly.
 
 ### 2. NVIDIA Nemotron 3 Ultra 550B Deep Reasoning Auditor (`.github/workflows/ai-code-review.yml`)
 - High-capacity reasoning auditor (`scripts/nemotron-pr-review.mjs`) running on same-repository, non-bot pull requests via NVIDIA's OpenAI-compatible NIM endpoint (`https://integrate.api.nvidia.com/v1`), with OpenRouter, Groq, and SambaNova fallbacks.
