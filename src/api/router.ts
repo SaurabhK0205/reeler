@@ -1307,139 +1307,185 @@ function authorizeStagingTestRequest(req: Request, res: Response): string | null
   return authorizedSender;
 }
 
-apiRouter.get('/staging/test-reminders', async (req: Request, res: Response) => {
-  setResponseHeader(res, 'Cache-Control', 'no-store');
-  const senderId = authorizeStagingTestRequest(req, res);
-  if (!senderId) return;
-  try {
-    const items = await Repository.listStagingTestReelsForSender(senderId);
-    res.json({ senderIdTail: `***${senderId.slice(-4)}`, count: items.length, items });
-  } catch (err: any) {
-    res.status(500).json({ error: 'STAGING_LIST_FAILED', message: err?.message || String(err) });
-  }
+const stagingTestRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => getClientIp(req),
+  validate: false,
+  handler: (_req, res) => {
+    res.status(429).json({
+      error: 'TOO_MANY_REQUESTS',
+      message: 'Too many staging test requests. Please retry shortly.',
+    });
+  },
 });
 
-apiRouter.post('/staging/test-reminders', async (req: Request, res: Response) => {
-  setResponseHeader(res, 'Cache-Control', 'no-store');
-  const senderId = authorizeStagingTestRequest(req, res);
-  if (!senderId) return;
-  try {
-    const action = typeof req.body?.action === 'string' ? req.body.action : 'schedule';
-    if (action === 'reschedule') {
-      const id = String(req.body?.id || '').trim();
-      const delaySeconds = Number(req.body?.delaySeconds);
-      if (!id || !Number.isFinite(delaySeconds) || delaySeconds <= 0) {
-        res
-          .status(400)
-          .json({ error: 'INVALID_REQUEST', message: 'id and positive delaySeconds required.' });
-        return;
-      }
-      const nextReminderAt = new Date(Date.now() + delaySeconds * 1000).toISOString();
-      const updated = await Repository.updateReminderSchedule(
-        id,
-        nextReminderAt,
-        Math.round(delaySeconds),
-      );
-      res.json({ updated, id, nextReminderAt });
-      return;
+apiRouter.get(
+  '/staging/test-reminders',
+  stagingTestRateLimiter,
+  async (req: Request, res: Response) => {
+    setResponseHeader(res, 'Cache-Control', 'no-store');
+    const senderId = authorizeStagingTestRequest(req, res);
+    if (!senderId) return;
+    try {
+      const items = await Repository.listStagingTestReelsForSender(senderId);
+      res.json({ senderIdTail: `***${senderId.slice(-4)}`, count: items.length, items });
+    } catch (err: any) {
+      res.status(500).json({ error: 'STAGING_LIST_FAILED', message: err?.message || String(err) });
     }
-    if (action === 'cancel') {
-      const id = String(req.body?.id || '').trim();
-      if (!id) {
-        res.status(400).json({ error: 'INVALID_REQUEST', message: 'id required.' });
-        return;
-      }
-      const cancelled = await Repository.cancelRecentAdditionForSender(senderId, {
-        targetReelId: id,
-      });
-      res.json({ cancelled: Boolean(cancelled), action: cancelled?.action ?? null });
-      return;
-    }
-    if (action === 'watched') {
-      const id = String(req.body?.id || '').trim();
-      if (!id) {
-        res.status(400).json({ error: 'INVALID_REQUEST', message: 'id required.' });
-        return;
-      }
-      const updated = await Repository.updateWatchStatus(id, 'watched', senderId);
-      res.json({ updated: Boolean(updated), id });
-      return;
-    }
+  },
+);
 
-    const rawShortcode = typeof req.body?.shortcode === 'string' ? req.body.shortcode.trim() : '';
-    const shortcode = rawShortcode || `STGTEST_${Date.now()}`;
-    const delaySeconds =
-      req.body?.delaySeconds !== undefined ? Number(req.body.delaySeconds) : null;
-    const awaitingChoiceSeconds =
-      req.body?.awaitingChoiceSeconds !== undefined ? Number(req.body.awaitingChoiceSeconds) : null;
-    if (
-      (delaySeconds === null || !Number.isFinite(delaySeconds) || delaySeconds <= 0) &&
-      (awaitingChoiceSeconds === null ||
-        !Number.isFinite(awaitingChoiceSeconds) ||
-        awaitingChoiceSeconds <= 0)
-    ) {
-      res.status(400).json({
-        error: 'INVALID_REQUEST',
-        message: 'Provide positive delaySeconds or awaitingChoiceSeconds.',
-      });
-      return;
-    }
+apiRouter.post(
+  '/staging/test-reminders',
+  stagingTestRateLimiter,
+  async (req: Request, res: Response) => {
+    setResponseHeader(res, 'Cache-Control', 'no-store');
+    const senderId = authorizeStagingTestRequest(req, res);
+    if (!senderId) return;
+    try {
+      const action = typeof req.body?.action === 'string' ? req.body.action : 'schedule';
+      const MAX_TEST_DELAY_SECONDS = 30 * 24 * 60 * 60;
+      if (action === 'reschedule') {
+        const id = String(req.body?.id || '').trim();
+        const delaySeconds = Number(req.body?.delaySeconds);
+        if (
+          !id ||
+          !SAFE_REEL_ID_RE.test(id) ||
+          !Number.isFinite(delaySeconds) ||
+          delaySeconds <= 0 ||
+          delaySeconds > MAX_TEST_DELAY_SECONDS
+        ) {
+          res.status(400).json({
+            error: 'INVALID_REQUEST',
+            message: 'Valid id and bounded positive delaySeconds required.',
+          });
+          return;
+        }
+        const nextReminderAt = new Date(Date.now() + delaySeconds * 1000).toISOString();
+        const updated = await Repository.updateReminderSchedule(
+          id,
+          nextReminderAt,
+          Math.round(delaySeconds),
+        );
+        res.json({ updated, id, nextReminderAt });
+        return;
+      }
+      if (action === 'cancel') {
+        const id = String(req.body?.id || '').trim();
+        if (!id || !SAFE_REEL_ID_RE.test(id)) {
+          res.status(400).json({ error: 'INVALID_REQUEST', message: 'Valid id required.' });
+          return;
+        }
+        const cancelled = await Repository.cancelRecentAdditionForSender(senderId, {
+          targetReelId: id,
+        });
+        res.json({ cancelled: Boolean(cancelled), action: cancelled?.action ?? null });
+        return;
+      }
+      if (action === 'watched') {
+        const id = String(req.body?.id || '').trim();
+        if (!id || !SAFE_REEL_ID_RE.test(id)) {
+          res.status(400).json({ error: 'INVALID_REQUEST', message: 'Valid id required.' });
+          return;
+        }
+        const updated = await Repository.updateWatchStatus(id, 'watched', senderId);
+        res.json({ updated: Boolean(updated), id });
+        return;
+      }
 
-    const creator = await Repository.upsertCreator({
-      instagram_user_id: 'creator_staging_test',
-      username: 'staging_test',
-      display_name: 'Staging Test',
-    });
-    const now = Date.now();
-    const nowIso = new Date(now).toISOString();
-    const nextReminderAt =
-      delaySeconds !== null ? new Date(now + delaySeconds * 1000).toISOString() : null;
-    const awaitingUntil =
-      awaitingChoiceSeconds !== null
-        ? new Date(now + awaitingChoiceSeconds * 1000).toISOString()
+      const rawShortcode = typeof req.body?.shortcode === 'string' ? req.body.shortcode.trim() : '';
+      const shortcode = rawShortcode || `STGTEST_${Date.now()}`;
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(shortcode)) {
+        res.status(400).json({ error: 'INVALID_REQUEST', message: 'Invalid shortcode format.' });
+        return;
+      }
+      const delaySeconds =
+        req.body?.delaySeconds !== undefined ? Number(req.body.delaySeconds) : null;
+      const awaitingChoiceSeconds =
+        req.body?.awaitingChoiceSeconds !== undefined
+          ? Number(req.body.awaitingChoiceSeconds)
+          : null;
+      const validDelay =
+        delaySeconds !== null &&
+        Number.isFinite(delaySeconds) &&
+        delaySeconds > 0 &&
+        delaySeconds <= MAX_TEST_DELAY_SECONDS;
+      const validAwait =
+        awaitingChoiceSeconds !== null &&
+        Number.isFinite(awaitingChoiceSeconds) &&
+        awaitingChoiceSeconds > 0 &&
+        awaitingChoiceSeconds <= MAX_TEST_DELAY_SECONDS;
+      if (!validDelay && !validAwait) {
+        res.status(400).json({
+          error: 'INVALID_REQUEST',
+          message: 'Provide bounded positive delaySeconds or awaitingChoiceSeconds.',
+        });
+        return;
+      }
+
+      const creator = await Repository.upsertCreator({
+        instagram_user_id: 'creator_staging_test',
+        username: 'staging_test',
+        display_name: 'Staging Test',
+      });
+      const now = Date.now();
+      const nowIso = new Date(now).toISOString();
+      const nextReminderAt = validDelay ? new Date(now + delaySeconds! * 1000).toISOString() : null;
+      const awaitingUntil = validAwait
+        ? new Date(now + awaitingChoiceSeconds! * 1000).toISOString()
         : null;
 
-    const saved = await Repository.upsertSavedReel({
-      instagram_media_id: `stg_test_${senderId}_${shortcode}`,
-      shortcode,
-      reel_url: `https://www.instagram.com/reel/${shortcode}/`,
-      media_type: 'reel',
-      creator_id: creator.id,
-      caption: 'Staging Scheduler Isolation Verification',
-      taken_at: nowIso,
-      first_detected_at: nowIso,
-      save_order_rank: 1,
-      watch_status: 'watch_later',
-      reminder_interval_seconds: delaySeconds !== null ? Math.round(delaySeconds) : 36000,
-      next_reminder_at: nextReminderAt,
-      awaiting_reminder_choice_until: awaitingUntil,
-      is_saved_on_instagram: false,
-      instagram_sender_id: senderId,
-      is_staging_test: true,
-    });
-    res.status(201).json({
-      id: saved?.id ?? null,
-      shortcode: saved?.shortcode ?? shortcode,
-      nextReminderAt: saved?.next_reminder_at ?? nextReminderAt,
-      awaitingReminderChoiceUntil: saved?.awaiting_reminder_choice_until ?? awaitingUntil,
-      isStagingTest: saved?.is_staging_test ?? true,
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: 'STAGING_TEST_FAILED', message: err?.message || String(err) });
-  }
-});
+      const saved = await Repository.upsertSavedReel({
+        instagram_media_id: `stg_test_${senderId}_${shortcode}`,
+        shortcode,
+        reel_url: `https://www.instagram.com/reel/${shortcode}/`,
+        media_type: 'reel',
+        creator_id: creator.id,
+        caption: 'Staging Scheduler Isolation Verification',
+        taken_at: nowIso,
+        first_detected_at: nowIso,
+        save_order_rank: 1,
+        watch_status: 'watch_later',
+        reminder_interval_seconds: validDelay ? Math.round(delaySeconds!) : 36000,
+        next_reminder_at: nextReminderAt,
+        awaiting_reminder_choice_until: awaitingUntil,
+        is_saved_on_instagram: false,
+        instagram_sender_id: senderId,
+        is_staging_test: true,
+      });
+      res.status(201).json({
+        id: saved?.id ?? null,
+        shortcode: saved?.shortcode ?? shortcode,
+        nextReminderAt: saved?.next_reminder_at ?? nextReminderAt,
+        awaitingReminderChoiceUntil: saved?.awaiting_reminder_choice_until ?? awaitingUntil,
+        isStagingTest: saved?.is_staging_test ?? true,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: 'STAGING_TEST_FAILED', message: err?.message || String(err) });
+    }
+  },
+);
 
-apiRouter.delete('/staging/test-reminders', async (req: Request, res: Response) => {
-  setResponseHeader(res, 'Cache-Control', 'no-store');
-  const senderId = authorizeStagingTestRequest(req, res);
-  if (!senderId) return;
-  try {
-    const deletedCount = await Repository.deleteStagingTestReelsForSender(senderId);
-    res.json({ deletedCount });
-  } catch (err: any) {
-    res.status(500).json({ error: 'STAGING_CLEANUP_FAILED', message: err?.message || String(err) });
-  }
-});
+apiRouter.delete(
+  '/staging/test-reminders',
+  stagingTestRateLimiter,
+  async (req: Request, res: Response) => {
+    setResponseHeader(res, 'Cache-Control', 'no-store');
+    const senderId = authorizeStagingTestRequest(req, res);
+    if (!senderId) return;
+    try {
+      const deletedCount = await Repository.deleteStagingTestReelsForSender(senderId);
+      res.json({ deletedCount });
+    } catch (err: any) {
+      res
+        .status(500)
+        .json({ error: 'STAGING_CLEANUP_FAILED', message: err?.message || String(err) });
+    }
+  },
+);
 
 /**
  * Catch-all 404 handler for unrecognized /api routes.

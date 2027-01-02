@@ -2932,6 +2932,7 @@ export class Repository {
         .from('saved_reels')
         .select('instagram_sender_id, next_reminder_at')
         .eq('id', id)
+        .eq('is_staging_test', isStagingEnvironment())
         .maybeSingle();
       const releasedSender = (row as { instagram_sender_id?: string | null } | null)
         ?.instagram_sender_id;
@@ -4104,7 +4105,7 @@ export class Repository {
       return { updatedReel: updated as SavedReel };
     })();
 
-    const notifySender = result?.updatedReel.instagram_sender_id || trimmedSender;
+    const notifySender = result?.updatedReel?.instagram_sender_id || trimmedSender;
     if (result && notifySender) {
       await notifyReminderScheduleChanged({
         senderId: notifySender,

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { test } from 'node:test';
+import { createApp } from '../src/server.ts';
 import { Repository } from '../src/db/repository.ts';
 import { MetaInstagramBotService } from '../src/services/metaInstagramBotService.ts';
 import { ReminderWorker } from '../src/services/reminderWorker.ts';
@@ -840,11 +842,61 @@ test('Phase 2: staging isolation strictly separates is_staging_test records from
         'Production row must remain intact',
       );
       assert.strictEqual(await Repository.getSavedItemById(stgReel!.id), null);
+
+      assert.strictEqual(await Repository.cancelReminderForSender(authorizedSender), null);
     } finally {
       if (prevNodeEnv !== undefined) process.env.NODE_ENV = prevNodeEnv;
       else delete process.env.NODE_ENV;
       if (prevTestSender !== undefined) process.env.STAGING_TEST_SENDER_ID = prevTestSender;
       else delete process.env.STAGING_TEST_SENDER_ID;
+    }
+  });
+});
+
+test('Phase 2: /api/staging/test-reminders fails closed in production and requires auth in staging', async () => {
+  await withIsolatedMemoryStore(async () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevTestSender = process.env.STAGING_TEST_SENDER_ID;
+    const prevServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const app = createApp({ serveStatic: false, enableCleanupIntervals: false });
+    const server = createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      process.env.NODE_ENV = 'production';
+      process.env.STAGING_TEST_SENDER_ID = '17841400000962685';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service-role-secret';
+      const prodRes = await fetch(`${baseUrl}/api/staging/test-reminders`, {
+        headers: { Authorization: 'Bearer test-service-role-secret' },
+      });
+      assert.strictEqual(prodRes.status, 401);
+
+      process.env.NODE_ENV = 'staging';
+      const unauthRes = await fetch(`${baseUrl}/api/staging/test-reminders`);
+      assert.strictEqual(unauthRes.status, 401);
+
+      const badAuthRes = await fetch(`${baseUrl}/api/staging/test-reminders`, {
+        headers: { Authorization: 'Bearer wrong-token' },
+      });
+      assert.strictEqual(badAuthRes.status, 403);
+
+      const okRes = await fetch(`${baseUrl}/api/staging/test-reminders`, {
+        headers: { Authorization: 'Bearer test-service-role-secret' },
+      });
+      assert.strictEqual(okRes.status, 200);
+      const body = (await okRes.json()) as { count: number };
+      assert.strictEqual(body.count, 0);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (prevNodeEnv !== undefined) process.env.NODE_ENV = prevNodeEnv;
+      else delete process.env.NODE_ENV;
+      if (prevTestSender !== undefined) process.env.STAGING_TEST_SENDER_ID = prevTestSender;
+      else delete process.env.STAGING_TEST_SENDER_ID;
+      if (prevServiceKey !== undefined) process.env.SUPABASE_SERVICE_ROLE_KEY = prevServiceKey;
+      else delete process.env.SUPABASE_SERVICE_ROLE_KEY;
     }
   });
 });
