@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { loadConfig } from '../config.ts';
+import { isStagingEnvironment, loadConfig } from '../config.ts';
 import { getSupabase, isSupabaseConfigured } from '../db/client.ts';
 import {
   createRateLimiter,
@@ -1418,7 +1418,8 @@ export function vaultAuthMiddleware(req: Request, res: Response, next: NextFunct
     normalizedOtpPath === '/auth/otp/verify' ||
     normalizedOtpPath === '/auth/otp/request' ||
     normalizedOtpPath === '/auth/key/exchange' ||
-    normalizedOtpPath === '/auth/logout'
+    normalizedOtpPath === '/auth/logout' ||
+    (isStagingEnvironment() && normalizedOtpPath === '/staging/test-reminders')
   ) {
     return next();
   }

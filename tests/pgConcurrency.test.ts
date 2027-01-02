@@ -1179,6 +1179,13 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
       '-f',
       'supabase/migrations/027_calendar_export_tokens.sql',
     ]);
+    await execFileAsync('psql', [
+      TEST_DB_URL,
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-f',
+      'supabase/migrations/028_staging_test_isolation.sql',
+    ]);
     const uniqueCreatorId = await runPsql(`
       INSERT INTO public.creators (instagram_user_id, username)
       VALUES ('ig_uniq_${tag}', 'uniq_creator_${tag}')
@@ -1797,6 +1804,42 @@ test('PostgreSQL Concurrency & Durability Integration Suite (requires TEST_DATAB
         await sessRev1.close();
         await sessRev2.close();
       }
+
+      // 20. Migration 028 staging isolation guard inside claim_due_reminder
+      const stgDueIso = new Date(Date.now() - 5000).toISOString();
+      const stgRowId = await runPsql(`
+        INSERT INTO public.saved_reels (
+          instagram_media_id, shortcode, reel_url, media_type, creator_id,
+          taken_at, first_detected_at, save_order_rank, watch_status,
+          next_reminder_at, reminder_delivery_status, instagram_sender_id, is_staging_test
+        ) VALUES (
+          'pg_stg_${tag}', 'PgStg_${tag}', 'https://instagram.com/reel/PgStg_${tag}/', 'reel', '${creatorId}',
+          now(), now(), 1, 'watch_later',
+          '${stgDueIso}'::timestamptz, 'scheduled', '${condSender}', true
+        )
+        RETURNING id;
+      `);
+      assert.strictEqual(
+        await runPsql(
+          `SELECT count(*) FROM public.claim_due_reminder('${stgRowId}'::uuid, '${stgDueIso}'::timestamptz, 120);`,
+        ),
+        '0',
+        'Default (production) 3-arg claim_due_reminder must never claim is_staging_test=true rows',
+      );
+      assert.strictEqual(
+        await runPsql(
+          `SELECT count(*) FROM public.claim_due_reminder('${stgRowId}'::uuid, '${stgDueIso}'::timestamptz, 120, false);`,
+        ),
+        '0',
+        'Explicit production p_is_staging_test=false must never claim is_staging_test=true rows',
+      );
+      assert.strictEqual(
+        await runPsql(
+          `SELECT count(*) FROM public.claim_due_reminder('${stgRowId}'::uuid, '${stgDueIso}'::timestamptz, 120, true);`,
+        ),
+        '1',
+        'Staging p_is_staging_test=true must claim is_staging_test=true rows',
+      );
     } finally {
       await sessTokA.close();
     }

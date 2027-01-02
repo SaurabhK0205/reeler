@@ -301,6 +301,29 @@ export function parseDuration(
   return clampTwentyFourHourBoundary(parseDurationRaw(rawText, now, safeZone), now, safeZone);
 }
 
+/**
+ * Returns true when an input represents a pure relative duration offset (e.g. "30s",
+ * "30 seconds", "1m", "5m", "2h", "1 day") without an explicit wall-clock or calendar anchor.
+ * Used to avoid consuming short countdowns while resolving external media metadata.
+ */
+export function isRelativeDurationExpression(rawText: string): boolean {
+  if (!rawText) return false;
+  const normalized = rawText
+    .toLowerCase()
+    .trim()
+    .replace(
+      /^(?:remind\s+(?:me\s+)?(?:in\s+|at\s+|on\s+)?|snooze\s+(?:for\s+|in\s+)?|reschedule\s+(?:for\s+|in\s+|to\s+)?|set\s+reminder\s+(?:for\s+)?|in\s+|on\s+|at\s+)/i,
+      '',
+    )
+    .replace(/^(?:a|an)\s+(?=(?:hour|day|week|month|year)\b)/i, '1 ')
+    .trim();
+
+  if (!normalized || isAmbiguousNumericDate(normalized)) {
+    return false;
+  }
+  return parseRelativeUnit(normalized) !== null;
+}
+
 function parseDurationRaw(
   rawText: string,
   now: Date,

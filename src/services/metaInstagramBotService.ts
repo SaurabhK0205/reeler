@@ -24,7 +24,14 @@ import {
   isSameInstant,
   isAmbiguousNumericDate,
   isBareCalendarDateTimeInput,
+  isRelativeDurationExpression,
 } from '../utils/duration.ts';
+import {
+  createSchedulerCorrelationId,
+  logSchedulerEvent,
+  redactRecipientForLogs,
+  type ReminderTelemetryContext,
+} from '../utils/schedulerTelemetry.ts';
 import {
   CALENDAR_EXPORT_URL_PLACEHOLDER,
   CalendarExportService,
@@ -89,6 +96,7 @@ export interface DirectMessageSendOptions {
     token: string;
     type: 'notification_messages' | 'one_time_notif';
   };
+  telemetry?: ReminderTelemetryContext;
 }
 
 export interface DirectMessageDeliveryResult {
@@ -371,6 +379,8 @@ interface InFlightShareContext {
   shareId: string;
   senderId: string;
   acceptedDuration?: ReturnType<typeof parseDuration>;
+  acceptedRelativeText?: string;
+  acceptedSenderTz?: string;
   savedReel?: SavedReel;
   saveCompleted: boolean;
   delivery?: WebhookDeliveryContext;
@@ -1297,6 +1307,21 @@ export class MetaInstagramBotService {
         }));
       }
       try {
+        const metaRequestStartedAtMs = Date.now();
+        if (options?.telemetry) {
+          logSchedulerEvent('info', 'meta_api_request_started', {
+            correlationId: options.telemetry.correlationId ?? null,
+            triggerSource: options.telemetry.triggerSource ?? null,
+            reminderId: options.telemetry.reminderId ?? null,
+            shortcode: options.telemetry.shortcode ?? null,
+            recipient: redactSenderId(recipientId),
+            graphApiVersion,
+            chunkIndex: i,
+            chunkCount: chunks.length,
+            metaRequestStartedAt: new Date(metaRequestStartedAtMs).toISOString(),
+          });
+        }
+
         const res = await fetch(url, {
           method: 'POST',
           headers: {
@@ -1311,6 +1336,38 @@ export class MetaInstagramBotService {
         });
 
         const data = (await res.json().catch(() => null)) as Record<string, any> | null;
+        const metaResponseAtMs = Date.now();
+
+        if (options?.telemetry) {
+          const previewMessageId =
+            typeof data?.message_id === 'string' && data.message_id.trim()
+              ? data.message_id.trim()
+              : null;
+          const classifiedForTelemetry =
+            !res.ok || data?.error ? classifyMetaGraphError(res.status, data) : null;
+          logSchedulerEvent(
+            res.ok && !data?.error && previewMessageId ? 'info' : 'warn',
+            'meta_api_response_received',
+            {
+              correlationId: options.telemetry.correlationId ?? null,
+              triggerSource: options.telemetry.triggerSource ?? null,
+              reminderId: options.telemetry.reminderId ?? null,
+              shortcode: options.telemetry.shortcode ?? null,
+              recipient: redactSenderId(recipientId),
+              graphApiVersion,
+              chunkIndex: i,
+              chunkCount: chunks.length,
+              metaRequestStartedAt: new Date(metaRequestStartedAtMs).toISOString(),
+              metaResponseAt: new Date(metaResponseAtMs).toISOString(),
+              metaApiDurationMs: Math.max(0, metaResponseAtMs - metaRequestStartedAtMs),
+              statusCode: res.status,
+              messageId: previewMessageId,
+              delivered: Boolean(res.ok && !data?.error && previewMessageId),
+              errorCategory: classifiedForTelemetry?.errorCategory ?? 'none',
+              retryable: classifiedForTelemetry?.retryable ?? false,
+            },
+          );
+        }
 
         if (!res.ok) {
           const classified = classifyMetaGraphError(res.status, data);
@@ -2431,6 +2488,21 @@ export class MetaInstagramBotService {
           const senderId = event.sender?.id;
           if (!senderId || event.message?.is_echo) continue;
           // Silently ignore passive read/delivery receipts and emoji reactions without actionable messages, postbacks, or optins
+          if (event.delivery && typeof event.delivery === 'object') {
+            const mids = Array.isArray(event.delivery.mids) ? event.delivery.mids : [];
+            logSchedulerEvent('info', 'meta_delivery_webhook_received', {
+              recipient: redactRecipientForLogs(senderId),
+              watermark: event.delivery.watermark ?? null,
+              midCount: mids.length,
+              receivedAt: new Date().toISOString(),
+            });
+          } else if (event.read && typeof event.read === 'object') {
+            logSchedulerEvent('info', 'meta_read_webhook_received', {
+              recipient: redactRecipientForLogs(senderId),
+              watermark: event.read.watermark ?? null,
+              receivedAt: new Date().toISOString(),
+            });
+          }
           if (event.optin && typeof event.optin === 'object') {
             await this.handleNotificationOptIn(senderId, event.optin, eventCreatedAt);
             continue;
@@ -2583,11 +2655,19 @@ export class MetaInstagramBotService {
         const ambiguousShareDate = isRetryAttempt
           ? (delivery.retryState.pinnedAmbiguousShareDate ?? null)
           : isAmbiguousNumericDate(remaining);
+        const shareReceivedAtMs = Date.now();
+        let parsedAnchorAtMs = shareReceivedAtMs;
         let customDuration = isRetryAttempt
           ? delivery.retryState.pinnedShareDuration
           : ambiguousShareDate
             ? null
-            : parseDuration(remaining, new Date(), senderTz);
+            : parseDuration(remaining, new Date(shareReceivedAtMs), senderTz);
+        const isInlineRelativeOffset = Boolean(
+          !isRetryAttempt &&
+          !ambiguousShareDate &&
+          customDuration &&
+          isRelativeDurationExpression(remaining),
+        );
 
         if (!customDuration && !ambiguousShareDate && !isRetryAttempt) {
           const hint = this.takeRecentDurationHint(senderId);
@@ -2747,10 +2827,35 @@ export class MetaInstagramBotService {
         // Final check: if duration arrived while creator was being upserted
         if (shareCtx.acceptedDuration) {
           customDuration = shareCtx.acceptedDuration;
+          if (shareCtx.acceptedRelativeText && !delivery?.retryState?.pinnedShareDuration) {
+            const reanchoredFollowup = parseDuration(
+              shareCtx.acceptedRelativeText,
+              new Date(),
+              shareCtx.acceptedSenderTz || senderTz,
+            );
+            if (reanchoredFollowup) {
+              customDuration = reanchoredFollowup;
+              parsedAnchorAtMs = Date.now();
+            }
+          }
           if (delivery) {
             delivery.retryState.pinnedShareDuration = customDuration;
           }
+        } else if (isInlineRelativeOffset) {
+          // Re-anchor pure relative Share Sheet offsets after external metadata resolution
+          // so network/proxy latency never consumes a short countdown before persistence.
+          const schedulingAnchor = new Date();
+          const reanchored = parseDuration(remaining, schedulingAnchor, senderTz);
+          if (reanchored) {
+            customDuration = reanchored;
+            parsedAnchorAtMs = schedulingAnchor.getTime();
+            if (delivery) {
+              delivery.retryState.pinnedShareDuration = customDuration;
+            }
+          }
         }
+
+        const metadataDurationMs = Math.max(0, Date.now() - shareReceivedAtMs);
 
         const nextReminder = customDuration
           ? customDuration.targetDate.toISOString()
@@ -2816,6 +2921,20 @@ export class MetaInstagramBotService {
             if (savedReel && delivery) {
               delivery.retryState.savedReelId = savedReel.id;
             }
+          }
+          if (savedReel?.next_reminder_at) {
+            logSchedulerEvent('info', 'reminder_created', {
+              correlationId: createSchedulerCorrelationId('rem'),
+              reminderId: savedReel.id,
+              shortcode: savedReel.shortcode,
+              scheduleRevision: savedReel.schedule_revision ?? null,
+              recipient: redactRecipientForLogs(senderId),
+              createdAt: savedReel.created_at ?? new Date().toISOString(),
+              metadataDurationMs,
+              parsedAnchorAt: new Date(parsedAnchorAtMs).toISOString(),
+              scheduledFor: savedReel.next_reminder_at,
+              source: 'inline_share',
+            });
           }
           shareCtx.savedReel = savedReel ?? undefined;
           shareCtx.saveCompleted = true;
@@ -3977,19 +4096,36 @@ export class MetaInstagramBotService {
     }
 
     // 3. Custom duration command (e.g. "5s", "remind me in 5 days", "tomorrow at 5pm", "12 nov", etc.)
-    const customDuration =
-      delivery && delivery.retryState.pinnedDuration !== undefined
-        ? delivery.retryState.pinnedDuration
-        : parseDuration(text, new Date(), senderTz);
+    const hasPinnedDuration = Boolean(delivery && delivery.retryState.pinnedDuration !== undefined);
+    const customDuration = hasPinnedDuration
+      ? delivery!.retryState.pinnedDuration
+      : parseDuration(text, new Date(), senderTz);
+    const isStandaloneRelative = Boolean(
+      !hasPinnedDuration && customDuration && isRelativeDurationExpression(text),
+    );
     if (delivery && delivery.retryState.pinnedDuration === undefined) {
       delivery.retryState.pinnedDuration = customDuration;
     }
     if (customDuration) {
+      const resolveRelativeScheduleDuration = () => {
+        if (!hasPinnedDuration && isStandaloneRelative) {
+          const refreshed = parseDuration(text, new Date(), senderTz);
+          if (refreshed) {
+            if (delivery) delivery.retryState.pinnedDuration = refreshed;
+            return refreshed;
+          }
+        }
+        return customDuration;
+      };
       const activeShare = this.inFlightShares.get(senderId);
       const pinnedTargetId = delivery?.retryState?.pinnedTargetReelId;
       if (activeShare || pinnedTargetId) {
         if (activeShare && !activeShare.saveCompleted && !pinnedTargetId) {
           activeShare.acceptedDuration = customDuration;
+          if (isStandaloneRelative) {
+            activeShare.acceptedRelativeText = text;
+            activeShare.acceptedSenderTz = senderTz;
+          }
           if (activeShare.delivery) {
             activeShare.delivery.retryState.pinnedShareDuration = customDuration;
             activeShare.delivery.retryState.acceptedDurationSeconds = customDuration.seconds;
@@ -4051,11 +4187,14 @@ export class MetaInstagramBotService {
             : (targetReel.reminder_interval_seconds ?? null);
           const expectedWatchStatus = schedSnap?.expectedWatchStatus ?? targetReel.watch_status;
 
-          const nextDate = customDuration.targetDate.toISOString();
+          const activeFollowupDuration = !delivery?.retryState?.pinnedDurationTargetReel
+            ? resolveRelativeScheduleDuration()
+            : customDuration;
+          const nextDate = activeFollowupDuration.targetDate.toISOString();
           const applied = await Repository.updateReminderSchedule(
             targetReel.id,
             nextDate,
-            customDuration.seconds,
+            activeFollowupDuration.seconds,
             {
               expectedNextReminderAt,
               expectedIntervalSeconds,
@@ -4064,6 +4203,14 @@ export class MetaInstagramBotService {
             },
           );
           if (applied) {
+            logSchedulerEvent('info', 'reminder_created', {
+              correlationId: createSchedulerCorrelationId('rem'),
+              reminderId: targetReel.id,
+              shortcode: targetReel.shortcode,
+              recipient: redactRecipientForLogs(senderId),
+              scheduledFor: nextDate,
+              source: 'active_share_followup',
+            });
             if (delivery) {
               delivery.stateMutated = true;
               delivery.retryState.pinnedDurationTargetReel = targetReel;
@@ -4089,14 +4236,14 @@ export class MetaInstagramBotService {
             const { abortedStale } = await this.deliverReminderReplyWithCalendarHandoff({
               senderId,
               savedReelId: targetReel.id,
-              targetDate: customDuration.targetDate,
+              targetDate: activeFollowupDuration.targetDate,
               timeZone: senderTz,
               delivery,
               buildReply: ({ isBeyond24: beyond24, calendarUrl, noticeOverride }) =>
                 formatReminderSetMessage(
                   targetReel,
-                  customDuration.label,
-                  customDuration.formattedTarget,
+                  activeFollowupDuration.label,
+                  activeFollowupDuration.formattedTarget,
                   false,
                   beyond24,
                   calendarUrl,
@@ -4206,11 +4353,12 @@ export class MetaInstagramBotService {
         const updatesReshare =
           this.isRecentReshare(targetReel.id) || this.isAwaitingReshareChoice(targetReel);
         if (delivery) delivery.retryState.pinnedDurationUpdatesReshare = updatesReshare;
-        const nextDate = customDuration.targetDate.toISOString();
+        const activeTargetDuration = resolveRelativeScheduleDuration();
+        const nextDate = activeTargetDuration.targetDate.toISOString();
         const applied = await Repository.updateReminderSchedule(
           targetReel.id,
           nextDate,
-          customDuration.seconds,
+          activeTargetDuration.seconds,
           {
             // Compare schedule & watch-status fields only so metadata-only updates (e.g. archive
             // promotion updating is_saved_on_instagram/updated_at) do not falsely discard durations.
@@ -4224,6 +4372,14 @@ export class MetaInstagramBotService {
           // A newer reminder schedule or watch-status change already updated this Reel before this retry ran.
           return;
         }
+        logSchedulerEvent('info', 'reminder_created', {
+          correlationId: createSchedulerCorrelationId('rem'),
+          reminderId: targetReel.id,
+          shortcode: targetReel.shortcode,
+          recipient: redactRecipientForLogs(senderId),
+          scheduledFor: nextDate,
+          source: 'standalone_duration_update',
+        });
         this.recentReshareReelIds.delete(targetReel.id);
         if (delivery) {
           delivery.stateMutated = true;
@@ -4238,14 +4394,14 @@ export class MetaInstagramBotService {
         const { abortedStale } = await this.deliverReminderReplyWithCalendarHandoff({
           senderId,
           savedReelId: targetReel.id,
-          targetDate: customDuration.targetDate,
+          targetDate: activeTargetDuration.targetDate,
           timeZone: senderTz,
           delivery,
           buildReply: ({ isBeyond24: beyond24, calendarUrl, noticeOverride }) =>
             formatReminderSetMessage(
               targetReel,
-              customDuration.label,
-              customDuration.formattedTarget,
+              activeTargetDuration.label,
+              activeTargetDuration.formattedTarget,
               updatesReshare,
               beyond24,
               calendarUrl,

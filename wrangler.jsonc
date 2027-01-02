@@ -40,6 +40,20 @@
       "triggers": {
         "crons": [],
       },
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "REMINDER_SCHEDULER",
+            "class_name": "UserReminderSchedulerDO",
+          },
+        ],
+      },
+      "migrations": [
+        {
+          "tag": "v1",
+          "new_sqlite_classes": ["UserReminderSchedulerDO"],
+        },
+      ],
       "vars": {
         "NODE_ENV": "staging",
         "APP_URL": "https://reeler-staging.er-reeler.workers.dev",
