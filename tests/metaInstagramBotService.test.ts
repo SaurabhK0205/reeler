@@ -5858,19 +5858,31 @@ test('Milestone 3 - interactive quick-reply creator disambiguation and REEL_PICK
         awaiting_reminder_choice_until: new Date(Date.now() + 300_000).toISOString(),
       });
 
+      const scheduledBeforeMs = Date.now();
       const bot = new MetaInstagramBotService();
       // 1. Schedule >24h reminder -> sends confirmation without deprecated notification_messages opt-in card
       await bot.handleWebhookPayload({
         object: 'instagram',
         entry: [{ messaging: [{ sender: { id: senderId }, message: { mid: 'mid_3d', text: '3d' } }] }],
       });
+      const updatedReel = await Repository.getSavedItemById(reel.id);
+      assert.ok(updatedReel?.next_reminder_at, '3d reminder must persist next_reminder_at');
+      assert.ok(
+        new Date(updatedReel.next_reminder_at).getTime() - scheduledBeforeMs > 24 * 3600 * 1000,
+        '3d reminder must schedule strictly beyond 24 hours'
+      );
       const optInCard = sentPayloads.find(
         (p) => p?.message?.attachment?.payload?.template_type === 'notification_messages'
       );
       assert.equal(optInCard, undefined, '>24h reminder must not emit notification_messages opt-in template');
       assert.ok(
-        sentPayloads.some((p) => typeof p?.message?.text === 'string' && p.message.text.includes('Reminder')),
-        'Standard >24h confirmation DM must still be sent'
+        sentPayloads.some(
+          (p) =>
+            typeof p?.message?.text === 'string' &&
+            p.message.text.includes('Reminder') &&
+            (p.message.text.includes('/calendar/reminder/') || p.message.text.includes('24 hours'))
+        ),
+        'Standard >24h confirmation DM with calendar/window notice must still be sent'
       );
 
       // 2. User taps Notify Me -> Meta sends optin webhook

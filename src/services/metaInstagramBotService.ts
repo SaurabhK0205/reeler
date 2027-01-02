@@ -930,9 +930,8 @@ export class MetaInstagramBotService {
   }
 
   /**
-   * Sends a Meta Notification Messages Opt-In card when a user schedules a >24h reminder
-   * and does not yet have an active notification token. Gracefully enters a 1h cooldown if Meta
-   * rejects the template (e.g. feature not yet enabled on the Page).
+   * Appends the Calendar Export URL and >24h policy notice to a share reply while staying within
+   * the 940-character DM ceiling.
    */
   private formatBeyond24hShareReply(
     baseReply: string,

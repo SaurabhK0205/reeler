@@ -6,7 +6,7 @@
   - `parseDuration(rawText, now, timeZone)` handles relative durations, `tomorrow`/`tonight`/`today`, weekday names, month-day dates, and `<offset> from|after <anchor>`. Exact 24h (`1 day`, `24h`, `1440m`, `86400s`) is clamped to `23h 58m` (`86,280s`) so 1-minute Cloudflare Cron triggers stay inside Meta's 24-hour window.
   - Month (`30d`) and year (`365d` missing) use fixed-day approximations rather than calendar arithmetic, and numeric `DD/MM/YYYY` vs `MM/DD/YYYY` (e.g. `12/01/2027`) silently assumes `DD/MM` without checking ambiguity.
 - **DM Bot & Reminders (`src/services/metaInstagramBotService.ts`, `src/services/reminderWorker.ts`):**
-  - Schedules beyond 24h (`isScheduleBeyond24Hours`) append a 24h policy notice and attempt a `notification_messages` opt-in card (`022_notification_tokens.sql`).
+  - Schedules beyond 24h (`isScheduleBeyond24Hours`) append a 24h policy notice and issue a Calendar Export link (`Add to Calendar`) rather than sending an outbound `notification_messages` opt-in card; passive `messaging_optins` token storage (`022_notification_tokens.sql`) remains intact.
   - Webhook deliveries are deduplicated and retried via `webhook_events` and `webhook_operation_checkpoints`.
 - **Opaque Token & HTML Route Pattern (`src/services/vaultAuthService.ts`, `src/server.ts`, `src/worker.ts`):**
   - `vault_magic_tokens` stores `token_hash` (SHA-256 of `crypto.randomBytes` base64url token), `sender_id`, and `expires_at` with RLS enabled and privileges restricted to `service_role`.
