@@ -1926,6 +1926,7 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
         0,
         'Opt-in template must never fire on >24h provisioning failure',
       );
+      recoveredReplyTexts.length = 0;
       await (bot as any).dispatchWebhookMessage(
         senderOptIn,
         'mid_optin_replay_1',
@@ -1943,8 +1944,10 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
         'Deprecated notification_messages opt-in prompt must not fire on retry either',
       );
       assert.ok(
-        recoveredReplyTexts.some((txt) => txt.includes('/calendar/reminder/')),
-        'Retry after transient provisioning failure must deliver calendar export URL',
+        recoveredReplyTexts.some((txt) =>
+          /https?:\/\/\S+\/calendar\/reminder\/[A-Za-z0-9_-]{32,}/.test(txt),
+        ),
+        'Retry after transient provisioning failure must deliver calendar export URL with token',
       );
     } finally {
       Repository.replaceCalendarExportToken = origReplaceTok;
