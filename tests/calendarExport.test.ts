@@ -1926,6 +1926,7 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
         0,
         'Opt-in template must never fire on >24h provisioning failure',
       );
+      recoveredReplyTexts.length = 0;
       await (bot as any).dispatchWebhookMessage(
         senderOptIn,
         'mid_optin_replay_1',

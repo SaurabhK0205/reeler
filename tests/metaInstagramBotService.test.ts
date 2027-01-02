@@ -5867,9 +5867,10 @@ test('Milestone 3 - interactive quick-reply creator disambiguation and REEL_PICK
       });
       const updatedReel = await Repository.getSavedItemById(reel.id);
       assert.ok(updatedReel?.next_reminder_at, '3d reminder must persist next_reminder_at');
+      const diffMs = new Date(updatedReel.next_reminder_at).getTime() - scheduledBeforeMs;
       assert.ok(
-        new Date(updatedReel.next_reminder_at).getTime() - scheduledBeforeMs > 24 * 3600 * 1000,
-        '3d reminder must schedule strictly beyond 24 hours'
+        diffMs > 71 * 3600 * 1000 && diffMs < 73 * 3600 * 1000,
+        '3d reminder must schedule ~3 days in the future (well beyond 24h)'
       );
       const optInCard = sentPayloads.find(
         (p) => p?.message?.attachment?.payload?.template_type === 'notification_messages'
@@ -5880,9 +5881,9 @@ test('Milestone 3 - interactive quick-reply creator disambiguation and REEL_PICK
           (p) =>
             typeof p?.message?.text === 'string' &&
             p.message.text.includes('Reminder') &&
-            (p.message.text.includes('/calendar/reminder/') || p.message.text.includes('24 hours'))
+            p.message.text.includes('/calendar/reminder/')
         ),
-        'Standard >24h confirmation DM with calendar/window notice must still be sent'
+        'Standard >24h confirmation DM must include calendar export URL'
       );
 
       // 2. User taps Notify Me -> Meta sends optin webhook

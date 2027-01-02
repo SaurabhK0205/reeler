@@ -6274,7 +6274,7 @@ export class Repository {
 
       if (!isSupabaseConfigured()) {
         clearMagicAndPinForSender(trimmed);
-        const now = new Date().toISOString();
+        const now = new Date(Date.now()).toISOString();
         const prevTombstone = memoryStore.senderDeletionTombstones.get(trimmed);
         memoryStore.senderDeletionTombstones.set(trimmed, {
           deleted_at: now,
@@ -7277,7 +7277,7 @@ export class Repository {
   private static isBlockedByMemoryTombstone(senderId: string, eventCreatedAt?: string): boolean {
     const tombstone = memoryStore.senderDeletionTombstones.get(senderId);
     if (!tombstone) return false;
-    const effectiveEventAt = eventCreatedAt || new Date().toISOString();
+    const effectiveEventAt = eventCreatedAt || new Date(Date.now()).toISOString();
     return tombstone.deleted_at >= effectiveEventAt;
   }
 
