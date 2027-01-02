@@ -25,6 +25,9 @@ import {
 } from '../utils/calendarExport.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { resolveTimeZone } from '../utils/timezone.ts';
+import { isAuthorizedStagingTestSender, isStagingEnvironment } from '../config.ts';
+import { notifyReminderScheduleChanged } from '../utils/workerContext.ts';
+import type { NextScheduledReminderInfo } from '../services/senderReminderScheduler.ts';
 import { getSupabase, isSupabaseConfigured } from './client.ts';
 import {
   revokeTokensForSender,
@@ -262,6 +265,7 @@ class InMemoryStore {
       is_saved_on_instagram?: boolean;
       instagram_sender_id?: string | null;
       awaiting_reminder_choice_until?: string | null;
+      is_staging_test?: boolean;
     },
     options?: {
       ignoreDuplicates?: boolean;
@@ -469,6 +473,7 @@ class InMemoryStore {
       awaiting_reminder_choice_until: data.awaiting_reminder_choice_until,
       is_saved_on_instagram: data.is_saved_on_instagram ?? true,
       instagram_sender_id: data.instagram_sender_id,
+      is_staging_test: data.is_staging_test ?? false,
       is_unavailable: false,
       created_at: now,
       updated_at: now,
@@ -906,7 +911,7 @@ class InMemoryStore {
     senderId?: string,
   ): Promise<SavedReel | null> {
     const reel = this.reels.get(id);
-    if (!reel) return null;
+    if (!reel || Boolean(reel.is_staging_test) !== isStagingEnvironment()) return null;
     const trimmedSender = String(senderId || '').trim();
     if (trimmedSender && trimmedSender !== 'admin' && reel.instagram_sender_id !== trimmedSender) {
       return null;
@@ -930,7 +935,7 @@ class InMemoryStore {
     senderId?: string,
   ): Promise<SavedReel | null> {
     const reel = this.reels.get(id);
-    if (!reel) return null;
+    if (!reel || Boolean(reel.is_staging_test) !== isStagingEnvironment()) return null;
     const trimmedSender = String(senderId || '').trim();
     if (trimmedSender && trimmedSender !== 'admin' && reel.instagram_sender_id !== trimmedSender) {
       return null;
@@ -1246,6 +1251,7 @@ export class Repository {
       awaiting_reminder_choice_until?: string | null;
       is_saved_on_instagram?: boolean;
       instagram_sender_id?: string | null;
+      is_staging_test?: boolean;
     },
     options?: {
       ignoreDuplicates?: boolean;
@@ -1271,213 +1277,74 @@ export class Repository {
 
     try {
       Repository.invalidateCreatorsCache();
-      if (!isSupabaseConfigured()) {
-        return await memoryStore.upsertSavedReel(data, options);
-      }
+      const savedResult = await (async (): Promise<SavedReel | null> => {
+        if (!isSupabaseConfigured()) {
+          return await memoryStore.upsertSavedReel(data, options);
+        }
 
-      const supabase = getSupabase();
-      const isCreatorFkViolation = isCreatorForeignKeyViolation;
+        const supabase = getSupabase();
+        const isCreatorFkViolation = isCreatorForeignKeyViolation;
 
-      const MAX_CREATOR_FK_RETRIES = 3;
-      const retryDelaysMs = [15, 45, 90];
-      let currentCreatorId = data.creator_id;
+        const MAX_CREATOR_FK_RETRIES = 3;
+        const retryDelaysMs = [15, 45, 90];
+        let currentCreatorId = data.creator_id;
 
-      for (let fkAttempt = 0; fkAttempt <= MAX_CREATOR_FK_RETRIES; fkAttempt++) {
-        try {
-          const intervalSeconds =
-            data.reminder_interval_seconds ??
-            (data.reminder_interval_hours ? data.reminder_interval_hours * 3600 : 36000);
-          const mediaType = classifySavedMediaType({
-            mediaType: data.media_type,
-            reelUrl: data.reel_url,
-          });
-          const resolvedSavedOnIg = data.is_saved_on_instagram ?? true;
-          const nowIso = new Date().toISOString();
-          const insertPayload = {
-            instagram_media_id: data.instagram_media_id,
-            shortcode: data.shortcode,
-            reel_url: data.reel_url,
-            media_type: mediaType,
-            creator_id: currentCreatorId,
-            caption: data.caption,
-            thumbnail_url: data.thumbnail_url,
-            taken_at: data.taken_at,
-            saved_at: data.saved_at ?? null,
-            first_detected_at: data.first_detected_at,
-            save_order_rank: data.save_order_rank,
-            watch_status: data.watch_status || 'unwatched',
-            duration_seconds: data.duration_seconds,
-            reminder_interval_hours: Math.round(intervalSeconds / 3600),
-            reminder_interval_seconds: intervalSeconds,
-            next_reminder_at: data.next_reminder_at,
-            awaiting_reminder_choice_until: data.awaiting_reminder_choice_until ?? null,
-            is_saved_on_instagram: resolvedSavedOnIg,
-            instagram_sender_id: data.instagram_sender_id,
-            updated_at: nowIso,
-          };
+        for (let fkAttempt = 0; fkAttempt <= MAX_CREATOR_FK_RETRIES; fkAttempt++) {
+          try {
+            const intervalSeconds =
+              data.reminder_interval_seconds ??
+              (data.reminder_interval_hours ? data.reminder_interval_hours * 3600 : 36000);
+            const mediaType = classifySavedMediaType({
+              mediaType: data.media_type,
+              reelUrl: data.reel_url,
+            });
+            const resolvedSavedOnIg = data.is_saved_on_instagram ?? true;
+            const nowIso = new Date().toISOString();
+            const insertPayload = {
+              instagram_media_id: data.instagram_media_id,
+              shortcode: data.shortcode,
+              reel_url: data.reel_url,
+              media_type: mediaType,
+              creator_id: currentCreatorId,
+              caption: data.caption,
+              thumbnail_url: data.thumbnail_url,
+              taken_at: data.taken_at,
+              saved_at: data.saved_at ?? null,
+              first_detected_at: data.first_detected_at,
+              save_order_rank: data.save_order_rank,
+              watch_status: data.watch_status || 'unwatched',
+              duration_seconds: data.duration_seconds,
+              reminder_interval_hours: Math.round(intervalSeconds / 3600),
+              reminder_interval_seconds: intervalSeconds,
+              next_reminder_at: data.next_reminder_at,
+              awaiting_reminder_choice_until: data.awaiting_reminder_choice_until ?? null,
+              is_saved_on_instagram: resolvedSavedOnIg,
+              instagram_sender_id: data.instagram_sender_id,
+              is_staging_test: data.is_staging_test ?? false,
+              updated_at: nowIso,
+            };
 
-          const isConflictError = (err: { code?: string; message?: string } | null | undefined) =>
-            Boolean(
-              err &&
-              (err.code === '23505' ||
-                err.message?.includes('duplicate key') ||
-                err.message?.includes('shortcode') ||
-                err.message?.includes('instagram_media_id')),
-            );
-
-          // Atomic insert-if-absent so stale bot writes never demote a concurrently promoted IG row via ON CONFLICT DO UPDATE
-          const insertQuery = supabase
-            .from('saved_reels')
-            .upsert(insertPayload, { onConflict: 'instagram_media_id', ignoreDuplicates: true });
-
-          const { data: insertedReel, error } = options?.skipReturn
-            ? await insertQuery.select('id').maybeSingle()
-            : await insertQuery.select('*, creator:creators(*)').maybeSingle();
-
-          if (
-            error &&
-            isCreatorFkViolation(error) &&
-            options?.resolveCreator &&
-            fkAttempt < MAX_CREATOR_FK_RETRIES
-          ) {
-            await new Promise((r) => setTimeout(r, retryDelaysMs[fkAttempt] ?? 90));
-            currentCreatorId = await options.resolveCreator();
-            continue;
-          }
-
-          if (error && !isConflictError(error)) {
-            throw new Error(`Supabase upsertSavedReel failed: ${error.message}`);
-          }
-
-          if (insertedReel) {
-            return options?.skipReturn ? null : (insertedReel as SavedReel);
-          }
-
-          if (options?.ignoreDuplicates && options.skipReturn) {
-            return null;
-          }
-
-          const incomingSender = String(data.instagram_sender_id || '').trim();
-          const fetchExisting = async () => {
-            const byMedia = await supabase
-              .from('saved_reels')
-              .select('*, creator:creators(*)')
-              .eq('instagram_media_id', data.instagram_media_id)
-              .maybeSingle();
-            if (byMedia.error) {
-              throw new Error(`Supabase fetch conflicting reel failed: ${byMedia.error.message}`);
-            }
-            if (byMedia.data) return byMedia.data as SavedReel;
-
-            let byShortcodeQuery = supabase
-              .from('saved_reels')
-              .select('*, creator:creators(*)')
-              .eq('shortcode', data.shortcode);
-            byShortcodeQuery = incomingSender
-              ? byShortcodeQuery.eq('instagram_sender_id', incomingSender)
-              : byShortcodeQuery.is('instagram_sender_id', null);
-
-            const byShortcode = await byShortcodeQuery.maybeSingle();
-            if (byShortcode.error) {
-              throw new Error(`Supabase fetch existing reel failed: ${byShortcode.error.message}`);
-            }
-            return (byShortcode.data as SavedReel | null) ?? null;
-          };
-
-          const existing = await fetchExisting();
-          if (!existing) {
-            throw new Error('Supabase upsertSavedReel could not locate existing record');
-          }
-
-          if (options?.ignoreDuplicates) {
-            return existing;
-          }
-
-          if (isConflictingActiveSenderReminder(existing, incomingSender)) {
-            throw new SenderReminderConflictError(data.shortcode);
-          }
-
-          const updatePayload: Record<string, any> = {
-            reel_url: data.reel_url,
-            media_type: mediaType,
-            creator_id: currentCreatorId || existing.creator_id,
-            caption: data.caption ?? existing.caption,
-            thumbnail_url: data.thumbnail_url ?? existing.thumbnail_url,
-            save_order_rank: data.save_order_rank,
-            duration_seconds: data.duration_seconds,
-            updated_at: nowIso,
-          };
-          const shouldPreserveSchedule = Boolean(
-            options?.preserveExistingSchedule && existing.watch_status === 'watch_later',
-          );
-          if (!shouldPreserveSchedule) {
-            updatePayload.reminder_interval_hours = Math.round(intervalSeconds / 3600);
-            updatePayload.reminder_interval_seconds = intervalSeconds;
-            updatePayload.next_reminder_at = data.next_reminder_at;
-            updatePayload.awaiting_reminder_choice_until =
-              data.awaiting_reminder_choice_until ?? null;
-            updatePayload.reminder_delivery_status = data.next_reminder_at ? 'scheduled' : 'idle';
-            updatePayload.reminder_claim_token = null;
-            updatePayload.reminder_claimed_at = null;
-            updatePayload.reminder_claim_expires_at = null;
-            updatePayload.reminder_attempt_count = 0;
-            updatePayload.reminder_last_error_category = null;
-            updatePayload.reminder_last_error = null;
-            if (data.next_reminder_at !== undefined) {
-              updatePayload.schedule_revision = nextScheduleRevisionString(
-                existing.schedule_revision,
+            const isConflictError = (err: { code?: string; message?: string } | null | undefined) =>
+              Boolean(
+                err &&
+                (err.code === '23505' ||
+                  err.message?.includes('duplicate key') ||
+                  err.message?.includes('shortcode') ||
+                  err.message?.includes('instagram_media_id')),
               );
-            }
-          }
-          if (data.watch_status) {
-            updatePayload.watch_status = data.watch_status;
-          }
-          if (data.instagram_sender_id !== undefined) {
-            updatePayload.instagram_sender_id = data.instagram_sender_id;
-          }
-          // Monotonic transition only (false -> true): never overwrite true -> false or wipe saved_at with null
-          if (resolvedSavedOnIg && existing.is_saved_on_instagram === false) {
-            updatePayload.is_saved_on_instagram = true;
-          }
 
-          const needsNullSafeSavedAtBackfill = Boolean(
-            data.saved_at &&
-            shouldBackfillSavedAt(existing, data.saved_at) &&
-            existing.saved_at == null,
-          );
-          if (
-            data.saved_at &&
-            !needsNullSafeSavedAtBackfill &&
-            shouldBackfillSavedAt(existing, data.saved_at)
-          ) {
-            updatePayload.saved_at = data.saved_at;
-          }
+            // Atomic insert-if-absent so stale bot writes never demote a concurrently promoted IG row via ON CONFLICT DO UPDATE
+            const insertQuery = supabase
+              .from('saved_reels')
+              .upsert(insertPayload, { onConflict: 'instagram_media_id', ignoreDuplicates: true });
 
-          const senderOwnershipGuard = incomingSender
-            ? `watch_status.neq.watch_later,instagram_sender_id.eq.${quotePostgrestLiteral(incomingSender)}`
-            : null;
+            const { data: insertedReel, error } = options?.skipReturn
+              ? await insertQuery.select('id').maybeSingle()
+              : await insertQuery.select('*, creator:creators(*)').maybeSingle();
 
-          let updateQuery = supabase
-            .from('saved_reels')
-            .update(updatePayload)
-            .eq('id', existing.id);
-          if (shouldPreserveSchedule) {
-            updateQuery = updateQuery.eq('watch_status', 'watch_later');
-          }
-          if (senderOwnershipGuard) {
-            updateQuery = updateQuery.or(senderOwnershipGuard);
-          } else {
-            // Prevent an unattributed/admin write from racing to overwrite a sender-owned row
-            updateQuery = updateQuery.is('instagram_sender_id', null);
-          }
-
-          const { data: updatedRow, error: updateErr } = await updateQuery
-            .select(options?.skipReturn ? 'id' : '*, creator:creators(*)')
-            .maybeSingle();
-
-          if (updateErr) {
             if (
-              isCreatorFkViolation(updateErr) &&
+              error &&
+              isCreatorFkViolation(error) &&
               options?.resolveCreator &&
               fkAttempt < MAX_CREATOR_FK_RETRIES
             ) {
@@ -1485,55 +1352,142 @@ export class Repository {
               currentCreatorId = await options.resolveCreator();
               continue;
             }
-            throw new Error(`Supabase upsertSavedReel update failed: ${updateErr.message}`);
-          }
 
-          if (!updatedRow) {
-            const { data: currentState, error: checkErr } = await supabase
-              .from('saved_reels')
-              .select('id, watch_status, instagram_sender_id')
-              .eq('id', existing.id)
-              .maybeSingle();
-            if (checkErr) {
-              throw new Error(
-                `Supabase upsertSavedReel ownership check failed: ${checkErr.message}`,
-              );
+            if (error && !isConflictError(error)) {
+              throw new Error(`Supabase upsertSavedReel failed: ${error.message}`);
             }
-            if (
-              currentState &&
-              isConflictingActiveSenderReminder(currentState as SavedReel, incomingSender)
-            ) {
+
+            if (insertedReel) {
+              return options?.skipReturn ? null : (insertedReel as SavedReel);
+            }
+
+            if (options?.ignoreDuplicates && options.skipReturn) {
+              return null;
+            }
+
+            const incomingSender = String(data.instagram_sender_id || '').trim();
+            const fetchExisting = async () => {
+              const byMedia = await supabase
+                .from('saved_reels')
+                .select('*, creator:creators(*)')
+                .eq('instagram_media_id', data.instagram_media_id)
+                .maybeSingle();
+              if (byMedia.error) {
+                throw new Error(`Supabase fetch conflicting reel failed: ${byMedia.error.message}`);
+              }
+              if (byMedia.data) return byMedia.data as SavedReel;
+
+              let byShortcodeQuery = supabase
+                .from('saved_reels')
+                .select('*, creator:creators(*)')
+                .eq('shortcode', data.shortcode);
+              byShortcodeQuery = incomingSender
+                ? byShortcodeQuery.eq('instagram_sender_id', incomingSender)
+                : byShortcodeQuery.is('instagram_sender_id', null);
+
+              const byShortcode = await byShortcodeQuery.maybeSingle();
+              if (byShortcode.error) {
+                throw new Error(
+                  `Supabase fetch existing reel failed: ${byShortcode.error.message}`,
+                );
+              }
+              return (byShortcode.data as SavedReel | null) ?? null;
+            };
+
+            const existing = await fetchExisting();
+            if (!existing) {
+              throw new Error('Supabase upsertSavedReel could not locate existing record');
+            }
+
+            if (options?.ignoreDuplicates) {
+              return existing;
+            }
+
+            if (isConflictingActiveSenderReminder(existing, incomingSender)) {
               throw new SenderReminderConflictError(data.shortcode);
             }
-            if (
-              shouldPreserveSchedule &&
-              currentState &&
-              currentState.watch_status !== 'watch_later'
-            ) {
-              // Row was concurrently marked watched/unwatched; commit new schedule rather than leaving Watch Later without schedule
-              const retryPayload = {
-                ...updatePayload,
-                reminder_interval_hours: Math.round(intervalSeconds / 3600),
-                reminder_interval_seconds: intervalSeconds,
-                next_reminder_at: data.next_reminder_at,
-                awaiting_reminder_choice_until: data.awaiting_reminder_choice_until ?? null,
-              };
-              let retryQuery = supabase
-                .from('saved_reels')
-                .update(retryPayload)
-                .eq('id', existing.id)
-                .eq('watch_status', currentState.watch_status);
-              if (senderOwnershipGuard) {
-                retryQuery = retryQuery.or(senderOwnershipGuard);
-              } else {
-                retryQuery = retryQuery.is('instagram_sender_id', null);
+
+            const updatePayload: Record<string, any> = {
+              reel_url: data.reel_url,
+              media_type: mediaType,
+              creator_id: currentCreatorId || existing.creator_id,
+              caption: data.caption ?? existing.caption,
+              thumbnail_url: data.thumbnail_url ?? existing.thumbnail_url,
+              save_order_rank: data.save_order_rank,
+              duration_seconds: data.duration_seconds,
+              updated_at: nowIso,
+            };
+            const shouldPreserveSchedule = Boolean(
+              options?.preserveExistingSchedule && existing.watch_status === 'watch_later',
+            );
+            if (!shouldPreserveSchedule) {
+              updatePayload.reminder_interval_hours = Math.round(intervalSeconds / 3600);
+              updatePayload.reminder_interval_seconds = intervalSeconds;
+              updatePayload.next_reminder_at = data.next_reminder_at;
+              updatePayload.awaiting_reminder_choice_until =
+                data.awaiting_reminder_choice_until ?? null;
+              updatePayload.reminder_delivery_status = data.next_reminder_at ? 'scheduled' : 'idle';
+              updatePayload.reminder_claim_token = null;
+              updatePayload.reminder_claimed_at = null;
+              updatePayload.reminder_claim_expires_at = null;
+              updatePayload.reminder_attempt_count = 0;
+              updatePayload.reminder_last_error_category = null;
+              updatePayload.reminder_last_error = null;
+              if (data.next_reminder_at !== undefined) {
+                updatePayload.schedule_revision = nextScheduleRevisionString(
+                  existing.schedule_revision,
+                );
               }
-              const { data: retriedRow, error: retryErr } = await retryQuery
-                .select(options?.skipReturn ? 'id' : '*, creator:creators(*)')
-                .maybeSingle();
+            }
+            if (data.watch_status) {
+              updatePayload.watch_status = data.watch_status;
+            }
+            if (data.instagram_sender_id !== undefined) {
+              updatePayload.instagram_sender_id = data.instagram_sender_id;
+            }
+            // Monotonic transition only (false -> true): never overwrite true -> false or wipe saved_at with null
+            if (resolvedSavedOnIg && existing.is_saved_on_instagram === false) {
+              updatePayload.is_saved_on_instagram = true;
+            }
+
+            const needsNullSafeSavedAtBackfill = Boolean(
+              data.saved_at &&
+              shouldBackfillSavedAt(existing, data.saved_at) &&
+              existing.saved_at == null,
+            );
+            if (
+              data.saved_at &&
+              !needsNullSafeSavedAtBackfill &&
+              shouldBackfillSavedAt(existing, data.saved_at)
+            ) {
+              updatePayload.saved_at = data.saved_at;
+            }
+
+            const senderOwnershipGuard = incomingSender
+              ? `watch_status.neq.watch_later,instagram_sender_id.eq.${quotePostgrestLiteral(incomingSender)}`
+              : null;
+
+            let updateQuery = supabase
+              .from('saved_reels')
+              .update(updatePayload)
+              .eq('id', existing.id);
+            if (shouldPreserveSchedule) {
+              updateQuery = updateQuery.eq('watch_status', 'watch_later');
+            }
+            if (senderOwnershipGuard) {
+              updateQuery = updateQuery.or(senderOwnershipGuard);
+            } else {
+              // Prevent an unattributed/admin write from racing to overwrite a sender-owned row
+              updateQuery = updateQuery.is('instagram_sender_id', null);
+            }
+
+            const { data: updatedRow, error: updateErr } = await updateQuery
+              .select(options?.skipReturn ? 'id' : '*, creator:creators(*)')
+              .maybeSingle();
+
+            if (updateErr) {
               if (
-                retryErr &&
-                isCreatorFkViolation(retryErr) &&
+                isCreatorFkViolation(updateErr) &&
                 options?.resolveCreator &&
                 fkAttempt < MAX_CREATOR_FK_RETRIES
               ) {
@@ -1541,35 +1495,112 @@ export class Repository {
                 currentCreatorId = await options.resolveCreator();
                 continue;
               }
-              if (!retryErr && retriedRow) {
-                return retriedRow as unknown as SavedReel;
+              throw new Error(`Supabase upsertSavedReel update failed: ${updateErr.message}`);
+            }
+
+            if (!updatedRow) {
+              const { data: currentState, error: checkErr } = await supabase
+                .from('saved_reels')
+                .select('id, watch_status, instagram_sender_id')
+                .eq('id', existing.id)
+                .maybeSingle();
+              if (checkErr) {
+                throw new Error(
+                  `Supabase upsertSavedReel ownership check failed: ${checkErr.message}`,
+                );
+              }
+              if (
+                currentState &&
+                isConflictingActiveSenderReminder(currentState as SavedReel, incomingSender)
+              ) {
+                throw new SenderReminderConflictError(data.shortcode);
+              }
+              if (
+                shouldPreserveSchedule &&
+                currentState &&
+                currentState.watch_status !== 'watch_later'
+              ) {
+                // Row was concurrently marked watched/unwatched; commit new schedule rather than leaving Watch Later without schedule
+                const retryPayload = {
+                  ...updatePayload,
+                  reminder_interval_hours: Math.round(intervalSeconds / 3600),
+                  reminder_interval_seconds: intervalSeconds,
+                  next_reminder_at: data.next_reminder_at,
+                  awaiting_reminder_choice_until: data.awaiting_reminder_choice_until ?? null,
+                };
+                let retryQuery = supabase
+                  .from('saved_reels')
+                  .update(retryPayload)
+                  .eq('id', existing.id)
+                  .eq('watch_status', currentState.watch_status);
+                if (senderOwnershipGuard) {
+                  retryQuery = retryQuery.or(senderOwnershipGuard);
+                } else {
+                  retryQuery = retryQuery.is('instagram_sender_id', null);
+                }
+                const { data: retriedRow, error: retryErr } = await retryQuery
+                  .select(options?.skipReturn ? 'id' : '*, creator:creators(*)')
+                  .maybeSingle();
+                if (
+                  retryErr &&
+                  isCreatorFkViolation(retryErr) &&
+                  options?.resolveCreator &&
+                  fkAttempt < MAX_CREATOR_FK_RETRIES
+                ) {
+                  await new Promise((r) => setTimeout(r, retryDelaysMs[fkAttempt] ?? 90));
+                  currentCreatorId = await options.resolveCreator();
+                  continue;
+                }
+                if (!retryErr && retriedRow) {
+                  return retriedRow as unknown as SavedReel;
+                }
+              }
+              throw new Error('Supabase upsertSavedReel update failed: no record updated');
+            }
+
+            if (needsNullSafeSavedAtBackfill && data.saved_at) {
+              const { data: backfilledRow, error: backfillErr } = await supabase
+                .from('saved_reels')
+                .update({ saved_at: data.saved_at, updated_at: nowIso })
+                .eq('id', existing.id)
+                .is('saved_at', null)
+                .select('saved_at')
+                .maybeSingle();
+              if (backfillErr) {
+                throw new Error(`Supabase saved_at backfill failed: ${backfillErr.message}`);
+              }
+              if (!options?.skipReturn && backfilledRow?.saved_at) {
+                (updatedRow as unknown as SavedReel).saved_at = backfilledRow.saved_at;
               }
             }
-            throw new Error('Supabase upsertSavedReel update failed: no record updated');
-          }
 
-          if (needsNullSafeSavedAtBackfill && data.saved_at) {
-            const { data: backfilledRow, error: backfillErr } = await supabase
-              .from('saved_reels')
-              .update({ saved_at: data.saved_at, updated_at: nowIso })
-              .eq('id', existing.id)
-              .is('saved_at', null)
-              .select('saved_at')
-              .maybeSingle();
-            if (backfillErr) {
-              throw new Error(`Supabase saved_at backfill failed: ${backfillErr.message}`);
-            }
-            if (!options?.skipReturn && backfilledRow?.saved_at) {
-              (updatedRow as unknown as SavedReel).saved_at = backfilledRow.saved_at;
-            }
+            return options?.skipReturn ? null : (updatedRow as unknown as SavedReel);
+          } finally {
+            Repository.invalidateCreatorsCache();
           }
+        }
+        throw new Error('Supabase upsertSavedReel failed: exhausted creator FK retry attempts');
+      })();
 
-          return options?.skipReturn ? null : (updatedRow as unknown as SavedReel);
-        } finally {
-          Repository.invalidateCreatorsCache();
+      if (!options?.ignoreDuplicates) {
+        const senderToSync = String(
+          savedResult?.instagram_sender_id || data.instagram_sender_id || '',
+        ).trim();
+        if (
+          senderToSync &&
+          (savedResult?.watch_status === 'watch_later' ||
+            data.watch_status === 'watch_later' ||
+            data.next_reminder_at !== undefined)
+        ) {
+          await notifyReminderScheduleChanged({
+            senderId: senderToSync,
+            reason: 'upsert_saved_reel',
+            reelId: savedResult?.id ?? null,
+            nextReminderAt: savedResult?.next_reminder_at ?? data.next_reminder_at ?? null,
+          });
         }
       }
-      throw new Error('Supabase upsertSavedReel failed: exhausted creator FK retry attempts');
+      return savedResult;
     } finally {
       resolveInFlight();
       Repository.untrackInFlightReelWrite(barrierKey, inFlightPromise);
@@ -2533,8 +2564,13 @@ export class Repository {
     }
   }
 
-  static async getReelsDueForReminder(): Promise<SavedReel[]> {
+  static async getReelsDueForReminder(options?: { senderId?: string }): Promise<SavedReel[]> {
     const now = new Date().toISOString();
+    const cleanSender = options?.senderId ? String(options.senderId).trim() : undefined;
+    const isStaging = isStagingEnvironment();
+    if (isStaging && (!cleanSender || !isAuthorizedStagingTestSender(cleanSender))) {
+      return [];
+    }
     const claimableStatuses: ReminderDeliveryStatus[] = [
       'idle',
       'scheduled',
@@ -2546,6 +2582,12 @@ export class Repository {
     if (!isSupabaseConfigured()) {
       return Array.from(memoryStore.reels.values())
         .filter((r) => {
+          if (Boolean(r.is_staging_test) !== isStaging) {
+            return false;
+          }
+          if (cleanSender && r.instagram_sender_id !== cleanSender) {
+            return false;
+          }
           if (r.watch_status !== 'watch_later' || !r.next_reminder_at || r.next_reminder_at > now) {
             return false;
           }
@@ -2558,23 +2600,180 @@ export class Repository {
           }
           return true;
         })
+        .sort((a, b) => Date.parse(a.next_reminder_at!) - Date.parse(b.next_reminder_at!))
         .map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) }));
     }
 
     const supabase = getSupabase();
-    const { data, error } = await supabase
+    let query = supabase
       .from('saved_reels')
       .select('*, creator:creators(*)')
       .eq('watch_status', 'watch_later')
+      .eq('is_staging_test', isStaging)
       .lte('next_reminder_at', now)
       .in('reminder_delivery_status', claimableStatuses)
-      .or(`reminder_claim_expires_at.is.null,reminder_claim_expires_at.lte.${now}`);
+      .or(`reminder_claim_expires_at.is.null,reminder_claim_expires_at.lte.${now}`)
+      .order('next_reminder_at', { ascending: true });
+
+    if (cleanSender) {
+      query = query.eq('instagram_sender_id', cleanSender);
+    }
+
+    const { data, error } = await query;
 
     if (error) {
       throw new Error(`Failed to fetch reminder due reels: ${error.message}`);
     }
 
     return (data || []) as SavedReel[];
+  }
+
+  /**
+   * Returns the earliest pending reminder or awaiting-choice wake timestamp for a specific Instagram sender,
+   * factoring in any active claim lease expiry so stalled deliveries can be recovered promptly.
+   */
+  static async getNextScheduledReminderForSender(
+    senderId: string,
+  ): Promise<NextScheduledReminderInfo | null> {
+    const cleanSender = String(senderId || '').trim();
+    if (!cleanSender) return null;
+    const isStaging = isStagingEnvironment();
+    if (isStaging && !isAuthorizedStagingTestSender(cleanSender)) {
+      return null;
+    }
+
+    const claimableStatuses: ReminderDeliveryStatus[] = [
+      'idle',
+      'scheduled',
+      'due',
+      'retry_scheduled',
+      'dispatching',
+    ];
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const pickEarliestCandidate = (
+      reminderCandidates: Array<{
+        id: string;
+        next_reminder_at?: string | null;
+        reminder_claim_expires_at?: string | null;
+        schedule_revision?: string | number;
+      }>,
+      awaitingCandidates: Array<{
+        id: string;
+        awaiting_reminder_choice_until?: string | null;
+        schedule_revision?: string | number;
+      }>,
+    ): NextScheduledReminderInfo | null => {
+      let best: NextScheduledReminderInfo | null = null;
+      for (const row of reminderCandidates) {
+        if (!row.next_reminder_at) continue;
+        const dueMs = Date.parse(row.next_reminder_at);
+        if (Number.isNaN(dueMs)) continue;
+        const leaseExpiryMs = row.reminder_claim_expires_at
+          ? Date.parse(row.reminder_claim_expires_at)
+          : Number.NaN;
+        const effectiveWakeMs =
+          !Number.isNaN(leaseExpiryMs) && leaseExpiryMs > nowMs
+            ? Math.max(dueMs, leaseExpiryMs)
+            : dueMs;
+        if (!best || effectiveWakeMs < best.nextWakeAtMs) {
+          best = {
+            id: row.id,
+            nextReminderAt: row.next_reminder_at,
+            nextWakeAtMs: effectiveWakeMs,
+            scheduleRevision: row.schedule_revision ?? null,
+            kind: 'reminder',
+          };
+        }
+      }
+      for (const row of awaitingCandidates) {
+        if (!row.awaiting_reminder_choice_until) continue;
+        const choiceMs = Date.parse(row.awaiting_reminder_choice_until);
+        if (Number.isNaN(choiceMs)) continue;
+        if (!best || choiceMs < best.nextWakeAtMs) {
+          best = {
+            id: row.id,
+            nextReminderAt: row.awaiting_reminder_choice_until,
+            nextWakeAtMs: choiceMs,
+            scheduleRevision: row.schedule_revision ?? null,
+            kind: 'awaiting_choice',
+          };
+        }
+      }
+      return best;
+    };
+
+    if (!isSupabaseConfigured()) {
+      const senderReels = Array.from(memoryStore.reels.values()).filter(
+        (r) =>
+          r.instagram_sender_id === cleanSender &&
+          r.watch_status === 'watch_later' &&
+          Boolean(r.is_staging_test) === isStaging,
+      );
+      const reminderCandidates = senderReels.filter(
+        (r) =>
+          r.next_reminder_at && claimableStatuses.includes(r.reminder_delivery_status || 'idle'),
+      );
+      const awaitingCandidates = senderReels.filter((r) =>
+        Boolean(r.awaiting_reminder_choice_until),
+      );
+      return pickEarliestCandidate(reminderCandidates, awaitingCandidates);
+    }
+
+    const supabase = getSupabase();
+    const [unleasedRes, leasedRes, awaitingRes] = await Promise.all([
+      supabase
+        .from('saved_reels')
+        .select('id, next_reminder_at, reminder_claim_expires_at, schedule_revision')
+        .eq('instagram_sender_id', cleanSender)
+        .eq('watch_status', 'watch_later')
+        .eq('is_staging_test', isStaging)
+        .not('next_reminder_at', 'is', null)
+        .in('reminder_delivery_status', claimableStatuses)
+        .or(`reminder_claim_expires_at.is.null,reminder_claim_expires_at.lte.${nowIso}`)
+        .order('next_reminder_at', { ascending: true })
+        .limit(10),
+      supabase
+        .from('saved_reels')
+        .select('id, next_reminder_at, reminder_claim_expires_at, schedule_revision')
+        .eq('instagram_sender_id', cleanSender)
+        .eq('watch_status', 'watch_later')
+        .eq('is_staging_test', isStaging)
+        .not('next_reminder_at', 'is', null)
+        .in('reminder_delivery_status', claimableStatuses)
+        .gt('reminder_claim_expires_at', nowIso)
+        .order('reminder_claim_expires_at', { ascending: true })
+        .limit(10),
+      supabase
+        .from('saved_reels')
+        .select('id, awaiting_reminder_choice_until, schedule_revision')
+        .eq('instagram_sender_id', cleanSender)
+        .eq('watch_status', 'watch_later')
+        .eq('is_staging_test', isStaging)
+        .not('awaiting_reminder_choice_until', 'is', null)
+        .order('awaiting_reminder_choice_until', { ascending: true })
+        .limit(5),
+    ]);
+
+    const firstError = unleasedRes.error || leasedRes.error || awaitingRes.error;
+    if (firstError) {
+      throw new Error(
+        `Failed to query next scheduled reminder for sender ${cleanSender}: ${firstError.message}`,
+      );
+    }
+
+    const combinedReminders = new Map<string, SavedReel>();
+    for (const row of (unleasedRes.data || []) as SavedReel[]) {
+      combinedReminders.set(row.id, row);
+    }
+    for (const row of (leasedRes.data || []) as SavedReel[]) {
+      combinedReminders.set(row.id, row);
+    }
+    return pickEarliestCandidate(
+      Array.from(combinedReminders.values()),
+      (awaitingRes.data || []) as SavedReel[],
+    );
   }
 
   /**
@@ -2599,9 +2798,16 @@ export class Repository {
       'dispatching',
     ];
 
+    const isStaging = isStagingEnvironment();
     if (!isSupabaseConfigured()) {
       const reel = memoryStore.reels.get(id);
-      if (!reel || reel.watch_status !== 'watch_later' || !reel.next_reminder_at) {
+      if (
+        !reel ||
+        Boolean(reel.is_staging_test) !== isStaging ||
+        (isStaging && !isAuthorizedStagingTestSender(reel.instagram_sender_id)) ||
+        reel.watch_status !== 'watch_later' ||
+        !reel.next_reminder_at
+      ) {
         return { claimed: false };
       }
       const dueMs = new Date(reel.next_reminder_at).getTime();
@@ -2635,6 +2841,7 @@ export class Repository {
       p_reel_id: id,
       p_expected_next_reminder_at: expectedNextReminderAt,
       p_lease_seconds: Math.max(0.01, leaseSeconds),
+      p_is_staging_test: isStaging,
     });
 
     if (error) {
@@ -2646,6 +2853,17 @@ export class Repository {
     }
 
     const claimedReel = data[0] as SavedReel;
+    if (isStaging && !isAuthorizedStagingTestSender(claimedReel.instagram_sender_id)) {
+      if (claimedReel.reminder_claim_token) {
+        await Repository.releaseReminderClaim(
+          claimedReel.id,
+          claimedReel.reminder_claim_token,
+          'scheduled',
+          { decrementAttempt: true },
+        ).catch(() => {});
+      }
+      return { claimed: false };
+    }
     if (claimedReel.creator_id) {
       const { data: creator } = await supabase
         .from('creators')
@@ -2686,6 +2904,14 @@ export class Repository {
         reel.reminder_attempt_count = Math.max(0, (reel.reminder_attempt_count || 0) - 1);
       }
       reel.updated_at = now;
+      if (reel.instagram_sender_id) {
+        await notifyReminderScheduleChanged({
+          senderId: reel.instagram_sender_id,
+          reason: `release_reminder_claim_${status}`,
+          reelId: reel.id,
+          nextReminderAt: reel.next_reminder_at ?? null,
+        });
+      }
       return true;
     }
 
@@ -2700,7 +2926,26 @@ export class Repository {
     if (error) {
       throw new Error(`Failed to release reminder claim: ${error.message}`);
     }
-    return Boolean(data);
+    const released = Boolean(data);
+    if (released) {
+      const { data: row } = await supabase
+        .from('saved_reels')
+        .select('instagram_sender_id, next_reminder_at')
+        .eq('id', id)
+        .maybeSingle();
+      const releasedSender = (row as { instagram_sender_id?: string | null } | null)
+        ?.instagram_sender_id;
+      if (releasedSender) {
+        await notifyReminderScheduleChanged({
+          senderId: releasedSender,
+          reason: `release_reminder_claim_${status}`,
+          reelId: id,
+          nextReminderAt:
+            (row as { next_reminder_at?: string | null } | null)?.next_reminder_at ?? null,
+        });
+      }
+    }
+    return released;
   }
 
   /**
@@ -2723,10 +2968,12 @@ export class Repository {
       outcome.status === 'retry_scheduled' ? (outcome.nextRetryAt ?? null) : null;
     const sanitizedError = outcome.errorMessage ? outcome.errorMessage.slice(0, 500) : null;
 
+    const isStaging = isStagingEnvironment();
     if (!isSupabaseConfigured()) {
       const reel = memoryStore.reels.get(id);
       if (
         !reel ||
+        Boolean(reel.is_staging_test) !== isStaging ||
         reel.watch_status !== 'watch_later' ||
         reel.reminder_claim_token !== claimToken
       ) {
@@ -2746,6 +2993,14 @@ export class Repository {
       reel.reminder_claimed_at = null;
       reel.reminder_claim_expires_at = null;
       reel.updated_at = now;
+      if (reel.instagram_sender_id) {
+        await notifyReminderScheduleChanged({
+          senderId: reel.instagram_sender_id,
+          reason: `delivery_${outcome.status}`,
+          reelId: reel.id,
+          nextReminderAt,
+        });
+      }
       return true;
     }
 
@@ -2763,6 +3018,7 @@ export class Repository {
         updated_at: now,
       })
       .eq('id', id)
+      .eq('is_staging_test', isStaging)
       .eq('watch_status', 'watch_later')
       .eq('reminder_claim_token', claimToken);
 
@@ -2773,12 +3029,25 @@ export class Repository {
           : query.eq('next_reminder_at', outcome.expectedNextReminderAt);
     }
 
-    const { data, error } = await query.select('id');
+    const { data, error } = await query.select('id, instagram_sender_id');
 
     if (error) {
       throw new Error(`Failed to record reminder delivery outcome: ${error.message}`);
     }
-    return Array.isArray(data) && data.length > 0;
+    if (Array.isArray(data) && data.length > 0) {
+      const updatedSender = (data[0] as { instagram_sender_id?: string | null })
+        ?.instagram_sender_id;
+      if (updatedSender) {
+        await notifyReminderScheduleChanged({
+          senderId: updatedSender,
+          reason: `delivery_${outcome.status}`,
+          reelId: id,
+          nextReminderAt,
+        });
+      }
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -2803,9 +3072,10 @@ export class Repository {
     },
   ): Promise<boolean> {
     const now = new Date().toISOString();
+    const isStaging = isStagingEnvironment();
     if (!isSupabaseConfigured()) {
       const reel = memoryStore.reels.get(id);
-      if (!reel) return false;
+      if (!reel || Boolean(reel.is_staging_test) !== isStaging) return false;
       if (options) {
         if (
           options.expectedNextReminderAt !== undefined &&
@@ -2875,6 +3145,14 @@ export class Repository {
         reel.reminder_interval_seconds = intervalSeconds;
         reel.reminder_interval_hours = Math.round(intervalSeconds / 3600);
       }
+      if (reel.instagram_sender_id) {
+        await notifyReminderScheduleChanged({
+          senderId: reel.instagram_sender_id,
+          reason: 'update_reminder_schedule',
+          reelId: reel.id,
+          nextReminderAt,
+        });
+      }
       return true;
     }
 
@@ -2924,7 +3202,11 @@ export class Repository {
       updatePayload.reminder_interval_hours = Math.round(intervalSeconds / 3600);
     }
 
-    let query = supabase.from('saved_reels').update(updatePayload).eq('id', id);
+    let query = supabase
+      .from('saved_reels')
+      .update(updatePayload)
+      .eq('id', id)
+      .eq('is_staging_test', isStaging);
     if (options) {
       if (options.expectedNextReminderAt !== undefined) {
         query =
@@ -2970,20 +3252,35 @@ export class Repository {
       query = query.eq('schedule_revision', currentScheduleRevision);
     }
 
-    const { data, error } = await query.select('id');
+    const { data, error } = await query.select('id, instagram_sender_id');
     if (error) {
       throw new Error(`Supabase updateReminderSchedule failed: ${error.message}`);
     }
-    return Array.isArray(data) && data.length > 0;
+    if (Array.isArray(data) && data.length > 0) {
+      const updatedSender = (data[0] as { instagram_sender_id?: string | null })
+        ?.instagram_sender_id;
+      if (updatedSender) {
+        await notifyReminderScheduleChanged({
+          senderId: updatedSender,
+          reason: 'update_reminder_schedule',
+          reelId: id,
+          nextReminderAt,
+        });
+      }
+      return true;
+    }
+    return false;
   }
 
   static async getActiveAwaitingReelForSender(senderId: string): Promise<SavedReel | null> {
+    const isStaging = isStagingEnvironment();
     if (!isSupabaseConfigured()) {
       const match = Array.from(memoryStore.reels.values())
         .filter(
           (r) =>
             r.instagram_sender_id === senderId &&
             r.watch_status === 'watch_later' &&
+            Boolean(r.is_staging_test) === isStaging &&
             r.awaiting_reminder_choice_until,
         )
         .sort(
@@ -3000,6 +3297,7 @@ export class Repository {
       .select('*, creator:creators(*)')
       .eq('instagram_sender_id', senderId)
       .eq('watch_status', 'watch_later')
+      .eq('is_staging_test', isStaging)
       .not('awaiting_reminder_choice_until', 'is', null)
       .order('updated_at', { ascending: false })
       .limit(1)
@@ -3022,9 +3320,10 @@ export class Repository {
       return null;
     }
 
+    const isStaging = isStagingEnvironment();
     if (!isSupabaseConfigured()) {
       const activeWatchLater = Array.from(memoryStore.reels.values()).filter(
-        (r) => r.watch_status === 'watch_later',
+        (r) => r.watch_status === 'watch_later' && Boolean(r.is_staging_test) === isStaging,
       );
       let candidates = trimmedSender
         ? activeWatchLater.filter((r) => r.instagram_sender_id === trimmedSender)
@@ -3055,6 +3354,7 @@ export class Repository {
         .select('*, creator:creators(*)')
         .eq('instagram_sender_id', trimmedSender)
         .eq('watch_status', 'watch_later')
+        .eq('is_staging_test', isStaging)
         .order('updated_at', { ascending: false })
         .order('last_reminded_at', { ascending: false, nullsFirst: false })
         .order('created_at', { ascending: false })
@@ -3115,9 +3415,11 @@ export class Repository {
       return [];
     }
 
+    const isStaging = isStagingEnvironment();
     if (!isSupabaseConfigured()) {
       const activeWatchLater = Array.from(memoryStore.reels.values()).filter((r) => {
         if (r.watch_status !== 'watch_later') return false;
+        if (Boolean(r.is_staging_test) !== isStaging) return false;
         if (upcomingOnly) {
           if (!r.next_reminder_at) return false;
           const reminderMs = new Date(r.next_reminder_at).getTime();
@@ -3147,6 +3449,7 @@ export class Repository {
         .from('saved_reels')
         .select('*, creator:creators(*)')
         .eq('watch_status', 'watch_later')
+        .eq('is_staging_test', isStaging)
         .eq('instagram_sender_id', trimmedSender);
 
       if (upcomingOnly) {
@@ -3205,6 +3508,7 @@ export class Repository {
     },
   ): Promise<boolean> {
     const now = new Date().toISOString();
+    const isStaging = isStagingEnvironment();
 
     const isSameInstant = (a: string | null | undefined, b: string | null | undefined): boolean => {
       const normA = a ?? null;
@@ -3217,7 +3521,7 @@ export class Repository {
 
     if (!isSupabaseConfigured()) {
       const reel = memoryStore.reels.get(id);
-      if (reel) {
+      if (reel && Boolean(reel.is_staging_test) === isStaging) {
         if (
           options?.expectedNextReminderAt !== undefined &&
           !isSameInstant(reel.next_reminder_at, options.expectedNextReminderAt)
@@ -3250,6 +3554,14 @@ export class Repository {
         reel.reminder_last_error_category = null;
         reel.reminder_last_error = null;
         reel.updated_at = now;
+        if (reel.instagram_sender_id) {
+          await notifyReminderScheduleChanged({
+            senderId: reel.instagram_sender_id,
+            reason: 'record_reminder_sent',
+            reelId: reel.id,
+            nextReminderAt,
+          });
+        }
         return true;
       }
       return false;
@@ -3302,7 +3614,8 @@ export class Repository {
         reminder_last_error: null,
         updated_at: now,
       })
-      .eq('id', id);
+      .eq('id', id)
+      .eq('is_staging_test', isStaging);
     if (options?.claimToken) {
       upQuery = upQuery.eq('reminder_claim_token', options.claimToken);
     }
@@ -3324,9 +3637,22 @@ export class Repository {
           ? upQuery.is('reminder_interval_hours', null)
           : upQuery.eq('reminder_interval_hours', current.reminder_interval_hours);
     }
-    const { data, error: upErr } = await upQuery.select('id');
+    const { data, error: upErr } = await upQuery.select('id, instagram_sender_id');
     if (upErr) throw new Error(`Failed to update reminder record: ${upErr.message}`);
-    return Array.isArray(data) && data.length > 0;
+    if (Array.isArray(data) && data.length > 0) {
+      const updatedSender = (data[0] as { instagram_sender_id?: string | null })
+        ?.instagram_sender_id;
+      if (updatedSender) {
+        await notifyReminderScheduleChanged({
+          senderId: updatedSender,
+          reason: 'record_reminder_sent',
+          reelId: id,
+          nextReminderAt,
+        });
+      }
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -3348,193 +3674,214 @@ export class Repository {
 
     const targetCreator = options?.targetCreator?.trim()?.toLowerCase();
     const targetReelId = options?.targetReelId;
+    const isStaging = isStagingEnvironment();
 
-    if (!isSupabaseConfigured()) {
-      const matchesTarget = (r: SavedReel): boolean => {
-        if (targetReelId) return r.id === targetReelId;
-        if (targetCreator) {
-          const creator = memoryStore.creators.get(r.creator_id);
-          return String(creator?.username || '').toLowerCase() === targetCreator;
-        }
-        return true;
-      };
+    const result = await (async (): Promise<{
+      cancelledReel: SavedReel;
+      action: 'deleted' | 'reverted';
+    } | null> => {
+      if (!isSupabaseConfigured()) {
+        const matchesTarget = (r: SavedReel): boolean => {
+          if (Boolean(r.is_staging_test) !== isStaging) return false;
+          if (targetReelId) return r.id === targetReelId;
+          if (targetCreator) {
+            const creator = memoryStore.creators.get(r.creator_id);
+            return String(creator?.username || '').toLowerCase() === targetCreator;
+          }
+          return true;
+        };
 
-      let candidates = Array.from(memoryStore.reels.values()).filter(
-        (r) =>
-          r.watch_status === 'watch_later' &&
-          r.instagram_sender_id === trimmedSender &&
-          matchesTarget(r),
-      );
-      if (!targetReelId && !targetCreator) {
-        const latestId = memoryStore.latestAdditionReelIdBySender.get(trimmedSender);
-        if (latestId && memoryStore.reels.get(latestId)?.watch_status === 'watch_later') {
-          candidates = candidates.filter((r) => r.id === latestId);
-        }
-      }
-      if (allowUnattributedFallback && candidates.length === 0) {
-        candidates = Array.from(memoryStore.reels.values()).filter(
-          (r) => r.watch_status === 'watch_later' && !r.instagram_sender_id && matchesTarget(r),
+        let candidates = Array.from(memoryStore.reels.values()).filter(
+          (r) =>
+            r.watch_status === 'watch_later' &&
+            r.instagram_sender_id === trimmedSender &&
+            matchesTarget(r),
         );
         if (!targetReelId && !targetCreator) {
-          const latestUnattributedId =
-            memoryStore.latestAdditionReelIdBySender.get('__unattributed__');
-          if (
-            latestUnattributedId &&
-            memoryStore.reels.get(latestUnattributedId)?.watch_status === 'watch_later'
-          ) {
-            candidates = candidates.filter((r) => r.id === latestUnattributedId);
+          const latestId = memoryStore.latestAdditionReelIdBySender.get(trimmedSender);
+          if (latestId && memoryStore.reels.get(latestId)?.watch_status === 'watch_later') {
+            candidates = candidates.filter((r) => r.id === latestId);
           }
         }
+        if (allowUnattributedFallback && candidates.length === 0) {
+          candidates = Array.from(memoryStore.reels.values()).filter(
+            (r) => r.watch_status === 'watch_later' && !r.instagram_sender_id && matchesTarget(r),
+          );
+          if (!targetReelId && !targetCreator) {
+            const latestUnattributedId =
+              memoryStore.latestAdditionReelIdBySender.get('__unattributed__');
+            if (
+              latestUnattributedId &&
+              memoryStore.reels.get(latestUnattributedId)?.watch_status === 'watch_later'
+            ) {
+              candidates = candidates.filter((r) => r.id === latestUnattributedId);
+            }
+          }
+        }
+        if (candidates.length === 0) return null;
+
+        candidates.sort((a, b) => {
+          const timeB = new Date(b.created_at || b.first_detected_at || 0).getTime();
+          const timeA = new Date(a.created_at || a.first_detected_at || 0).getTime();
+          if (timeB !== timeA) return timeB - timeA;
+          return String(b.id || '').localeCompare(String(a.id || ''));
+        });
+        const target = {
+          ...candidates[0],
+          creator: memoryStore.creators.get(candidates[0].creator_id),
+        };
+        const now = new Date().toISOString();
+
+        const stored = memoryStore.reels.get(target.id);
+        if (!stored || stored.watch_status !== 'watch_later') return null;
+        if (memoryStore.latestAdditionReelIdBySender.get(trimmedSender) === target.id) {
+          memoryStore.latestAdditionReelIdBySender.delete(trimmedSender);
+        }
+        if (memoryStore.latestAdditionReelIdBySender.get('__unattributed__') === target.id) {
+          memoryStore.latestAdditionReelIdBySender.delete('__unattributed__');
+        }
+        if (stored.is_saved_on_instagram === false) {
+          memoryStore.reels.delete(target.id);
+          Repository.invalidateCreatorsCache();
+          return { cancelledReel: target, action: 'deleted' };
+        } else {
+          stored.watch_status = 'unwatched';
+          stored.next_reminder_at = null;
+          stored.reminder_interval_seconds = null;
+          stored.awaiting_reminder_choice_until = null;
+          stored.reminder_delivery_status = 'idle';
+          stored.reminder_claim_token = null;
+          stored.reminder_claimed_at = null;
+          stored.reminder_claim_expires_at = null;
+          stored.updated_at = now;
+          return {
+            cancelledReel: { ...stored, creator: memoryStore.creators.get(stored.creator_id) },
+            action: 'reverted',
+          };
+        }
+      }
+
+      const supabase = getSupabase();
+      let creatorIds: string[] | null = null;
+      if (targetCreator && !targetReelId) {
+        const { data: creators, error: cErr } = await supabase
+          .from('creators')
+          .select('id, username')
+          .ilike('username', targetCreator.replace(/[\\_%]/g, '\\$&'));
+        if (cErr) throw new Error(`Failed to resolve creator: ${cErr.message}`);
+        creatorIds = (creators || [])
+          .filter((c: any) => String(c.username || '').toLowerCase() === targetCreator)
+          .map((c: any) => c.id);
+        if (creatorIds.length === 0) return null;
+      }
+
+      const fetchCandidates = async (
+        senderFilter: 'exact' | 'unattributed',
+      ): Promise<SavedReel[]> => {
+        let query = supabase
+          .from('saved_reels')
+          .select('*, creator:creators(*)')
+          .eq('watch_status', 'watch_later')
+          .eq('is_staging_test', isStaging);
+
+        if (senderFilter === 'exact') {
+          query = query.eq('instagram_sender_id', trimmedSender);
+        } else {
+          query = query.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
+        }
+
+        if (targetReelId) {
+          query = query.eq('id', targetReelId);
+        } else if (creatorIds) {
+          query = query.in('creator_id', creatorIds);
+        }
+
+        const { data, error } = await query
+          .order('created_at', { ascending: false })
+          .order('first_detected_at', { ascending: false })
+          .order('id', { ascending: false })
+          .limit(10);
+
+        if (error) {
+          throw new Error(`Failed to fetch reel to cancel: ${error.message}`);
+        }
+        return (data || []) as SavedReel[];
+      };
+
+      let candidates = trimmedSender ? await fetchCandidates('exact') : [];
+      if (allowUnattributedFallback && candidates.length === 0) {
+        candidates = await fetchCandidates('unattributed');
       }
       if (candidates.length === 0) return null;
 
-      candidates.sort((a, b) => {
-        const timeB = new Date(b.created_at || b.first_detected_at || 0).getTime();
-        const timeA = new Date(a.created_at || a.first_detected_at || 0).getTime();
-        if (timeB !== timeA) return timeB - timeA;
-        return String(b.id || '').localeCompare(String(a.id || ''));
-      });
-      const target = {
-        ...candidates[0],
-        creator: memoryStore.creators.get(candidates[0].creator_id),
-      };
+      const target = candidates[0] as SavedReel;
       const now = new Date().toISOString();
 
-      const stored = memoryStore.reels.get(target.id);
-      if (!stored || stored.watch_status !== 'watch_later') return null;
-      if (memoryStore.latestAdditionReelIdBySender.get(trimmedSender) === target.id) {
-        memoryStore.latestAdditionReelIdBySender.delete(trimmedSender);
-      }
-      if (memoryStore.latestAdditionReelIdBySender.get('__unattributed__') === target.id) {
-        memoryStore.latestAdditionReelIdBySender.delete('__unattributed__');
-      }
-      if (stored.is_saved_on_instagram === false) {
-        memoryStore.reels.delete(target.id);
-        Repository.invalidateCreatorsCache();
-        return { cancelledReel: target, action: 'deleted' };
-      } else {
-        stored.watch_status = 'unwatched';
-        stored.next_reminder_at = null;
-        stored.reminder_interval_seconds = null;
-        stored.awaiting_reminder_choice_until = null;
-        stored.reminder_delivery_status = 'idle';
-        stored.reminder_claim_token = null;
-        stored.reminder_claimed_at = null;
-        stored.reminder_claim_expires_at = null;
-        stored.updated_at = now;
-        return {
-          cancelledReel: { ...stored, creator: memoryStore.creators.get(stored.creator_id) },
-          action: 'reverted',
-        };
-      }
-    }
+      if (target.is_saved_on_instagram === false) {
+        let delQuery = supabase
+          .from('saved_reels')
+          .delete()
+          .eq('id', target.id)
+          .eq('is_staging_test', isStaging)
+          .eq('is_saved_on_instagram', false)
+          .eq('watch_status', 'watch_later');
 
-    const supabase = getSupabase();
-    let creatorIds: string[] | null = null;
-    if (targetCreator && !targetReelId) {
-      const { data: creators, error: cErr } = await supabase
-        .from('creators')
-        .select('id, username')
-        .ilike('username', targetCreator.replace(/[\\_%]/g, '\\$&'));
-      if (cErr) throw new Error(`Failed to resolve creator: ${cErr.message}`);
-      creatorIds = (creators || [])
-        .filter((c: any) => String(c.username || '').toLowerCase() === targetCreator)
-        .map((c: any) => c.id);
-      if (creatorIds.length === 0) return null;
-    }
+        if (target.instagram_sender_id) {
+          delQuery = delQuery.eq('instagram_sender_id', target.instagram_sender_id);
+        } else if (allowUnattributedFallback) {
+          delQuery = delQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
+        }
 
-    const fetchCandidates = async (
-      senderFilter: 'exact' | 'unattributed',
-    ): Promise<SavedReel[]> => {
-      let query = supabase
+        const { data: deletedRows, error: delErr } = await delQuery.select('id');
+        if (delErr) {
+          throw new Error(`Failed to delete cancelled reel: ${delErr.message}`);
+        }
+        if (deletedRows && deletedRows.length > 0) {
+          Repository.invalidateCreatorsCache();
+          return { cancelledReel: target, action: 'deleted' };
+        }
+        // If row was concurrently promoted to is_saved_on_instagram: true, fall through to revert
+      }
+
+      let upQuery = supabase
         .from('saved_reels')
-        .select('*, creator:creators(*)')
-        .eq('watch_status', 'watch_later');
-
-      if (senderFilter === 'exact') {
-        query = query.eq('instagram_sender_id', trimmedSender);
-      } else {
-        query = query.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
-      }
-
-      if (targetReelId) {
-        query = query.eq('id', targetReelId);
-      } else if (creatorIds) {
-        query = query.in('creator_id', creatorIds);
-      }
-
-      const { data, error } = await query
-        .order('created_at', { ascending: false })
-        .order('first_detected_at', { ascending: false })
-        .order('id', { ascending: false })
-        .limit(10);
-
-      if (error) {
-        throw new Error(`Failed to fetch reel to cancel: ${error.message}`);
-      }
-      return (data || []) as SavedReel[];
-    };
-
-    let candidates = trimmedSender ? await fetchCandidates('exact') : [];
-    if (allowUnattributedFallback && candidates.length === 0) {
-      candidates = await fetchCandidates('unattributed');
-    }
-    if (candidates.length === 0) return null;
-
-    const target = candidates[0] as SavedReel;
-    const now = new Date().toISOString();
-
-    if (target.is_saved_on_instagram === false) {
-      let delQuery = supabase
-        .from('saved_reels')
-        .delete()
+        .update({
+          watch_status: 'unwatched',
+          next_reminder_at: null,
+          reminder_interval_seconds: null,
+          awaiting_reminder_choice_until: null,
+          updated_at: now,
+        })
         .eq('id', target.id)
-        .eq('is_saved_on_instagram', false)
+        .eq('is_staging_test', isStaging)
         .eq('watch_status', 'watch_later');
 
       if (target.instagram_sender_id) {
-        delQuery = delQuery.eq('instagram_sender_id', target.instagram_sender_id);
+        upQuery = upQuery.eq('instagram_sender_id', target.instagram_sender_id);
       } else if (allowUnattributedFallback) {
-        delQuery = delQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
+        upQuery = upQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
       }
 
-      const { data: deletedRows, error: delErr } = await delQuery.select('id');
-      if (delErr) {
-        throw new Error(`Failed to delete cancelled reel: ${delErr.message}`);
+      const { data: updated, error: upErr } = await upQuery
+        .select('*, creator:creators(*)')
+        .maybeSingle();
+      if (upErr) {
+        throw new Error(`Failed to revert cancelled reel: ${upErr.message}`);
       }
-      if (deletedRows && deletedRows.length > 0) {
-        Repository.invalidateCreatorsCache();
-        return { cancelledReel: target, action: 'deleted' };
-      }
-      // If row was concurrently promoted to is_saved_on_instagram: true, fall through to revert
-    }
+      if (!updated) return null;
+      return { cancelledReel: updated as SavedReel, action: 'reverted' };
+    })();
 
-    let upQuery = supabase
-      .from('saved_reels')
-      .update({
-        watch_status: 'unwatched',
-        next_reminder_at: null,
-        reminder_interval_seconds: null,
-        awaiting_reminder_choice_until: null,
-        updated_at: now,
-      })
-      .eq('id', target.id)
-      .eq('watch_status', 'watch_later');
-
-    if (target.instagram_sender_id) {
-      upQuery = upQuery.eq('instagram_sender_id', target.instagram_sender_id);
-    } else if (allowUnattributedFallback) {
-      upQuery = upQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
+    const notifySender = result?.cancelledReel.instagram_sender_id || trimmedSender;
+    if (result && notifySender) {
+      await notifyReminderScheduleChanged({
+        senderId: notifySender,
+        reason: `cancel_addition_${result.action}`,
+        reelId: result.cancelledReel.id,
+        nextReminderAt: null,
+      });
     }
-
-    const { data: updated, error: upErr } = await upQuery
-      .select('*, creator:creators(*)')
-      .maybeSingle();
-    if (upErr) {
-      throw new Error(`Failed to revert cancelled reel: ${upErr.message}`);
-    }
-    if (!updated) return null;
-    return { cancelledReel: updated as SavedReel, action: 'reverted' };
+    return result;
   }
 
   /**
@@ -3550,204 +3897,223 @@ export class Repository {
     if (!trimmedSender && !allowUnattributedFallback) return null;
 
     const targetCreator = options?.targetCreator?.trim()?.toLowerCase();
+    const isStaging = isStagingEnvironment();
 
-    if (!isSupabaseConfigured()) {
-      const matchesTarget = (r: SavedReel): boolean => {
-        if (targetCreator) {
-          const creator = memoryStore.creators.get(r.creator_id);
-          return String(creator?.username || '').toLowerCase() === targetCreator;
-        }
-        return true;
-      };
+    const result = await (async (): Promise<{ updatedReel: SavedReel } | null> => {
+      if (!isSupabaseConfigured()) {
+        const matchesTarget = (r: SavedReel): boolean => {
+          if (Boolean(r.is_staging_test) !== isStaging) return false;
+          if (targetCreator) {
+            const creator = memoryStore.creators.get(r.creator_id);
+            return String(creator?.username || '').toLowerCase() === targetCreator;
+          }
+          return true;
+        };
 
-      let candidates = Array.from(memoryStore.reels.values()).filter(
-        (r) =>
-          r.watch_status === 'watch_later' &&
-          r.instagram_sender_id === trimmedSender &&
-          (r.next_reminder_at || r.awaiting_reminder_choice_until) &&
-          matchesTarget(r),
-      );
-      if (allowUnattributedFallback && candidates.length === 0) {
-        candidates = Array.from(memoryStore.reels.values()).filter(
+        let candidates = Array.from(memoryStore.reels.values()).filter(
           (r) =>
             r.watch_status === 'watch_later' &&
-            !r.instagram_sender_id &&
+            r.instagram_sender_id === trimmedSender &&
             (r.next_reminder_at || r.awaiting_reminder_choice_until) &&
             matchesTarget(r),
         );
+        if (allowUnattributedFallback && candidates.length === 0) {
+          candidates = Array.from(memoryStore.reels.values()).filter(
+            (r) =>
+              r.watch_status === 'watch_later' &&
+              !r.instagram_sender_id &&
+              (r.next_reminder_at || r.awaiting_reminder_choice_until) &&
+              matchesTarget(r),
+          );
+        }
+        if (candidates.length === 0) return null;
+
+        const ordered = sortWatchLaterReelsMostRecentFirst(
+          candidates.map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) })),
+        );
+        const target = ordered[0];
+        const now = new Date().toISOString();
+        const stored = memoryStore.reels.get(target.id);
+        if (!stored || stored.watch_status !== 'watch_later') {
+          return null;
+        }
+        if (
+          stored.next_reminder_at !== target.next_reminder_at ||
+          stored.awaiting_reminder_choice_until !== target.awaiting_reminder_choice_until
+        ) {
+          if (!stored.next_reminder_at && !stored.awaiting_reminder_choice_until) {
+            return null;
+          }
+        }
+        stored.next_reminder_at = null;
+        stored.awaiting_reminder_choice_until = null;
+        stored.reminder_delivery_status = 'idle';
+        stored.updated_at = now;
+        return { updatedReel: { ...stored, creator: memoryStore.creators.get(stored.creator_id) } };
+      }
+
+      const supabase = getSupabase();
+      let creatorIds: string[] | null = null;
+      if (targetCreator) {
+        const { data: creators, error: cErr } = await supabase
+          .from('creators')
+          .select('id, username')
+          .ilike('username', targetCreator.replace(/[\\_%]/g, '\\$&'));
+        if (cErr) throw new Error(`Failed to resolve creator: ${cErr.message}`);
+        creatorIds = (creators || [])
+          .filter((c: any) => String(c.username || '').toLowerCase() === targetCreator)
+          .map((c: any) => c.id);
+        if (creatorIds.length === 0) return null;
+      }
+
+      const fetchReminderCandidates = async (
+        senderFilter: 'exact' | 'unattributed',
+      ): Promise<SavedReel[]> => {
+        let query = supabase
+          .from('saved_reels')
+          .select('*, creator:creators(*)')
+          .eq('watch_status', 'watch_later')
+          .eq('is_staging_test', isStaging)
+          .or('next_reminder_at.not.is.null,awaiting_reminder_choice_until.not.is.null');
+
+        if (senderFilter === 'exact') {
+          query = query.eq('instagram_sender_id', trimmedSender);
+        } else {
+          query = query.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
+        }
+
+        if (creatorIds) {
+          query = query.in('creator_id', creatorIds);
+        }
+
+        const { data, error } = await query
+          .order('updated_at', { ascending: false })
+          .order('last_reminded_at', { ascending: false, nullsFirst: false })
+          .order('created_at', { ascending: false })
+          .limit(10);
+
+        if (error) {
+          throw new Error(`Failed to fetch reminder to cancel: ${error.message}`);
+        }
+        return (data || []) as SavedReel[];
+      };
+
+      let candidates = trimmedSender ? await fetchReminderCandidates('exact') : [];
+      if (allowUnattributedFallback && candidates.length === 0) {
+        candidates = await fetchReminderCandidates('unattributed');
       }
       if (candidates.length === 0) return null;
 
-      const ordered = sortWatchLaterReelsMostRecentFirst(
-        candidates.map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) })),
-      );
-      const target = ordered[0];
+      const target = sortWatchLaterReelsMostRecentFirst(candidates as SavedReel[])[0];
       const now = new Date().toISOString();
-      const stored = memoryStore.reels.get(target.id);
-      if (!stored || stored.watch_status !== 'watch_later') {
-        return null;
-      }
-      if (
-        stored.next_reminder_at !== target.next_reminder_at ||
-        stored.awaiting_reminder_choice_until !== target.awaiting_reminder_choice_until
-      ) {
-        if (!stored.next_reminder_at && !stored.awaiting_reminder_choice_until) {
-          return null;
-        }
-      }
-      stored.next_reminder_at = null;
-      stored.awaiting_reminder_choice_until = null;
-      stored.reminder_delivery_status = 'idle';
-      stored.updated_at = now;
-      return { updatedReel: { ...stored, creator: memoryStore.creators.get(stored.creator_id) } };
-    }
 
-    const supabase = getSupabase();
-    let creatorIds: string[] | null = null;
-    if (targetCreator) {
-      const { data: creators, error: cErr } = await supabase
-        .from('creators')
-        .select('id, username')
-        .ilike('username', targetCreator.replace(/[\\_%]/g, '\\$&'));
-      if (cErr) throw new Error(`Failed to resolve creator: ${cErr.message}`);
-      creatorIds = (creators || [])
-        .filter((c: any) => String(c.username || '').toLowerCase() === targetCreator)
-        .map((c: any) => c.id);
-      if (creatorIds.length === 0) return null;
-    }
-
-    const fetchReminderCandidates = async (
-      senderFilter: 'exact' | 'unattributed',
-    ): Promise<SavedReel[]> => {
-      let query = supabase
+      let upQuery = supabase
         .from('saved_reels')
-        .select('*, creator:creators(*)')
-        .eq('watch_status', 'watch_later')
-        .or('next_reminder_at.not.is.null,awaiting_reminder_choice_until.not.is.null');
-
-      if (senderFilter === 'exact') {
-        query = query.eq('instagram_sender_id', trimmedSender);
-      } else {
-        query = query.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
-      }
-
-      if (creatorIds) {
-        query = query.in('creator_id', creatorIds);
-      }
-
-      const { data, error } = await query
-        .order('updated_at', { ascending: false })
-        .order('last_reminded_at', { ascending: false, nullsFirst: false })
-        .order('created_at', { ascending: false })
-        .limit(10);
-
-      if (error) {
-        throw new Error(`Failed to fetch reminder to cancel: ${error.message}`);
-      }
-      return (data || []) as SavedReel[];
-    };
-
-    let candidates = trimmedSender ? await fetchReminderCandidates('exact') : [];
-    if (allowUnattributedFallback && candidates.length === 0) {
-      candidates = await fetchReminderCandidates('unattributed');
-    }
-    if (candidates.length === 0) return null;
-
-    const target = sortWatchLaterReelsMostRecentFirst(candidates as SavedReel[])[0];
-    const now = new Date().toISOString();
-
-    let upQuery = supabase
-      .from('saved_reels')
-      .update({
-        next_reminder_at: null,
-        awaiting_reminder_choice_until: null,
-        reminder_delivery_status: 'idle',
-        updated_at: now,
-      })
-      .eq('id', target.id)
-      .eq('watch_status', 'watch_later');
-
-    if (target.instagram_sender_id) {
-      upQuery = upQuery.eq('instagram_sender_id', target.instagram_sender_id);
-    } else if (allowUnattributedFallback) {
-      upQuery = upQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
-    }
-
-    if (target.next_reminder_at !== null && target.next_reminder_at !== undefined) {
-      upQuery = upQuery.eq('next_reminder_at', target.next_reminder_at);
-    } else {
-      upQuery = upQuery.is('next_reminder_at', null);
-    }
-
-    if (
-      target.awaiting_reminder_choice_until !== null &&
-      target.awaiting_reminder_choice_until !== undefined
-    ) {
-      upQuery = upQuery.eq('awaiting_reminder_choice_until', target.awaiting_reminder_choice_until);
-    } else {
-      upQuery = upQuery.is('awaiting_reminder_choice_until', null);
-    }
-
-    const { data: updated, error: upErr } = await upQuery
-      .select('*, creator:creators(*)')
-      .maybeSingle();
-
-    if (upErr) {
-      throw new Error(`Failed to cancel reminder: ${upErr.message}`);
-    }
-    if (!updated) {
-      // Re-read target item to distinguish whether reminder became inactive or schedule changed concurrently
-      let freshQuery = supabase
-        .from('saved_reels')
-        .select('*, creator:creators(*)')
-        .eq('id', target.id);
+        .update({
+          next_reminder_at: null,
+          awaiting_reminder_choice_until: null,
+          reminder_delivery_status: 'idle',
+          updated_at: now,
+        })
+        .eq('id', target.id)
+        .eq('watch_status', 'watch_later');
 
       if (target.instagram_sender_id) {
-        freshQuery = freshQuery.eq('instagram_sender_id', target.instagram_sender_id);
+        upQuery = upQuery.eq('instagram_sender_id', target.instagram_sender_id);
       } else if (allowUnattributedFallback) {
-        freshQuery = freshQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
+        upQuery = upQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
       }
 
-      const { data: fresh, error: freshErr } = await freshQuery.maybeSingle();
-      if (freshErr) {
-        throw new Error(
-          `Failed to check reminder state on cancellation retry: ${freshErr.message}`,
-        );
+      if (target.next_reminder_at !== null && target.next_reminder_at !== undefined) {
+        upQuery = upQuery.eq('next_reminder_at', target.next_reminder_at);
+      } else {
+        upQuery = upQuery.is('next_reminder_at', null);
       }
+
       if (
-        fresh &&
-        fresh.watch_status === 'watch_later' &&
-        (fresh.next_reminder_at || fresh.awaiting_reminder_choice_until)
+        target.awaiting_reminder_choice_until !== null &&
+        target.awaiting_reminder_choice_until !== undefined
       ) {
-        let retryUpQuery = supabase
+        upQuery = upQuery.eq(
+          'awaiting_reminder_choice_until',
+          target.awaiting_reminder_choice_until,
+        );
+      } else {
+        upQuery = upQuery.is('awaiting_reminder_choice_until', null);
+      }
+
+      const { data: updated, error: upErr } = await upQuery
+        .select('*, creator:creators(*)')
+        .maybeSingle();
+
+      if (upErr) {
+        throw new Error(`Failed to cancel reminder: ${upErr.message}`);
+      }
+      if (!updated) {
+        // Re-read target item to distinguish whether reminder became inactive or schedule changed concurrently
+        let freshQuery = supabase
           .from('saved_reels')
-          .update({
-            next_reminder_at: null,
-            awaiting_reminder_choice_until: null,
-            reminder_delivery_status: 'idle',
-            updated_at: now,
-          })
-          .eq('id', target.id)
-          .eq('watch_status', 'watch_later');
+          .select('*, creator:creators(*)')
+          .eq('id', target.id);
 
         if (target.instagram_sender_id) {
-          retryUpQuery = retryUpQuery.eq('instagram_sender_id', target.instagram_sender_id);
+          freshQuery = freshQuery.eq('instagram_sender_id', target.instagram_sender_id);
         } else if (allowUnattributedFallback) {
-          retryUpQuery = retryUpQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
+          freshQuery = freshQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
         }
 
-        const { data: retriedUpdated, error: retryErr } = await retryUpQuery
-          .select('*, creator:creators(*)')
-          .maybeSingle();
-
-        if (retryErr) {
-          throw new Error(`Failed to cancel reminder on retry: ${retryErr.message}`);
+        const { data: fresh, error: freshErr } = await freshQuery.maybeSingle();
+        if (freshErr) {
+          throw new Error(
+            `Failed to check reminder state on cancellation retry: ${freshErr.message}`,
+          );
         }
-        if (retriedUpdated) return { updatedReel: retriedUpdated as SavedReel };
+        if (
+          fresh &&
+          fresh.watch_status === 'watch_later' &&
+          (fresh.next_reminder_at || fresh.awaiting_reminder_choice_until)
+        ) {
+          let retryUpQuery = supabase
+            .from('saved_reels')
+            .update({
+              next_reminder_at: null,
+              awaiting_reminder_choice_until: null,
+              reminder_delivery_status: 'idle',
+              updated_at: now,
+            })
+            .eq('id', target.id)
+            .eq('watch_status', 'watch_later');
+
+          if (target.instagram_sender_id) {
+            retryUpQuery = retryUpQuery.eq('instagram_sender_id', target.instagram_sender_id);
+          } else if (allowUnattributedFallback) {
+            retryUpQuery = retryUpQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
+          }
+
+          const { data: retriedUpdated, error: retryErr } = await retryUpQuery
+            .select('*, creator:creators(*)')
+            .maybeSingle();
+
+          if (retryErr) {
+            throw new Error(`Failed to cancel reminder on retry: ${retryErr.message}`);
+          }
+          if (retriedUpdated) return { updatedReel: retriedUpdated as SavedReel };
+        }
+        return null;
       }
-      return null;
+      return { updatedReel: updated as SavedReel };
+    })();
+
+    const notifySender = result?.updatedReel.instagram_sender_id || trimmedSender;
+    if (result && notifySender) {
+      await notifyReminderScheduleChanged({
+        senderId: notifySender,
+        reason: 'cancel_reminder',
+        reelId: result.updatedReel.id,
+        nextReminderAt: null,
+      });
     }
-    return { updatedReel: updated as SavedReel };
+    return result;
   }
 
   /**
@@ -4000,7 +4366,122 @@ export class Repository {
     const allowUnattributedFallback = Boolean(options?.includeUnattributedFallback);
     if ((!trimmedSender && !allowUnattributedFallback) || !handle) return { clearedReels: [] };
 
-    if (!isSupabaseConfigured()) {
+    const res = await (async (): Promise<{ clearedReels: SavedReel[] }> => {
+      if (!isSupabaseConfigured()) {
+        let state = options?.pinnedState;
+        if (
+          !state ||
+          (state.toDeleteIds.length === 0 &&
+            state.toRevertIds.length === 0 &&
+            state.deletedIds.length === 0 &&
+            state.revertedIds.length === 0)
+        ) {
+          let candidates = Array.from(memoryStore.reels.values()).filter((r) => {
+            if (r.watch_status !== 'watch_later') return false;
+            if (r.instagram_sender_id !== trimmedSender) return false;
+            const creator = memoryStore.creators.get(r.creator_id);
+            return String(creator?.username || '').toLowerCase() === handle;
+          });
+          if (allowUnattributedFallback && candidates.length === 0) {
+            candidates = Array.from(memoryStore.reels.values()).filter((r) => {
+              if (r.watch_status !== 'watch_later') return false;
+              if (r.instagram_sender_id) return false;
+              const creator = memoryStore.creators.get(r.creator_id);
+              return String(creator?.username || '').toLowerCase() === handle;
+            });
+          }
+          const initial = {
+            toDeleteIds: candidates
+              .filter((r) => r.is_saved_on_instagram === false)
+              .map((r) => r.id),
+            toRevertIds: candidates
+              .filter((r) => r.is_saved_on_instagram !== false)
+              .map((r) => r.id),
+            reels: candidates.map((r) => ({
+              ...r,
+              creator: memoryStore.creators.get(r.creator_id),
+            })),
+            deletedIds: [],
+            revertedIds: [],
+            targetUpdatedAts: Object.fromEntries(
+              candidates.map((r) => [r.id, r.updated_at || r.created_at || '']),
+            ),
+          };
+          if (state) {
+            Object.assign(state, initial);
+          } else {
+            state = initial;
+          }
+        }
+
+        const now = new Date().toISOString();
+        for (const id of state.toDeleteIds) {
+          if (!state.deletedIds.includes(id)) {
+            const reel = memoryStore.reels.get(id);
+            const expectedUpdatedAt = state.targetUpdatedAts?.[id];
+            const matchesSender =
+              reel &&
+              (reel.instagram_sender_id === trimmedSender ||
+                (allowUnattributedFallback && !reel.instagram_sender_id));
+            if (!reel || !matchesSender || reel.watch_status !== 'watch_later') {
+              continue;
+            }
+
+            if (reel.is_saved_on_instagram !== false) {
+              // Row was promoted to IG saved; move to revert instead of deleting
+              if (!state.toRevertIds.includes(id)) {
+                state.toRevertIds.push(id);
+              }
+              if (state.targetUpdatedAts) {
+                state.targetUpdatedAts[id] = reel.updated_at || reel.created_at || '';
+              }
+            } else if (
+              !expectedUpdatedAt ||
+              (reel.updated_at || reel.created_at || '') === expectedUpdatedAt
+            ) {
+              memoryStore.reels.delete(id);
+              Repository.invalidateCreatorsCache();
+              state.deletedIds.push(id);
+              options?.onPartialProgress?.(true);
+            }
+          }
+        }
+
+        for (const id of state.toRevertIds) {
+          if (!state.revertedIds.includes(id)) {
+            const reel = memoryStore.reels.get(id);
+            const expectedUpdatedAt = state.targetUpdatedAts?.[id];
+            const matchesSender =
+              reel &&
+              (reel.instagram_sender_id === trimmedSender ||
+                (allowUnattributedFallback && !reel.instagram_sender_id));
+            if (
+              reel &&
+              matchesSender &&
+              reel.watch_status === 'watch_later' &&
+              (!expectedUpdatedAt ||
+                (reel.updated_at || reel.created_at || '') === expectedUpdatedAt)
+            ) {
+              reel.watch_status = 'unwatched';
+              reel.next_reminder_at = null;
+              reel.reminder_interval_seconds = null;
+              reel.awaiting_reminder_choice_until = null;
+              reel.updated_at = now;
+              state.revertedIds.push(id);
+              options?.onPartialProgress?.(true);
+            }
+          }
+        }
+
+        const deletedSet = new Set(state.deletedIds);
+        const revertedSet = new Set(state.revertedIds);
+        const clearedReels: SavedReel[] = state.reels.filter(
+          (r) => deletedSet.has(r.id) || revertedSet.has(r.id),
+        );
+        return { clearedReels };
+      }
+
+      const supabase = getSupabase();
       let state = options?.pinnedState;
       if (
         !state ||
@@ -4009,28 +4490,72 @@ export class Repository {
           state.deletedIds.length === 0 &&
           state.revertedIds.length === 0)
       ) {
-        let candidates = Array.from(memoryStore.reels.values()).filter((r) => {
-          if (r.watch_status !== 'watch_later') return false;
-          if (r.instagram_sender_id !== trimmedSender) return false;
-          const creator = memoryStore.creators.get(r.creator_id);
-          return String(creator?.username || '').toLowerCase() === handle;
-        });
-        if (allowUnattributedFallback && candidates.length === 0) {
-          candidates = Array.from(memoryStore.reels.values()).filter((r) => {
-            if (r.watch_status !== 'watch_later') return false;
-            if (r.instagram_sender_id) return false;
-            const creator = memoryStore.creators.get(r.creator_id);
-            return String(creator?.username || '').toLowerCase() === handle;
-          });
+        const { data: creators, error: cErr } = await supabase
+          .from('creators')
+          .select('id, username')
+          .ilike('username', handle.replace(/[\\_%]/g, '\\$&'));
+        if (cErr) {
+          throw new Error(`Failed to resolve creator for clear: ${cErr.message}`);
         }
+        const creatorIds = (creators || [])
+          .filter((c: any) => String(c.username || '').toLowerCase() === handle)
+          .map((c: any) => c.id)
+          .filter(Boolean);
+        if (creatorIds.length === 0) return { clearedReels: [] };
+
+        const fetchReelsForSender = async (
+          senderFilter: 'exact' | 'unattributed',
+        ): Promise<any[]> => {
+          const PAGE_SIZE = 1000;
+          let lastSeenId: string | null = null;
+          const res: any[] = [];
+          while (true) {
+            let pageQuery = supabase
+              .from('saved_reels')
+              .select('*, creator:creators(*)')
+              .eq('watch_status', 'watch_later')
+              .in('creator_id', creatorIds)
+              .order('id', { ascending: true })
+              .limit(PAGE_SIZE);
+
+            if (senderFilter === 'exact') {
+              pageQuery = pageQuery.eq('instagram_sender_id', trimmedSender);
+            } else {
+              pageQuery = pageQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
+            }
+
+            if (lastSeenId) {
+              pageQuery = pageQuery.gt('id', lastSeenId);
+            }
+            const { data: page, error: rErr } = await pageQuery;
+            if (rErr) {
+              throw new Error(`Failed to fetch watch-later reels for creator: ${rErr.message}`);
+            }
+            if (!page || page.length === 0) break;
+            res.push(...page);
+            if (page.length < PAGE_SIZE) break;
+            lastSeenId = page[page.length - 1].id;
+          }
+          return res;
+        };
+
+        let ownerScope: 'exact' | 'unattributed' = 'exact';
+        let reels = trimmedSender ? await fetchReelsForSender('exact') : [];
+        if (allowUnattributedFallback && reels.length === 0) {
+          reels = await fetchReelsForSender('unattributed');
+          ownerScope = 'unattributed';
+        }
+        if (reels.length === 0) return { clearedReels: [] };
+
         const initial = {
-          toDeleteIds: candidates.filter((r) => r.is_saved_on_instagram === false).map((r) => r.id),
-          toRevertIds: candidates.filter((r) => r.is_saved_on_instagram !== false).map((r) => r.id),
-          reels: candidates.map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) })),
+          ownerScope,
+          toDeleteIds: reels.filter((r) => r.is_saved_on_instagram === false).map((r) => r.id),
+          toRevertIds: reels.filter((r) => r.is_saved_on_instagram !== false).map((r) => r.id),
+          reels: reels as SavedReel[],
           deletedIds: [],
           revertedIds: [],
           targetUpdatedAts: Object.fromEntries(
-            candidates.map((r) => [r.id, r.updated_at || r.created_at || '']),
+            reels.map((r: any) => [r.id, r.updated_at || r.created_at || '']),
           ),
         };
         if (state) {
@@ -4041,322 +4566,183 @@ export class Repository {
       }
 
       const now = new Date().toISOString();
-      for (const id of state.toDeleteIds) {
-        if (!state.deletedIds.includes(id)) {
-          const reel = memoryStore.reels.get(id);
-          const expectedUpdatedAt = state.targetUpdatedAts?.[id];
-          const matchesSender =
-            reel &&
-            (reel.instagram_sender_id === trimmedSender ||
-              (allowUnattributedFallback && !reel.instagram_sender_id));
-          if (!reel || !matchesSender || reel.watch_status !== 'watch_later') {
-            continue;
-          }
-
-          if (reel.is_saved_on_instagram !== false) {
-            // Row was promoted to IG saved; move to revert instead of deleting
-            if (!state.toRevertIds.includes(id)) {
-              state.toRevertIds.push(id);
-            }
-            if (state.targetUpdatedAts) {
-              state.targetUpdatedAts[id] = reel.updated_at || reel.created_at || '';
-            }
-          } else if (
-            !expectedUpdatedAt ||
-            (reel.updated_at || reel.created_at || '') === expectedUpdatedAt
-          ) {
-            memoryStore.reels.delete(id);
-            Repository.invalidateCreatorsCache();
-            state.deletedIds.push(id);
-            options?.onPartialProgress?.(true);
-          }
+      const applyOwnerFilter = (query: any) => {
+        if (state.ownerScope === 'exact' && trimmedSender) {
+          return query.eq('instagram_sender_id', trimmedSender);
         }
-      }
+        return query.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
+      };
 
-      for (const id of state.toRevertIds) {
-        if (!state.revertedIds.includes(id)) {
-          const reel = memoryStore.reels.get(id);
-          const expectedUpdatedAt = state.targetUpdatedAts?.[id];
-          const matchesSender =
-            reel &&
-            (reel.instagram_sender_id === trimmedSender ||
-              (allowUnattributedFallback && !reel.instagram_sender_id));
-          if (
-            reel &&
-            matchesSender &&
-            reel.watch_status === 'watch_later' &&
-            (!expectedUpdatedAt || (reel.updated_at || reel.created_at || '') === expectedUpdatedAt)
-          ) {
-            reel.watch_status = 'unwatched';
-            reel.next_reminder_at = null;
-            reel.reminder_interval_seconds = null;
-            reel.awaiting_reminder_choice_until = null;
-            reel.updated_at = now;
-            state.revertedIds.push(id);
-            options?.onPartialProgress?.(true);
-          }
-        }
-      }
-
-      const deletedSet = new Set(state.deletedIds);
-      const revertedSet = new Set(state.revertedIds);
-      const clearedReels: SavedReel[] = state.reels.filter(
-        (r) => deletedSet.has(r.id) || revertedSet.has(r.id),
-      );
-      return { clearedReels };
-    }
-
-    const supabase = getSupabase();
-    let state = options?.pinnedState;
-    if (
-      !state ||
-      (state.toDeleteIds.length === 0 &&
-        state.toRevertIds.length === 0 &&
-        state.deletedIds.length === 0 &&
-        state.revertedIds.length === 0)
-    ) {
-      const { data: creators, error: cErr } = await supabase
-        .from('creators')
-        .select('id, username')
-        .ilike('username', handle.replace(/[\\_%]/g, '\\$&'));
-      if (cErr) {
-        throw new Error(`Failed to resolve creator for clear: ${cErr.message}`);
-      }
-      const creatorIds = (creators || [])
-        .filter((c: any) => String(c.username || '').toLowerCase() === handle)
-        .map((c: any) => c.id)
-        .filter(Boolean);
-      if (creatorIds.length === 0) return { clearedReels: [] };
-
-      const fetchReelsForSender = async (
-        senderFilter: 'exact' | 'unattributed',
-      ): Promise<any[]> => {
-        const PAGE_SIZE = 1000;
-        let lastSeenId: string | null = null;
-        const res: any[] = [];
-        while (true) {
-          let pageQuery = supabase
+      const remainingDeleteIds = state.toDeleteIds.filter((id) => !state!.deletedIds.includes(id));
+      if (remainingDeleteIds.length > 0) {
+        const BATCH_SIZE = 100;
+        for (let i = 0; i < remainingDeleteIds.length; i += BATCH_SIZE) {
+          const batch = remainingDeleteIds.slice(i, i + BATCH_SIZE);
+          let fetchQuery = supabase
             .from('saved_reels')
-            .select('*, creator:creators(*)')
-            .eq('watch_status', 'watch_later')
-            .in('creator_id', creatorIds)
-            .order('id', { ascending: true })
-            .limit(PAGE_SIZE);
-
-          if (senderFilter === 'exact') {
-            pageQuery = pageQuery.eq('instagram_sender_id', trimmedSender);
-          } else {
-            pageQuery = pageQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
+            .select('id, updated_at, is_saved_on_instagram, watch_status, instagram_sender_id')
+            .in('id', batch);
+          fetchQuery = applyOwnerFilter(fetchQuery);
+          const { data: currentRows, error: fetchErr } = await fetchQuery;
+          if (fetchErr) {
+            throw new Error(`Failed to verify reel status before clear: ${fetchErr.message}`);
           }
 
-          if (lastSeenId) {
-            pageQuery = pageQuery.gt('id', lastSeenId);
-          }
-          const { data: page, error: rErr } = await pageQuery;
-          if (rErr) {
-            throw new Error(`Failed to fetch watch-later reels for creator: ${rErr.message}`);
-          }
-          if (!page || page.length === 0) break;
-          res.push(...page);
-          if (page.length < PAGE_SIZE) break;
-          lastSeenId = page[page.length - 1].id;
-        }
-        return res;
-      };
-
-      let ownerScope: 'exact' | 'unattributed' = 'exact';
-      let reels = trimmedSender ? await fetchReelsForSender('exact') : [];
-      if (allowUnattributedFallback && reels.length === 0) {
-        reels = await fetchReelsForSender('unattributed');
-        ownerScope = 'unattributed';
-      }
-      if (reels.length === 0) return { clearedReels: [] };
-
-      const initial = {
-        ownerScope,
-        toDeleteIds: reels.filter((r) => r.is_saved_on_instagram === false).map((r) => r.id),
-        toRevertIds: reels.filter((r) => r.is_saved_on_instagram !== false).map((r) => r.id),
-        reels: reels as SavedReel[],
-        deletedIds: [],
-        revertedIds: [],
-        targetUpdatedAts: Object.fromEntries(
-          reels.map((r: any) => [r.id, r.updated_at || r.created_at || '']),
-        ),
-      };
-      if (state) {
-        Object.assign(state, initial);
-      } else {
-        state = initial;
-      }
-    }
-
-    const now = new Date().toISOString();
-    const applyOwnerFilter = (query: any) => {
-      if (state.ownerScope === 'exact' && trimmedSender) {
-        return query.eq('instagram_sender_id', trimmedSender);
-      }
-      return query.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
-    };
-
-    const remainingDeleteIds = state.toDeleteIds.filter((id) => !state!.deletedIds.includes(id));
-    if (remainingDeleteIds.length > 0) {
-      const BATCH_SIZE = 100;
-      for (let i = 0; i < remainingDeleteIds.length; i += BATCH_SIZE) {
-        const batch = remainingDeleteIds.slice(i, i + BATCH_SIZE);
-        let fetchQuery = supabase
-          .from('saved_reels')
-          .select('id, updated_at, is_saved_on_instagram, watch_status, instagram_sender_id')
-          .in('id', batch);
-        fetchQuery = applyOwnerFilter(fetchQuery);
-        const { data: currentRows, error: fetchErr } = await fetchQuery;
-        if (fetchErr) {
-          throw new Error(`Failed to verify reel status before clear: ${fetchErr.message}`);
-        }
-
-        const validDeleteIds: string[] = [];
-        for (const row of (currentRows || []) as any[]) {
-          if (row.watch_status !== 'watch_later') continue;
-          if (row.is_saved_on_instagram !== false) {
-            // Promoted to IG saved: refresh target timestamp and route to revert
-            if (!state.toRevertIds.includes(row.id)) {
-              state.toRevertIds.push(row.id);
+          const validDeleteIds: string[] = [];
+          for (const row of (currentRows || []) as any[]) {
+            if (row.watch_status !== 'watch_later') continue;
+            if (row.is_saved_on_instagram !== false) {
+              // Promoted to IG saved: refresh target timestamp and route to revert
+              if (!state.toRevertIds.includes(row.id)) {
+                state.toRevertIds.push(row.id);
+              }
+              if (state.targetUpdatedAts) {
+                state.targetUpdatedAts[row.id] = row.updated_at || '';
+              }
+              continue;
             }
-            if (state.targetUpdatedAts) {
-              state.targetUpdatedAts[row.id] = row.updated_at || '';
-            }
-            continue;
-          }
-          const expectedVersion = state.targetUpdatedAts?.[row.id] || '';
-          if (!expectedVersion || row.updated_at === expectedVersion) {
-            validDeleteIds.push(row.id);
-          }
-        }
-
-        if (validDeleteIds.length > 0) {
-          const deleteGroups = new Map<string, string[]>();
-          for (const id of validDeleteIds) {
-            const version = state.targetUpdatedAts?.[id] || '';
-            if (!deleteGroups.has(version)) deleteGroups.set(version, []);
-            deleteGroups.get(version)!.push(id);
-          }
-
-          for (const [version, groupIds] of deleteGroups.entries()) {
-            let delQuery = supabase
-              .from('saved_reels')
-              .delete()
-              .in('id', groupIds)
-              .eq('is_saved_on_instagram', false)
-              .eq('watch_status', 'watch_later');
-            if (version) {
-              delQuery = delQuery.eq('updated_at', version);
-            }
-            delQuery = applyOwnerFilter(delQuery);
-            const { data: deleted, error: delErr } = await delQuery.select('id');
-            if (delErr) {
-              throw new Error(`Failed to delete bot-added reels: ${delErr.message}`);
-            }
-            const confirmedDeletedIds = (deleted || []).map((d: any) => d.id);
-            state.deletedIds.push(...confirmedDeletedIds);
-            if (confirmedDeletedIds.length > 0) {
-              Repository.invalidateCreatorsCache();
-              options?.onPartialProgress?.(true);
+            const expectedVersion = state.targetUpdatedAts?.[row.id] || '';
+            if (!expectedVersion || row.updated_at === expectedVersion) {
+              validDeleteIds.push(row.id);
             }
           }
 
-          // Handle concurrent promotions between prefetch and delete
-          const deletedSet = new Set(state.deletedIds);
-          const unconfirmedIds = validDeleteIds.filter((id) => !deletedSet.has(id));
-          if (unconfirmedIds.length > 0) {
-            let recheckQuery = supabase
-              .from('saved_reels')
-              .select('id, updated_at, is_saved_on_instagram, watch_status')
-              .in('id', unconfirmedIds);
-            recheckQuery = applyOwnerFilter(recheckQuery);
-            const { data: rechecked, error: recheckErr } = await recheckQuery;
-            if (recheckErr) {
-              throw new Error(`Failed to recheck unconfirmed delete reels: ${recheckErr.message}`);
+          if (validDeleteIds.length > 0) {
+            const deleteGroups = new Map<string, string[]>();
+            for (const id of validDeleteIds) {
+              const version = state.targetUpdatedAts?.[id] || '';
+              if (!deleteGroups.has(version)) deleteGroups.set(version, []);
+              deleteGroups.get(version)!.push(id);
             }
-            for (const row of (rechecked || []) as any[]) {
-              if (row.watch_status === 'watch_later' && row.is_saved_on_instagram !== false) {
-                if (!state.toRevertIds.includes(row.id)) {
-                  state.toRevertIds.push(row.id);
-                }
-                if (state.targetUpdatedAts) {
-                  state.targetUpdatedAts[row.id] = row.updated_at || '';
+
+            for (const [version, groupIds] of deleteGroups.entries()) {
+              let delQuery = supabase
+                .from('saved_reels')
+                .delete()
+                .in('id', groupIds)
+                .eq('is_saved_on_instagram', false)
+                .eq('watch_status', 'watch_later');
+              if (version) {
+                delQuery = delQuery.eq('updated_at', version);
+              }
+              delQuery = applyOwnerFilter(delQuery);
+              const { data: deleted, error: delErr } = await delQuery.select('id');
+              if (delErr) {
+                throw new Error(`Failed to delete bot-added reels: ${delErr.message}`);
+              }
+              const confirmedDeletedIds = (deleted || []).map((d: any) => d.id);
+              state.deletedIds.push(...confirmedDeletedIds);
+              if (confirmedDeletedIds.length > 0) {
+                Repository.invalidateCreatorsCache();
+                options?.onPartialProgress?.(true);
+              }
+            }
+
+            // Handle concurrent promotions between prefetch and delete
+            const deletedSet = new Set(state.deletedIds);
+            const unconfirmedIds = validDeleteIds.filter((id) => !deletedSet.has(id));
+            if (unconfirmedIds.length > 0) {
+              let recheckQuery = supabase
+                .from('saved_reels')
+                .select('id, updated_at, is_saved_on_instagram, watch_status')
+                .in('id', unconfirmedIds);
+              recheckQuery = applyOwnerFilter(recheckQuery);
+              const { data: rechecked, error: recheckErr } = await recheckQuery;
+              if (recheckErr) {
+                throw new Error(
+                  `Failed to recheck unconfirmed delete reels: ${recheckErr.message}`,
+                );
+              }
+              for (const row of (rechecked || []) as any[]) {
+                if (row.watch_status === 'watch_later' && row.is_saved_on_instagram !== false) {
+                  if (!state.toRevertIds.includes(row.id)) {
+                    state.toRevertIds.push(row.id);
+                  }
+                  if (state.targetUpdatedAts) {
+                    state.targetUpdatedAts[row.id] = row.updated_at || '';
+                  }
                 }
               }
             }
           }
         }
       }
-    }
 
-    const remainingRevertIds = state.toRevertIds.filter((id) => !state!.revertedIds.includes(id));
-    if (remainingRevertIds.length > 0) {
-      const BATCH_SIZE = 100;
-      for (let i = 0; i < remainingRevertIds.length; i += BATCH_SIZE) {
-        const batch = remainingRevertIds.slice(i, i + BATCH_SIZE);
-        let fetchQuery = supabase
-          .from('saved_reels')
-          .select('id, updated_at, watch_status, instagram_sender_id')
-          .in('id', batch);
-        fetchQuery = applyOwnerFilter(fetchQuery);
-        const { data: currentRows, error: fetchErr } = await fetchQuery;
-        if (fetchErr) {
-          throw new Error(`Failed to verify reel status before revert: ${fetchErr.message}`);
-        }
-
-        const validRevertIds: string[] = [];
-        for (const row of (currentRows || []) as any[]) {
-          if (row.watch_status !== 'watch_later') continue;
-          const expectedVersion = state.targetUpdatedAts?.[row.id] || '';
-          if (!expectedVersion || row.updated_at === expectedVersion) {
-            validRevertIds.push(row.id);
-          }
-        }
-
-        if (validRevertIds.length > 0) {
-          const revertGroups = new Map<string, string[]>();
-          for (const id of validRevertIds) {
-            const version = state.targetUpdatedAts?.[id] || '';
-            if (!revertGroups.has(version)) revertGroups.set(version, []);
-            revertGroups.get(version)!.push(id);
+      const remainingRevertIds = state.toRevertIds.filter((id) => !state!.revertedIds.includes(id));
+      if (remainingRevertIds.length > 0) {
+        const BATCH_SIZE = 100;
+        for (let i = 0; i < remainingRevertIds.length; i += BATCH_SIZE) {
+          const batch = remainingRevertIds.slice(i, i + BATCH_SIZE);
+          let fetchQuery = supabase
+            .from('saved_reels')
+            .select('id, updated_at, watch_status, instagram_sender_id')
+            .in('id', batch);
+          fetchQuery = applyOwnerFilter(fetchQuery);
+          const { data: currentRows, error: fetchErr } = await fetchQuery;
+          if (fetchErr) {
+            throw new Error(`Failed to verify reel status before revert: ${fetchErr.message}`);
           }
 
-          for (const [version, groupIds] of revertGroups.entries()) {
-            let revQuery = supabase
-              .from('saved_reels')
-              .update({
-                watch_status: 'unwatched',
-                next_reminder_at: null,
-                reminder_interval_seconds: null,
-                awaiting_reminder_choice_until: null,
-                updated_at: now,
-              })
-              .in('id', groupIds)
-              .eq('watch_status', 'watch_later');
-            if (version) {
-              revQuery = revQuery.eq('updated_at', version);
+          const validRevertIds: string[] = [];
+          for (const row of (currentRows || []) as any[]) {
+            if (row.watch_status !== 'watch_later') continue;
+            const expectedVersion = state.targetUpdatedAts?.[row.id] || '';
+            if (!expectedVersion || row.updated_at === expectedVersion) {
+              validRevertIds.push(row.id);
             }
-            revQuery = applyOwnerFilter(revQuery);
-            const { data: reverted, error: revErr } = await revQuery.select('id');
-            if (revErr) {
-              throw new Error(`Failed to revert saved reels to unwatched: ${revErr.message}`);
+          }
+
+          if (validRevertIds.length > 0) {
+            const revertGroups = new Map<string, string[]>();
+            for (const id of validRevertIds) {
+              const version = state.targetUpdatedAts?.[id] || '';
+              if (!revertGroups.has(version)) revertGroups.set(version, []);
+              revertGroups.get(version)!.push(id);
             }
-            const confirmedRevertedIds = (reverted || []).map((r: any) => r.id);
-            state.revertedIds.push(...confirmedRevertedIds);
-            if (confirmedRevertedIds.length > 0) {
-              options?.onPartialProgress?.(true);
+
+            for (const [version, groupIds] of revertGroups.entries()) {
+              let revQuery = supabase
+                .from('saved_reels')
+                .update({
+                  watch_status: 'unwatched',
+                  next_reminder_at: null,
+                  reminder_interval_seconds: null,
+                  awaiting_reminder_choice_until: null,
+                  updated_at: now,
+                })
+                .in('id', groupIds)
+                .eq('watch_status', 'watch_later');
+              if (version) {
+                revQuery = revQuery.eq('updated_at', version);
+              }
+              revQuery = applyOwnerFilter(revQuery);
+              const { data: reverted, error: revErr } = await revQuery.select('id');
+              if (revErr) {
+                throw new Error(`Failed to revert saved reels to unwatched: ${revErr.message}`);
+              }
+              const confirmedRevertedIds = (reverted || []).map((r: any) => r.id);
+              state.revertedIds.push(...confirmedRevertedIds);
+              if (confirmedRevertedIds.length > 0) {
+                options?.onPartialProgress?.(true);
+              }
             }
           }
         }
       }
-    }
 
-    const deletedSet = new Set(state.deletedIds);
-    const revertedSet = new Set(state.revertedIds);
-    const clearedReels = state.reels.filter((r) => deletedSet.has(r.id) || revertedSet.has(r.id));
-    return { clearedReels };
+      const deletedSet = new Set(state.deletedIds);
+      const revertedSet = new Set(state.revertedIds);
+      const clearedReels = state.reels.filter((r) => deletedSet.has(r.id) || revertedSet.has(r.id));
+      return { clearedReels };
+    })();
+
+    if (res.clearedReels.length > 0 && trimmedSender) {
+      await notifyReminderScheduleChanged({
+        senderId: trimmedSender,
+        reason: 'clear_watch_later_creator',
+      });
+    }
+    return res;
   }
 
   /**
@@ -4469,155 +4855,168 @@ export class Repository {
       return { updatedReels: [], totalMarkedCount: priorCompletedCount };
     }
 
-    if (!isSupabaseConfigured()) {
-      let candidates = Array.from(memoryStore.reels.values()).filter((r) => {
-        if (r.watch_status !== 'watch_later') return false;
-        if (r.instagram_sender_id !== trimmedSender) return false;
-        const creator = memoryStore.creators.get(r.creator_id);
-        return String(creator?.username || '').toLowerCase() === handle;
-      });
-      if (allowUnattributedFallback && candidates.length === 0) {
-        candidates = Array.from(memoryStore.reels.values()).filter((r) => {
+    const res = await (async (): Promise<{
+      updatedReels: SavedReel[];
+      totalMarkedCount: number;
+    }> => {
+      if (!isSupabaseConfigured()) {
+        let candidates = Array.from(memoryStore.reels.values()).filter((r) => {
           if (r.watch_status !== 'watch_later') return false;
-          if (r.instagram_sender_id) return false;
+          if (r.instagram_sender_id !== trimmedSender) return false;
           const creator = memoryStore.creators.get(r.creator_id);
           return String(creator?.username || '').toLowerCase() === handle;
         });
-      }
-      if (options?.targetReelIds) {
-        const targetSet = new Set(options.targetReelIds);
-        candidates = candidates.filter((r) => targetSet.has(r.id));
-      }
-      if (options?.completedReelIds && options.completedReelIds.length > 0) {
-        const completedSet = new Set(options.completedReelIds);
-        candidates = candidates.filter((r) => !completedSet.has(r.id));
-      }
-      const updatedReels: SavedReel[] = [];
-      const now = new Date().toISOString();
-      for (const reel of candidates) {
-        reel.watch_status = 'watched';
-        reel.next_reminder_at = null;
-        reel.awaiting_reminder_choice_until = null;
-        reel.updated_at = now;
-        updatedReels.push({ ...reel, creator: memoryStore.creators.get(reel.creator_id) });
-        if (options?.completedReelIds && !options.completedReelIds.includes(reel.id)) {
-          options.completedReelIds.push(reel.id);
+        if (allowUnattributedFallback && candidates.length === 0) {
+          candidates = Array.from(memoryStore.reels.values()).filter((r) => {
+            if (r.watch_status !== 'watch_later') return false;
+            if (r.instagram_sender_id) return false;
+            const creator = memoryStore.creators.get(r.creator_id);
+            return String(creator?.username || '').toLowerCase() === handle;
+          });
         }
-      }
-      if (updatedReels.length > 0) {
-        options?.onPartialProgress?.(true);
-      }
-      const totalMarkedCount = priorCompletedCount + updatedReels.length;
-      return { updatedReels, totalMarkedCount };
-    }
-
-    const supabase = getSupabase();
-    const { data: creators, error: cErr } = await supabase
-      .from('creators')
-      .select('id, username')
-      .ilike('username', handle.replace(/[\\_%]/g, '\\$&'));
-    if (cErr) {
-      throw new Error(`Failed to resolve creator for watch: ${cErr.message}`);
-    }
-    const creatorIds = (creators || [])
-      .filter((c: any) => String(c.username || '').toLowerCase() === handle)
-      .map((c: any) => c.id)
-      .filter(Boolean);
-    if (creatorIds.length === 0) {
-      return { updatedReels: [], totalMarkedCount: options?.completedReelIds?.length || 0 };
-    }
-
-    let reelIds = options?.targetReelIds;
-    if (!reelIds) {
-      const fetchReelsForSender = async (
-        senderFilter: 'exact' | 'unattributed',
-      ): Promise<string[]> => {
-        const PAGE_SIZE = 1000;
-        let lastSeenId: string | null = null;
-        const allReels: string[] = [];
-        while (true) {
-          let pageQuery = supabase
-            .from('saved_reels')
-            .select('id')
-            .eq('watch_status', 'watch_later')
-            .in('creator_id', creatorIds)
-            .order('id', { ascending: true })
-            .limit(PAGE_SIZE);
-
-          if (senderFilter === 'exact') {
-            pageQuery = pageQuery.eq('instagram_sender_id', trimmedSender);
-          } else {
-            pageQuery = pageQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
-          }
-
-          if (lastSeenId) {
-            pageQuery = pageQuery.gt('id', lastSeenId);
-          }
-          const { data: page, error: rErr } = await pageQuery;
-          if (rErr) {
-            throw new Error(`Failed to fetch watch-later reels for creator: ${rErr.message}`);
-          }
-          if (!page || page.length === 0) break;
-          allReels.push(...page.map((r: any) => r.id));
-          if (page.length < PAGE_SIZE) break;
-          lastSeenId = page[page.length - 1].id;
+        if (options?.targetReelIds) {
+          const targetSet = new Set(options.targetReelIds);
+          candidates = candidates.filter((r) => targetSet.has(r.id));
         }
-        return allReels;
-      };
-
-      let fetchedIds = trimmedSender ? await fetchReelsForSender('exact') : [];
-      if (allowUnattributedFallback && fetchedIds.length === 0) {
-        fetchedIds = await fetchReelsForSender('unattributed');
+        if (options?.completedReelIds && options.completedReelIds.length > 0) {
+          const completedSet = new Set(options.completedReelIds);
+          candidates = candidates.filter((r) => !completedSet.has(r.id));
+        }
+        const updatedReels: SavedReel[] = [];
+        const now = new Date().toISOString();
+        for (const reel of candidates) {
+          reel.watch_status = 'watched';
+          reel.next_reminder_at = null;
+          reel.awaiting_reminder_choice_until = null;
+          reel.updated_at = now;
+          updatedReels.push({ ...reel, creator: memoryStore.creators.get(reel.creator_id) });
+          if (options?.completedReelIds && !options.completedReelIds.includes(reel.id)) {
+            options.completedReelIds.push(reel.id);
+          }
+        }
+        if (updatedReels.length > 0) {
+          options?.onPartialProgress?.(true);
+        }
+        const totalMarkedCount = priorCompletedCount + updatedReels.length;
+        return { updatedReels, totalMarkedCount };
       }
-      if (fetchedIds.length === 0) {
+
+      const supabase = getSupabase();
+      const { data: creators, error: cErr } = await supabase
+        .from('creators')
+        .select('id, username')
+        .ilike('username', handle.replace(/[\\_%]/g, '\\$&'));
+      if (cErr) {
+        throw new Error(`Failed to resolve creator for watch: ${cErr.message}`);
+      }
+      const creatorIds = (creators || [])
+        .filter((c: any) => String(c.username || '').toLowerCase() === handle)
+        .map((c: any) => c.id)
+        .filter(Boolean);
+      if (creatorIds.length === 0) {
         return { updatedReels: [], totalMarkedCount: options?.completedReelIds?.length || 0 };
       }
-      reelIds = fetchedIds;
-    }
 
-    if (options?.completedReelIds && options.completedReelIds.length > 0) {
-      const completedSet = new Set(options.completedReelIds);
-      reelIds = reelIds.filter((id) => !completedSet.has(id));
-    }
+      let reelIds = options?.targetReelIds;
+      if (!reelIds) {
+        const fetchReelsForSender = async (
+          senderFilter: 'exact' | 'unattributed',
+        ): Promise<string[]> => {
+          const PAGE_SIZE = 1000;
+          let lastSeenId: string | null = null;
+          const allReels: string[] = [];
+          while (true) {
+            let pageQuery = supabase
+              .from('saved_reels')
+              .select('id')
+              .eq('watch_status', 'watch_later')
+              .in('creator_id', creatorIds)
+              .order('id', { ascending: true })
+              .limit(PAGE_SIZE);
 
-    if (reelIds.length === 0) {
-      return { updatedReels: [], totalMarkedCount: options?.completedReelIds?.length || 0 };
-    }
+            if (senderFilter === 'exact') {
+              pageQuery = pageQuery.eq('instagram_sender_id', trimmedSender);
+            } else {
+              pageQuery = pageQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
+            }
 
-    const now = new Date().toISOString();
-    const BATCH_SIZE = 500;
-    const updatedReels: SavedReel[] = [];
-    for (let i = 0; i < reelIds.length; i += BATCH_SIZE) {
-      const batch = reelIds.slice(i, i + BATCH_SIZE);
-      const { data: updated, error: upErr } = await supabase
-        .from('saved_reels')
-        .update({
-          watch_status: 'watched',
-          next_reminder_at: null,
-          awaiting_reminder_choice_until: null,
-          updated_at: now,
-        })
-        .in('id', batch)
-        .eq('watch_status', 'watch_later')
-        .in('creator_id', creatorIds)
-        .select('*, creator:creators(*)');
-
-      if (upErr) {
-        throw new Error(`Failed to mark reels watched for creator: ${upErr.message}`);
-      }
-      if (updated && updated.length > 0) {
-        for (const row of updated as SavedReel[]) {
-          updatedReels.push(row);
-          if (options?.completedReelIds && !options.completedReelIds.includes(row.id)) {
-            options.completedReelIds.push(row.id);
+            if (lastSeenId) {
+              pageQuery = pageQuery.gt('id', lastSeenId);
+            }
+            const { data: page, error: rErr } = await pageQuery;
+            if (rErr) {
+              throw new Error(`Failed to fetch watch-later reels for creator: ${rErr.message}`);
+            }
+            if (!page || page.length === 0) break;
+            allReels.push(...page.map((r: any) => r.id));
+            if (page.length < PAGE_SIZE) break;
+            lastSeenId = page[page.length - 1].id;
           }
-        }
-        options?.onPartialProgress?.(true);
-      }
-    }
+          return allReels;
+        };
 
-    const totalMarkedCount = priorCompletedCount + updatedReels.length;
-    return { updatedReels, totalMarkedCount };
+        let fetchedIds = trimmedSender ? await fetchReelsForSender('exact') : [];
+        if (allowUnattributedFallback && fetchedIds.length === 0) {
+          fetchedIds = await fetchReelsForSender('unattributed');
+        }
+        if (fetchedIds.length === 0) {
+          return { updatedReels: [], totalMarkedCount: options?.completedReelIds?.length || 0 };
+        }
+        reelIds = fetchedIds;
+      }
+
+      if (options?.completedReelIds && options.completedReelIds.length > 0) {
+        const completedSet = new Set(options.completedReelIds);
+        reelIds = reelIds.filter((id) => !completedSet.has(id));
+      }
+
+      if (reelIds.length === 0) {
+        return { updatedReels: [], totalMarkedCount: options?.completedReelIds?.length || 0 };
+      }
+
+      const now = new Date().toISOString();
+      const BATCH_SIZE = 500;
+      const updatedReels: SavedReel[] = [];
+      for (let i = 0; i < reelIds.length; i += BATCH_SIZE) {
+        const batch = reelIds.slice(i, i + BATCH_SIZE);
+        const { data: updated, error: upErr } = await supabase
+          .from('saved_reels')
+          .update({
+            watch_status: 'watched',
+            next_reminder_at: null,
+            awaiting_reminder_choice_until: null,
+            updated_at: now,
+          })
+          .in('id', batch)
+          .eq('watch_status', 'watch_later')
+          .in('creator_id', creatorIds)
+          .select('*, creator:creators(*)');
+
+        if (upErr) {
+          throw new Error(`Failed to mark reels watched for creator: ${upErr.message}`);
+        }
+        if (updated && updated.length > 0) {
+          for (const row of updated as SavedReel[]) {
+            updatedReels.push(row);
+            if (options?.completedReelIds && !options.completedReelIds.includes(row.id)) {
+              options.completedReelIds.push(row.id);
+            }
+          }
+          options?.onPartialProgress?.(true);
+        }
+      }
+
+      const totalMarkedCount = priorCompletedCount + updatedReels.length;
+      return { updatedReels, totalMarkedCount };
+    })();
+
+    if (res.updatedReels.length > 0 && trimmedSender) {
+      await notifyReminderScheduleChanged({
+        senderId: trimmedSender,
+        reason: 'mark_watched_creator',
+      });
+    }
+    return res;
   }
 
   /**
@@ -5297,36 +5696,52 @@ export class Repository {
     senderId?: string,
   ): Promise<SavedReel | null> {
     const trimmedSender = String(senderId || '').trim();
-    if (!isSupabaseConfigured()) {
-      return memoryStore.updateWatchStatus(id, status, trimmedSender || undefined);
+    const updatedRow = await (async (): Promise<SavedReel | null> => {
+      if (!isSupabaseConfigured()) {
+        return memoryStore.updateWatchStatus(id, status, trimmedSender || undefined);
+      }
+
+      const supabase = getSupabase();
+      const updatePayload: Record<string, any> = {
+        watch_status: status,
+        updated_at: new Date().toISOString(),
+      };
+      if (status !== 'watch_later') {
+        updatePayload.next_reminder_at = null;
+        updatePayload.awaiting_reminder_choice_until = null;
+        updatePayload.reminder_delivery_status = 'idle';
+        updatePayload.reminder_claim_token = null;
+        updatePayload.reminder_claimed_at = null;
+        updatePayload.reminder_claim_expires_at = null;
+      }
+
+      let query = supabase
+        .from('saved_reels')
+        .update(updatePayload)
+        .eq('id', id)
+        .eq('is_staging_test', isStagingEnvironment());
+      if (trimmedSender && trimmedSender !== 'admin') {
+        query = query.eq('instagram_sender_id', trimmedSender);
+      }
+
+      const { data, error } = await query.select('*, creator:creators(*)').maybeSingle();
+
+      if (error) {
+        throw new Error(`Failed to update watch status: ${error.message}`);
+      }
+
+      return (data as SavedReel) || null;
+    })();
+
+    if (updatedRow?.instagram_sender_id) {
+      await notifyReminderScheduleChanged({
+        senderId: updatedRow.instagram_sender_id,
+        reason: `update_watch_status_${status}`,
+        reelId: updatedRow.id,
+        nextReminderAt: updatedRow.next_reminder_at ?? null,
+      });
     }
-
-    const supabase = getSupabase();
-    const updatePayload: Record<string, any> = {
-      watch_status: status,
-      updated_at: new Date().toISOString(),
-    };
-    if (status !== 'watch_later') {
-      updatePayload.next_reminder_at = null;
-      updatePayload.awaiting_reminder_choice_until = null;
-      updatePayload.reminder_delivery_status = 'idle';
-      updatePayload.reminder_claim_token = null;
-      updatePayload.reminder_claimed_at = null;
-      updatePayload.reminder_claim_expires_at = null;
-    }
-
-    let query = supabase.from('saved_reels').update(updatePayload).eq('id', id);
-    if (trimmedSender && trimmedSender !== 'admin') {
-      query = query.eq('instagram_sender_id', trimmedSender);
-    }
-
-    const { data, error } = await query.select('*, creator:creators(*)').maybeSingle();
-
-    if (error) {
-      throw new Error(`Failed to update watch status: ${error.message}`);
-    }
-
-    return (data as SavedReel) || null;
+    return updatedRow;
   }
 
   /**
@@ -5380,9 +5795,10 @@ export class Repository {
       return [];
     }
 
+    const isStaging = isStagingEnvironment();
     if (!isSupabaseConfigured()) {
       const activeWatchLater = Array.from(memoryStore.reels.values()).filter(
-        (r) => r.watch_status === 'watch_later',
+        (r) => r.watch_status === 'watch_later' && Boolean(r.is_staging_test) === isStaging,
       );
       let candidates = trimmedSender
         ? activeWatchLater.filter((r) => r.instagram_sender_id === trimmedSender)
@@ -5460,153 +5876,174 @@ export class Repository {
       return { updatedReels: [], remainingCount: 0 };
     }
 
-    if (!isSupabaseConfigured()) {
-      const activeWatchLater = Array.from(memoryStore.reels.values()).filter(
-        (r) => r.watch_status === 'watch_later',
-      );
-      let matchedScope: 'exact' | 'unattributed' = 'exact';
-      let candidates = trimmedSender
-        ? activeWatchLater.filter((r) => r.instagram_sender_id === trimmedSender)
-        : [];
+    const res = await (async (): Promise<MarkWatchedResult> => {
+      const isStaging = isStagingEnvironment();
+      if (!isSupabaseConfigured()) {
+        const activeWatchLater = Array.from(memoryStore.reels.values()).filter(
+          (r) => r.watch_status === 'watch_later' && Boolean(r.is_staging_test) === isStaging,
+        );
+        let matchedScope: 'exact' | 'unattributed' = 'exact';
+        let candidates = trimmedSender
+          ? activeWatchLater.filter((r) => r.instagram_sender_id === trimmedSender)
+          : [];
 
-      // Unattributed fallback is strictly opt-in (admin workflow only) so webhook senders cannot mark or view admin/UI reels
+        // Unattributed fallback is strictly opt-in (admin workflow only) so webhook senders cannot mark or view admin/UI reels
+        if (allowUnattributedFallback && candidates.length === 0) {
+          matchedScope = 'unattributed';
+          candidates = activeWatchLater.filter((r) => !String(r.instagram_sender_id || '').trim());
+        }
+
+        if (candidates.length === 0) {
+          return { updatedReels: [], remainingCount: 0 };
+        }
+
+        const ordered = sortWatchLaterReelsMostRecentFirst(
+          candidates.map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) })),
+        );
+        const targets = pinnedIdSet
+          ? ordered.filter((r) => pinnedIdSet.has(r.id))
+          : markAll
+            ? ordered
+            : [ordered[0]];
+        const updatedReels: SavedReel[] = [];
+
+        for (const target of targets) {
+          const stored = memoryStore.reels.get(target.id);
+          const currentOwner = String(stored?.instagram_sender_id || '').trim();
+          const scopeMatches =
+            matchedScope === 'exact' ? currentOwner === trimmedSender : currentOwner === '';
+          if (stored && stored.watch_status === 'watch_later' && scopeMatches) {
+            stored.watch_status = 'watched';
+            stored.next_reminder_at = null;
+            stored.awaiting_reminder_choice_until = null;
+            stored.updated_at = now;
+            updatedReels.push({ ...stored, creator: memoryStore.creators.get(stored.creator_id) });
+          }
+        }
+
+        const updatedIdSet = new Set(updatedReels.map((r) => r.id));
+        const remainingReels = ordered.filter((r) => !updatedIdSet.has(r.id));
+        const remainingCount = Math.max(0, ordered.length - updatedReels.length);
+        return { updatedReels, remainingCount, remainingReels };
+      }
+
+      const supabase = getSupabase();
+
+      const fetchActiveCandidates = async (
+        senderFilter: 'exact' | 'unattributed',
+      ): Promise<SavedReel[]> => {
+        let query = supabase
+          .from('saved_reels')
+          .select('*, creator:creators(*)')
+          .eq('watch_status', 'watch_later')
+          .eq('is_staging_test', isStaging)
+          .order('updated_at', { ascending: false })
+          .order('last_reminded_at', { ascending: false, nullsFirst: false })
+          .order('created_at', { ascending: false });
+
+        if (senderFilter === 'exact') {
+          query = query.eq('instagram_sender_id', trimmedSender);
+        } else {
+          query = query.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
+        }
+
+        const { data, error } = await query;
+        if (error) {
+          throw new Error(`Failed to fetch active watch-later reels: ${error.message}`);
+        }
+        return (data || []) as SavedReel[];
+      };
+
+      let matchedScope: 'exact' | 'unattributed' = 'exact';
+      let candidates = trimmedSender ? await fetchActiveCandidates('exact') : [];
+
       if (allowUnattributedFallback && candidates.length === 0) {
         matchedScope = 'unattributed';
-        candidates = activeWatchLater.filter((r) => !String(r.instagram_sender_id || '').trim());
+        candidates = await fetchActiveCandidates('unattributed');
       }
 
       if (candidates.length === 0) {
         return { updatedReels: [], remainingCount: 0 };
       }
 
-      const ordered = sortWatchLaterReelsMostRecentFirst(
-        candidates.map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) })),
-      );
+      const ordered = sortWatchLaterReelsMostRecentFirst(candidates);
       const targets = pinnedIdSet
         ? ordered.filter((r) => pinnedIdSet.has(r.id))
         : markAll
           ? ordered
           : [ordered[0]];
-      const updatedReels: SavedReel[] = [];
+      if (targets.length === 0) {
+        return { updatedReels: [], remainingCount: ordered.length };
+      }
+      const targetIds = targets.map((r) => r.id);
+      const orderIndex = new Map(targetIds.map((id, idx) => [id, idx]));
 
-      for (const target of targets) {
-        const stored = memoryStore.reels.get(target.id);
-        const currentOwner = String(stored?.instagram_sender_id || '').trim();
-        const scopeMatches =
-          matchedScope === 'exact' ? currentOwner === trimmedSender : currentOwner === '';
-        if (stored && stored.watch_status === 'watch_later' && scopeMatches) {
-          stored.watch_status = 'watched';
-          stored.next_reminder_at = null;
-          stored.awaiting_reminder_choice_until = null;
-          stored.updated_at = now;
-          updatedReels.push({ ...stored, creator: memoryStore.creators.get(stored.creator_id) });
+      const UPDATE_CHUNK_SIZE = 100;
+      const allUpdatedRows: SavedReel[] = [];
+      for (let i = 0; i < targetIds.length; i += UPDATE_CHUNK_SIZE) {
+        const idChunk = targetIds.slice(i, i + UPDATE_CHUNK_SIZE);
+        let updateQuery = supabase
+          .from('saved_reels')
+          .update({
+            watch_status: 'watched',
+            next_reminder_at: null,
+            awaiting_reminder_choice_until: null,
+            updated_at: now,
+          })
+          .in('id', idChunk)
+          .eq('is_staging_test', isStaging)
+          .eq('watch_status', 'watch_later');
+
+        if (matchedScope === 'exact') {
+          updateQuery = updateQuery.eq('instagram_sender_id', trimmedSender);
+        } else {
+          updateQuery = updateQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
+        }
+
+        const { data: updatedRows, error: updateErr } =
+          await updateQuery.select('*, creator:creators(*)');
+
+        if (updateErr) {
+          throw new Error(`Failed to mark watch-later reels as watched: ${updateErr.message}`);
+        }
+        if (Array.isArray(updatedRows)) {
+          allUpdatedRows.push(...(updatedRows as SavedReel[]));
         }
       }
 
-      const updatedIdSet = new Set(updatedReels.map((r) => r.id));
-      const remainingReels = ordered.filter((r) => !updatedIdSet.has(r.id));
-      const remainingCount = Math.max(0, ordered.length - updatedReels.length);
+      const updatedReels = allUpdatedRows.sort(
+        (a, b) => (orderIndex.get(a.id) ?? 0) - (orderIndex.get(b.id) ?? 0),
+      );
+      const postUpdateRemaining = await fetchActiveCandidates(matchedScope);
+      const remainingReels = sortWatchLaterReelsMostRecentFirst(postUpdateRemaining);
+      const remainingCount = remainingReels.length;
+
       return { updatedReels, remainingCount, remainingReels };
+    })();
+
+    if (res.updatedReels.length > 0 && trimmedSender) {
+      await notifyReminderScheduleChanged({
+        senderId: trimmedSender,
+        reason: markAll ? 'mark_watched_all' : 'mark_watched',
+      });
     }
-
-    const supabase = getSupabase();
-
-    const fetchActiveCandidates = async (
-      senderFilter: 'exact' | 'unattributed',
-    ): Promise<SavedReel[]> => {
-      let query = supabase
-        .from('saved_reels')
-        .select('*, creator:creators(*)')
-        .eq('watch_status', 'watch_later')
-        .order('updated_at', { ascending: false })
-        .order('last_reminded_at', { ascending: false, nullsFirst: false })
-        .order('created_at', { ascending: false });
-
-      if (senderFilter === 'exact') {
-        query = query.eq('instagram_sender_id', trimmedSender);
-      } else {
-        query = query.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
-      }
-
-      const { data, error } = await query;
-      if (error) {
-        throw new Error(`Failed to fetch active watch-later reels: ${error.message}`);
-      }
-      return (data || []) as SavedReel[];
-    };
-
-    let matchedScope: 'exact' | 'unattributed' = 'exact';
-    let candidates = trimmedSender ? await fetchActiveCandidates('exact') : [];
-
-    if (allowUnattributedFallback && candidates.length === 0) {
-      matchedScope = 'unattributed';
-      candidates = await fetchActiveCandidates('unattributed');
-    }
-
-    if (candidates.length === 0) {
-      return { updatedReels: [], remainingCount: 0 };
-    }
-
-    const ordered = sortWatchLaterReelsMostRecentFirst(candidates);
-    const targets = pinnedIdSet
-      ? ordered.filter((r) => pinnedIdSet.has(r.id))
-      : markAll
-        ? ordered
-        : [ordered[0]];
-    if (targets.length === 0) {
-      return { updatedReels: [], remainingCount: ordered.length };
-    }
-    const targetIds = targets.map((r) => r.id);
-    const orderIndex = new Map(targetIds.map((id, idx) => [id, idx]));
-
-    const UPDATE_CHUNK_SIZE = 100;
-    const allUpdatedRows: SavedReel[] = [];
-    for (let i = 0; i < targetIds.length; i += UPDATE_CHUNK_SIZE) {
-      const idChunk = targetIds.slice(i, i + UPDATE_CHUNK_SIZE);
-      let updateQuery = supabase
-        .from('saved_reels')
-        .update({
-          watch_status: 'watched',
-          next_reminder_at: null,
-          awaiting_reminder_choice_until: null,
-          updated_at: now,
-        })
-        .in('id', idChunk)
-        .eq('watch_status', 'watch_later');
-
-      if (matchedScope === 'exact') {
-        updateQuery = updateQuery.eq('instagram_sender_id', trimmedSender);
-      } else {
-        updateQuery = updateQuery.or('instagram_sender_id.is.null,instagram_sender_id.eq.');
-      }
-
-      const { data: updatedRows, error: updateErr } =
-        await updateQuery.select('*, creator:creators(*)');
-
-      if (updateErr) {
-        throw new Error(`Failed to mark watch-later reels as watched: ${updateErr.message}`);
-      }
-      if (Array.isArray(updatedRows)) {
-        allUpdatedRows.push(...(updatedRows as SavedReel[]));
-      }
-    }
-
-    const updatedReels = allUpdatedRows.sort(
-      (a, b) => (orderIndex.get(a.id) ?? 0) - (orderIndex.get(b.id) ?? 0),
-    );
-    const postUpdateRemaining = await fetchActiveCandidates(matchedScope);
-    const remainingReels = sortWatchLaterReelsMostRecentFirst(postUpdateRemaining);
-    const remainingCount = remainingReels.length;
-
-    return { updatedReels, remainingCount, remainingReels };
+    return res;
   }
 
-  static async getReelsAwaitingChoiceDue(): Promise<SavedReel[]> {
+  static async getReelsAwaitingChoiceDue(options?: { senderId?: string }): Promise<SavedReel[]> {
     const now = new Date().toISOString();
+    const cleanSender = options?.senderId ? String(options.senderId).trim() : undefined;
+    const isStaging = isStagingEnvironment();
+    if (isStaging && (!cleanSender || !isAuthorizedStagingTestSender(cleanSender))) {
+      return [];
+    }
+
     if (!isSupabaseConfigured()) {
       return Array.from(memoryStore.reels.values())
         .filter(
           (r) =>
+            Boolean(r.is_staging_test) === isStaging &&
+            (!cleanSender || r.instagram_sender_id === cleanSender) &&
             r.watch_status === 'watch_later' &&
             r.awaiting_reminder_choice_until &&
             r.awaiting_reminder_choice_until <= now,
@@ -5615,12 +6052,19 @@ export class Repository {
     }
 
     const supabase = getSupabase();
-    const { data, error } = await supabase
+    let query = supabase
       .from('saved_reels')
       .select('*, creator:creators(*)')
       .eq('watch_status', 'watch_later')
+      .eq('is_staging_test', isStaging)
       .not('awaiting_reminder_choice_until', 'is', null)
       .lte('awaiting_reminder_choice_until', now);
+
+    if (cleanSender) {
+      query = query.eq('instagram_sender_id', cleanSender);
+    }
+
+    const { data, error } = await query;
 
     if (error || !data) return [];
     return data as SavedReel[];
@@ -5634,78 +6078,95 @@ export class Repository {
     const now = new Date();
     const targetTime = new Date(now.getTime() + defaultHours * 3600 * 1000);
     const targetIso = targetTime.toISOString();
+    const isStaging = isStagingEnvironment();
 
-    if (!isSupabaseConfigured()) {
-      const reel = memoryStore.reels.get(id);
-      if (reel) {
-        if (reel.awaiting_reminder_choice_until !== expectedDeadline) {
-          return { reel: null, targetTime };
+    const activatedResult = await (async (): Promise<{
+      reel: SavedReel | null;
+      targetTime: Date;
+    }> => {
+      if (!isSupabaseConfigured()) {
+        const reel = memoryStore.reels.get(id);
+        if (reel && Boolean(reel.is_staging_test) === isStaging) {
+          if (reel.awaiting_reminder_choice_until !== expectedDeadline) {
+            return { reel: null, targetTime };
+          }
+          reel.awaiting_reminder_choice_until = null;
+          reel.reminder_interval_hours = defaultHours;
+          reel.reminder_interval_seconds = defaultHours * 3600;
+          reel.next_reminder_at = targetIso;
+          reel.reminder_delivery_status = 'scheduled';
+          reel.reminder_claim_token = null;
+          reel.reminder_claimed_at = null;
+          reel.reminder_claim_expires_at = null;
+          reel.reminder_attempt_count = 0;
+          reel.reminder_last_error_category = null;
+          reel.reminder_last_error = null;
+          reel.updated_at = now.toISOString();
+          reel.schedule_revision = nextScheduleRevisionString(reel.schedule_revision);
+          return {
+            reel: { ...reel, creator: memoryStore.creators.get(reel.creator_id) },
+            targetTime,
+          };
         }
-        reel.awaiting_reminder_choice_until = null;
-        reel.reminder_interval_hours = defaultHours;
-        reel.reminder_interval_seconds = defaultHours * 3600;
-        reel.next_reminder_at = targetIso;
-        reel.reminder_delivery_status = 'scheduled';
-        reel.reminder_claim_token = null;
-        reel.reminder_claimed_at = null;
-        reel.reminder_claim_expires_at = null;
-        reel.reminder_attempt_count = 0;
-        reel.reminder_last_error_category = null;
-        reel.reminder_last_error = null;
-        reel.updated_at = now.toISOString();
-        reel.schedule_revision = nextScheduleRevisionString(reel.schedule_revision);
-        return {
-          reel: { ...reel, creator: memoryStore.creators.get(reel.creator_id) },
-          targetTime,
-        };
+        return { reel: null, targetTime };
       }
-      return { reel: null, targetTime };
-    }
 
-    const supabase = getSupabase();
-    const { data: revRow, error: revErr } = await supabase
-      .from('saved_reels')
-      .select('schedule_revision')
-      .eq('id', id)
-      .maybeSingle();
-    if (revErr) {
-      throw new Error(`Failed to read schedule revision for default reminder: ${revErr.message}`);
-    }
-    if (!revRow) {
-      return { reel: null, targetTime };
-    }
-    const currentRev = (parseScheduleRevision(revRow.schedule_revision) ?? 1n).toString();
-    const { data, error } = await supabase
-      .from('saved_reels')
-      .update({
-        awaiting_reminder_choice_until: null,
-        reminder_interval_hours: defaultHours,
-        reminder_interval_seconds: defaultHours * 3600,
-        next_reminder_at: targetIso,
-        reminder_delivery_status: 'scheduled',
-        reminder_claim_token: null,
-        reminder_claimed_at: null,
-        reminder_claim_expires_at: null,
-        reminder_attempt_count: 0,
-        reminder_last_error_category: null,
-        reminder_last_error: null,
-        schedule_revision: nextScheduleRevisionString(currentRev),
-        updated_at: now.toISOString(),
-      })
-      .eq('id', id)
-      .eq('awaiting_reminder_choice_until', expectedDeadline)
-      .eq('schedule_revision', currentRev)
-      .select('*, creator:creators(*)')
-      .maybeSingle();
+      const supabase = getSupabase();
+      const { data: revRow, error: revErr } = await supabase
+        .from('saved_reels')
+        .select('schedule_revision')
+        .eq('id', id)
+        .maybeSingle();
+      if (revErr) {
+        throw new Error(`Failed to read schedule revision for default reminder: ${revErr.message}`);
+      }
+      if (!revRow) {
+        return { reel: null, targetTime };
+      }
+      const currentRev = (parseScheduleRevision(revRow.schedule_revision) ?? 1n).toString();
+      const { data, error } = await supabase
+        .from('saved_reels')
+        .update({
+          awaiting_reminder_choice_until: null,
+          reminder_interval_hours: defaultHours,
+          reminder_interval_seconds: defaultHours * 3600,
+          next_reminder_at: targetIso,
+          reminder_delivery_status: 'scheduled',
+          reminder_claim_token: null,
+          reminder_claimed_at: null,
+          reminder_claim_expires_at: null,
+          reminder_attempt_count: 0,
+          reminder_last_error_category: null,
+          reminder_last_error: null,
+          schedule_revision: nextScheduleRevisionString(currentRev),
+          updated_at: now.toISOString(),
+        })
+        .eq('id', id)
+        .eq('is_staging_test', isStaging)
+        .eq('awaiting_reminder_choice_until', expectedDeadline)
+        .eq('schedule_revision', currentRev)
+        .select('*, creator:creators(*)')
+        .maybeSingle();
 
-    if (error) {
-      throw new Error(`Failed to activate default reminder: ${error.message}`);
-    }
-    if (!data) {
-      return { reel: null, targetTime };
-    }
+      if (error) {
+        throw new Error(`Failed to activate default reminder: ${error.message}`);
+      }
+      if (!data) {
+        return { reel: null, targetTime };
+      }
 
-    return { reel: data as SavedReel, targetTime };
+      return { reel: data as SavedReel, targetTime };
+    })();
+
+    if (activatedResult.reel?.instagram_sender_id) {
+      await notifyReminderScheduleChanged({
+        senderId: activatedResult.reel.instagram_sender_id,
+        reason: 'activate_default_reminder',
+        reelId: activatedResult.reel.id,
+        nextReminderAt: activatedResult.reel.next_reminder_at ?? null,
+      });
+    }
+    return activatedResult;
   }
 
   /**
@@ -6346,6 +6807,11 @@ export class Repository {
             }
           }
         }
+        await notifyReminderScheduleChanged({
+          senderId: trimmed,
+          reason: 'user_data_deleted',
+          nextReminderAt: null,
+        });
         return count;
       }
 
@@ -6369,7 +6835,14 @@ export class Repository {
       Repository.senderTimezoneGenerations.set(trimmed, postDeleteGen);
       Repository.senderTimezones.delete(trimmed);
 
-      return typeof deletedCount === 'number' ? deletedCount : Number(deletedCount || 0);
+      const finalDeleted =
+        typeof deletedCount === 'number' ? deletedCount : Number(deletedCount || 0);
+      await notifyReminderScheduleChanged({
+        senderId: trimmed,
+        reason: 'user_data_deleted',
+        nextReminderAt: null,
+      });
+      return finalDeleted;
     } finally {
       Repository.recordSenderDeletion(trimmed);
       Repository.senderDeletionGenerations.set(
@@ -7785,5 +8258,69 @@ export class Repository {
     if (error) {
       throw new Error(`Failed to update notification token status: ${error.message}`);
     }
+  }
+
+  /**
+   * Lists staging-isolated test reels (`is_staging_test = true`) for the authorized staging sender only.
+   */
+  static async listStagingTestReelsForSender(senderId: string): Promise<SavedReel[]> {
+    const cleanSender = String(senderId || '').trim();
+    if (!isStagingEnvironment() || !isAuthorizedStagingTestSender(cleanSender)) {
+      return [];
+    }
+    if (!isSupabaseConfigured()) {
+      return Array.from(memoryStore.reels.values())
+        .filter((r) => r.instagram_sender_id === cleanSender && Boolean(r.is_staging_test))
+        .map((r) => ({ ...r, creator: memoryStore.creators.get(r.creator_id) }));
+    }
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('saved_reels')
+      .select('*, creator:creators(*)')
+      .eq('instagram_sender_id', cleanSender)
+      .eq('is_staging_test', true)
+      .order('created_at', { ascending: false });
+    if (error) {
+      throw new Error(`Failed to list staging test reels: ${error.message}`);
+    }
+    return (data || []) as SavedReel[];
+  }
+
+  /**
+   * Deletes ONLY staging-isolated test reels (`is_staging_test = true`) for the authorized staging sender.
+   * Production rows (`is_staging_test = false`) are never modified or deleted.
+   */
+  static async deleteStagingTestReelsForSender(senderId: string): Promise<number> {
+    const cleanSender = String(senderId || '').trim();
+    if (!isStagingEnvironment() || !isAuthorizedStagingTestSender(cleanSender)) {
+      return 0;
+    }
+    let deletedCount = 0;
+    if (!isSupabaseConfigured()) {
+      for (const [id, r] of memoryStore.reels.entries()) {
+        if (r.instagram_sender_id === cleanSender && Boolean(r.is_staging_test)) {
+          memoryStore.reels.delete(id);
+          deletedCount++;
+        }
+      }
+    } else {
+      const supabase = getSupabase();
+      const { data, error } = await supabase
+        .from('saved_reels')
+        .delete()
+        .eq('instagram_sender_id', cleanSender)
+        .eq('is_staging_test', true)
+        .select('id');
+      if (error) {
+        throw new Error(`Failed to delete staging test reels: ${error.message}`);
+      }
+      deletedCount = Array.isArray(data) ? data.length : 0;
+    }
+    await notifyReminderScheduleChanged({
+      senderId: cleanSender,
+      reason: 'staging_test_cleanup',
+      nextReminderAt: null,
+    });
+    return deletedCount;
   }
 }

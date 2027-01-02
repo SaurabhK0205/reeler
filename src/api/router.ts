@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { rateLimit } from 'express-rate-limit';
@@ -8,7 +9,12 @@ import {
 } from '../db/repository.ts';
 import { isSupabaseConfigured } from '../db/client.ts';
 import { ArchiveImportService } from '../services/archiveImportService.ts';
-import { loadConfig } from '../config.ts';
+import {
+  getAuthorizedStagingTestSenderId,
+  isAuthorizedStagingTestSender,
+  isStagingEnvironment,
+  loadConfig,
+} from '../config.ts';
 import { getWorkerWaitUntil } from '../utils/workerContext.ts';
 import { MetaInstagramBotService } from '../services/metaInstagramBotService.ts';
 import { getTimeZoneSummary, resolveTimeZone } from '../utils/timezone.ts';
@@ -1270,6 +1276,169 @@ apiRouter.patch('/user/timezone', async (req: Request, res: Response, next: Next
     timezone: resolved,
     summary: getTimeZoneSummary(resolved),
   });
+});
+
+function authorizeStagingTestRequest(req: Request, res: Response): string | null {
+  if (!isStagingEnvironment()) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Endpoint not available.' });
+    return null;
+  }
+  const authorizedSender = getAuthorizedStagingTestSenderId();
+  if (!authorizedSender || !isAuthorizedStagingTestSender(authorizedSender)) {
+    res.status(403).json({
+      error: 'STAGING_SENDER_NOT_CONFIGURED',
+      message: 'STAGING_TEST_SENDER_ID must be configured for staging test isolation.',
+    });
+    return null;
+  }
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '';
+  const authHeader = String(req.headers.authorization || '').trim();
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!serviceKey || !bearerToken) {
+    res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authorization required.' });
+    return null;
+  }
+  const a = Buffer.from(bearerToken, 'utf8');
+  const b = Buffer.from(serviceKey, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'Invalid authorization credential.' });
+    return null;
+  }
+  return authorizedSender;
+}
+
+apiRouter.get('/staging/test-reminders', async (req: Request, res: Response) => {
+  setResponseHeader(res, 'Cache-Control', 'no-store');
+  const senderId = authorizeStagingTestRequest(req, res);
+  if (!senderId) return;
+  try {
+    const items = await Repository.listStagingTestReelsForSender(senderId);
+    res.json({ senderIdTail: `***${senderId.slice(-4)}`, count: items.length, items });
+  } catch (err: any) {
+    res.status(500).json({ error: 'STAGING_LIST_FAILED', message: err?.message || String(err) });
+  }
+});
+
+apiRouter.post('/staging/test-reminders', async (req: Request, res: Response) => {
+  setResponseHeader(res, 'Cache-Control', 'no-store');
+  const senderId = authorizeStagingTestRequest(req, res);
+  if (!senderId) return;
+  try {
+    const action = typeof req.body?.action === 'string' ? req.body.action : 'schedule';
+    if (action === 'reschedule') {
+      const id = String(req.body?.id || '').trim();
+      const delaySeconds = Number(req.body?.delaySeconds);
+      if (!id || !Number.isFinite(delaySeconds) || delaySeconds <= 0) {
+        res
+          .status(400)
+          .json({ error: 'INVALID_REQUEST', message: 'id and positive delaySeconds required.' });
+        return;
+      }
+      const nextReminderAt = new Date(Date.now() + delaySeconds * 1000).toISOString();
+      const updated = await Repository.updateReminderSchedule(
+        id,
+        nextReminderAt,
+        Math.round(delaySeconds),
+      );
+      res.json({ updated, id, nextReminderAt });
+      return;
+    }
+    if (action === 'cancel') {
+      const id = String(req.body?.id || '').trim();
+      if (!id) {
+        res.status(400).json({ error: 'INVALID_REQUEST', message: 'id required.' });
+        return;
+      }
+      const cancelled = await Repository.cancelRecentAdditionForSender(senderId, {
+        targetReelId: id,
+      });
+      res.json({ cancelled: Boolean(cancelled), action: cancelled?.action ?? null });
+      return;
+    }
+    if (action === 'watched') {
+      const id = String(req.body?.id || '').trim();
+      if (!id) {
+        res.status(400).json({ error: 'INVALID_REQUEST', message: 'id required.' });
+        return;
+      }
+      const updated = await Repository.updateWatchStatus(id, 'watched', senderId);
+      res.json({ updated: Boolean(updated), id });
+      return;
+    }
+
+    const rawShortcode = typeof req.body?.shortcode === 'string' ? req.body.shortcode.trim() : '';
+    const shortcode = rawShortcode || `STGTEST_${Date.now()}`;
+    const delaySeconds =
+      req.body?.delaySeconds !== undefined ? Number(req.body.delaySeconds) : null;
+    const awaitingChoiceSeconds =
+      req.body?.awaitingChoiceSeconds !== undefined ? Number(req.body.awaitingChoiceSeconds) : null;
+    if (
+      (delaySeconds === null || !Number.isFinite(delaySeconds) || delaySeconds <= 0) &&
+      (awaitingChoiceSeconds === null ||
+        !Number.isFinite(awaitingChoiceSeconds) ||
+        awaitingChoiceSeconds <= 0)
+    ) {
+      res.status(400).json({
+        error: 'INVALID_REQUEST',
+        message: 'Provide positive delaySeconds or awaitingChoiceSeconds.',
+      });
+      return;
+    }
+
+    const creator = await Repository.upsertCreator({
+      instagram_user_id: 'creator_staging_test',
+      username: 'staging_test',
+      display_name: 'Staging Test',
+    });
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const nextReminderAt =
+      delaySeconds !== null ? new Date(now + delaySeconds * 1000).toISOString() : null;
+    const awaitingUntil =
+      awaitingChoiceSeconds !== null
+        ? new Date(now + awaitingChoiceSeconds * 1000).toISOString()
+        : null;
+
+    const saved = await Repository.upsertSavedReel({
+      instagram_media_id: `stg_test_${senderId}_${shortcode}`,
+      shortcode,
+      reel_url: `https://www.instagram.com/reel/${shortcode}/`,
+      media_type: 'reel',
+      creator_id: creator.id,
+      caption: 'Staging Scheduler Isolation Verification',
+      taken_at: nowIso,
+      first_detected_at: nowIso,
+      save_order_rank: 1,
+      watch_status: 'watch_later',
+      reminder_interval_seconds: delaySeconds !== null ? Math.round(delaySeconds) : 36000,
+      next_reminder_at: nextReminderAt,
+      awaiting_reminder_choice_until: awaitingUntil,
+      is_saved_on_instagram: false,
+      instagram_sender_id: senderId,
+      is_staging_test: true,
+    });
+    res.status(201).json({
+      id: saved?.id ?? null,
+      shortcode: saved?.shortcode ?? shortcode,
+      nextReminderAt: saved?.next_reminder_at ?? nextReminderAt,
+      awaitingReminderChoiceUntil: saved?.awaiting_reminder_choice_until ?? awaitingUntil,
+      isStagingTest: saved?.is_staging_test ?? true,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: 'STAGING_TEST_FAILED', message: err?.message || String(err) });
+  }
+});
+
+apiRouter.delete('/staging/test-reminders', async (req: Request, res: Response) => {
+  setResponseHeader(res, 'Cache-Control', 'no-store');
+  const senderId = authorizeStagingTestRequest(req, res);
+  if (!senderId) return;
+  try {
+    const deletedCount = await Repository.deleteStagingTestReelsForSender(senderId);
+    res.json({ deletedCount });
+  } catch (err: any) {
+    res.status(500).json({ error: 'STAGING_CLEANUP_FAILED', message: err?.message || String(err) });
+  }
 });
 
 /**

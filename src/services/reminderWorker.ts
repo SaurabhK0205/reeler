@@ -1,4 +1,9 @@
-import { loadConfig, getMetaGraphApiVersion } from '../config.ts';
+import {
+  loadConfig,
+  getMetaGraphApiVersion,
+  isAuthorizedStagingTestSender,
+  isStagingEnvironment,
+} from '../config.ts';
 import type { SavedReel, SenderNotificationToken } from '../types.ts';
 import { Repository } from '../db/repository.ts';
 import { isSupabaseConfigured } from '../db/client.ts';
@@ -10,6 +15,12 @@ import {
 } from './metaInstagramBotService.ts';
 import { formatTargetTime } from '../utils/duration.ts';
 import { classifySavedMediaType, formatCanonicalInstagramUrl } from '../utils/mediaType.ts';
+import {
+  createSchedulerCorrelationId,
+  logSchedulerEvent,
+  redactRecipientForLogs,
+  type SchedulerTriggerSource,
+} from '../utils/schedulerTelemetry.ts';
 import {
   parseWatchedStopCommand,
   parseCancelCommand,
@@ -37,7 +48,9 @@ export class ReminderWorker {
   private adminThreadId: string | null = null;
   private adminUserId: string | null = null;
   private isDispatching = false;
+  private inFlightDispatchScopes = new Set<string>();
   private isCheckingChoices = false;
+  private inFlightChoiceScopes = new Set<string>();
   private isPollingInboundDMs = false;
   private static readonly MAX_PENDING_CONFIRMATION_REPLIES = 50;
   private pendingAdminConfirmationReplies: Array<{
@@ -194,7 +207,10 @@ export class ReminderWorker {
       const runReminderTick = () => {
         if (!this.isRunning) return;
         void this.trackActiveTask(
-          this.checkDueReminders().catch((err) =>
+          this.checkDueReminders({
+            triggerSource: 'local_interval',
+            correlationId: createSchedulerCorrelationId('local'),
+          }).catch((err) =>
             console.error('[ReminderWorker][reminders] Dispatch error:', err?.message || err),
           ),
         );
@@ -653,14 +669,51 @@ export class ReminderWorker {
   }
 
   /**
+   * Returns the active suppression expiry epoch (ms) for a reel/schedule key, or null if not suppressed.
+   */
+  public getSuppressedUntilMs(
+    reelId: string,
+    nextReminderAt: string | null | undefined,
+  ): number | null {
+    const key = `${reelId}:${nextReminderAt || ''}`;
+    const expiresAt = this.failedReelSuppression.get(key);
+    if (expiresAt === undefined) return null;
+    if (expiresAt <= Date.now()) {
+      this.failedReelSuppression.delete(key);
+      return null;
+    }
+    return expiresAt;
+  }
+
+  /**
    * Dispatches reminders for any Reels that are due.
    */
-  async checkDueReminders() {
-    if (this.isDispatching) {
+  async checkDueReminders(options?: {
+    senderId?: string;
+    triggerSource?: SchedulerTriggerSource;
+    correlationId?: string;
+  }) {
+    const cleanSender = options?.senderId ? String(options.senderId).trim() : undefined;
+    const scopeKey = cleanSender ? `sender:${cleanSender}` : 'global';
+    const triggerSource: SchedulerTriggerSource =
+      options?.triggerSource ?? (cleanSender ? 'durable_object_alarm' : 'cron');
+    const correlationId = options?.correlationId || createSchedulerCorrelationId('due');
+
+    if (isStagingEnvironment() && (!cleanSender || !isAuthorizedStagingTestSender(cleanSender))) {
+      return;
+    }
+
+    if (
+      this.inFlightDispatchScopes.has(scopeKey) ||
+      (scopeKey === 'global' && this.isDispatching)
+    ) {
       console.log('[ReminderWorker] Reminder dispatch already in progress, skipping tick.');
       return;
     }
-    this.isDispatching = true;
+    this.inFlightDispatchScopes.add(scopeKey);
+    if (scopeKey === 'global') {
+      this.isDispatching = true;
+    }
 
     try {
       const now = Date.now();
@@ -749,8 +802,11 @@ export class ReminderWorker {
         }
       }
 
-      const allDueReels = await Repository.getReelsDueForReminder();
-      if (allDueReels.length === 0) return;
+      const queryStartMs = Date.now();
+      const allDueReels = await Repository.getReelsDueForReminder(
+        cleanSender ? { senderId: cleanSender } : undefined,
+      );
+      const queryDurationMs = Date.now() - queryStartMs;
 
       // Filter out temporarily suppressed reminders and delivered checkpoints so we never re-send DMs
       const eligibleReels = allDueReels.filter((r) => {
@@ -760,6 +816,18 @@ export class ReminderWorker {
           !this.deliveredPersistenceCheckpoints.has(suppressionKey)
         );
       });
+
+      logSchedulerEvent('info', 'due_reminders_queried', {
+        correlationId,
+        triggerSource,
+        recipient: cleanSender ? redactRecipientForLogs(cleanSender) : 'all',
+        dueCount: allDueReels.length,
+        eligibleCount: eligibleReels.length,
+        queryDurationMs,
+        queriedAt: new Date().toISOString(),
+      });
+
+      if (allDueReels.length === 0) return;
       if (eligibleReels.length === 0) return;
 
       // Limit batch size per dispatch tick to avoid unbounded execution latency
@@ -811,6 +879,23 @@ export class ReminderWorker {
         const freshReel = claim.reel;
         const attemptNumber = freshReel.reminder_attempt_count || 1;
         const dispatchStartMs = Date.now();
+        const scheduledForMs = freshReel.next_reminder_at
+          ? Date.parse(freshReel.next_reminder_at)
+          : Number.NaN;
+        logSchedulerEvent('info', 'reminder_claimed', {
+          correlationId,
+          triggerSource,
+          reminderId: freshReel.id,
+          shortcode: freshReel.shortcode,
+          scheduleRevision: freshReel.schedule_revision ?? null,
+          recipient: redactRecipientForLogs(freshReel.instagram_sender_id),
+          attempt: attemptNumber,
+          scheduledFor: freshReel.next_reminder_at ?? null,
+          claimedAt: new Date(dispatchStartMs).toISOString(),
+          schedulerLatenessMs: !Number.isNaN(scheduledForMs)
+            ? dispatchStartMs - scheduledForMs
+            : null,
+        });
 
         if (
           freshReel.watch_status !== 'watch_later' ||
@@ -915,6 +1000,14 @@ export class ReminderWorker {
               deliveryResult = await this.metaBot.sendDirectMessageWithResult(
                 recipientSenderId,
                 reminderText,
+                {
+                  telemetry: {
+                    correlationId,
+                    reminderId: freshReel.id,
+                    shortcode: freshReel.shortcode,
+                    triggerSource,
+                  },
+                },
               );
               if (!deliveryResult.delivered && deliveryResult.errorCategory === 'window_expired') {
                 let activeToken: SenderNotificationToken | null = null;
@@ -987,6 +1080,12 @@ export class ReminderWorker {
                           notificationToken: {
                             token: activeToken.token,
                             type: activeToken.token_type,
+                          },
+                          telemetry: {
+                            correlationId,
+                            reminderId: freshReel.id,
+                            shortcode: freshReel.shortcode,
+                            triggerSource,
                           },
                         },
                       );
@@ -1077,12 +1176,29 @@ export class ReminderWorker {
           const nextDate: string | null =
             intervalSec >= 3600 ? new Date(Date.now() + 24 * 3600 * 1000).toISOString() : null;
 
+          const recordStartMs = Date.now();
           try {
             await Repository.recordReminderSent(freshReel.id, nextDate, {
               expectedNextReminderAt: freshReel.next_reminder_at,
               expectedIntervalSeconds: freshReel.reminder_interval_seconds ?? null,
               expectedIntervalHours: freshReel.reminder_interval_hours ?? null,
               claimToken,
+            });
+            const recordedAtMs = Date.now();
+            const dueMs = freshReel.next_reminder_at
+              ? Date.parse(freshReel.next_reminder_at)
+              : Number.NaN;
+            logSchedulerEvent('info', 'reminder_delivery_recorded', {
+              correlationId,
+              triggerSource,
+              reminderId: freshReel.id,
+              shortcode: freshReel.shortcode,
+              recipient: redactedRecipient,
+              deliveryStatus: nextDate ? 'scheduled' : 'delivered',
+              nextReminderAt: nextDate,
+              recordedAt: new Date(recordedAtMs).toISOString(),
+              recordDurationMs: recordedAtMs - recordStartMs,
+              endToEndFromDueMs: !Number.isNaN(dueMs) ? recordedAtMs - dueMs : null,
             });
           } catch (err: any) {
             console.error(
@@ -1149,12 +1265,24 @@ export class ReminderWorker {
               durationMs,
             }),
           );
+          const recStartMs = Date.now();
           try {
             await Repository.recordReminderDeliveryOutcome(freshReel.id, claimToken, {
               status: 'window_blocked',
               errorCategory: deliveryResult.errorCategory,
               errorMessage: deliveryResult.errorMessage,
               expectedNextReminderAt: freshReel.next_reminder_at,
+            });
+            logSchedulerEvent('info', 'reminder_delivery_recorded', {
+              correlationId,
+              triggerSource,
+              reminderId: freshReel.id,
+              shortcode: freshReel.shortcode,
+              recipient: redactedRecipient,
+              deliveryStatus: 'window_blocked',
+              nextReminderAt: null,
+              recordedAt: new Date().toISOString(),
+              recordDurationMs: Date.now() - recStartMs,
             });
           } catch (err: any) {
             console.error(
@@ -1177,12 +1305,24 @@ export class ReminderWorker {
               durationMs,
             }),
           );
+          const recStartMs = Date.now();
           try {
             await Repository.recordReminderDeliveryOutcome(freshReel.id, claimToken, {
               status: 'ambiguous',
               errorCategory: deliveryResult.errorCategory,
               errorMessage: deliveryResult.errorMessage,
               expectedNextReminderAt: freshReel.next_reminder_at,
+            });
+            logSchedulerEvent('info', 'reminder_delivery_recorded', {
+              correlationId,
+              triggerSource,
+              reminderId: freshReel.id,
+              shortcode: freshReel.shortcode,
+              recipient: redactedRecipient,
+              deliveryStatus: 'ambiguous',
+              nextReminderAt: null,
+              recordedAt: new Date().toISOString(),
+              recordDurationMs: Date.now() - recStartMs,
             });
           } catch (err: any) {
             console.error(
@@ -1214,6 +1354,7 @@ export class ReminderWorker {
               durationMs,
             }),
           );
+          const recStartMs = Date.now();
           try {
             await Repository.recordReminderDeliveryOutcome(freshReel.id, claimToken, {
               status: 'retry_scheduled',
@@ -1221,6 +1362,17 @@ export class ReminderWorker {
               errorMessage: deliveryResult.errorMessage,
               nextRetryAt: retryDate,
               expectedNextReminderAt: freshReel.next_reminder_at,
+            });
+            logSchedulerEvent('info', 'reminder_delivery_recorded', {
+              correlationId,
+              triggerSource,
+              reminderId: freshReel.id,
+              shortcode: freshReel.shortcode,
+              recipient: redactedRecipient,
+              deliveryStatus: 'retry_scheduled',
+              nextReminderAt: retryDate,
+              recordedAt: new Date().toISOString(),
+              recordDurationMs: Date.now() - recStartMs,
             });
           } catch (err: any) {
             console.error(
@@ -1243,12 +1395,24 @@ export class ReminderWorker {
               durationMs,
             }),
           );
+          const recStartMs = Date.now();
           try {
             await Repository.recordReminderDeliveryOutcome(freshReel.id, claimToken, {
               status: 'failed',
               errorCategory: deliveryResult.errorCategory,
               errorMessage: deliveryResult.errorMessage,
               expectedNextReminderAt: freshReel.next_reminder_at,
+            });
+            logSchedulerEvent('info', 'reminder_delivery_recorded', {
+              correlationId,
+              triggerSource,
+              reminderId: freshReel.id,
+              shortcode: freshReel.shortcode,
+              recipient: redactedRecipient,
+              deliveryStatus: 'failed',
+              nextReminderAt: null,
+              recordedAt: new Date().toISOString(),
+              recordDurationMs: Date.now() - recStartMs,
             });
           } catch (err: any) {
             console.error(
@@ -1259,7 +1423,10 @@ export class ReminderWorker {
         }
       }
     } finally {
-      this.isDispatching = false;
+      this.inFlightDispatchScopes.delete(scopeKey);
+      if (scopeKey === 'global') {
+        this.isDispatching = false;
+      }
     }
   }
 
@@ -1268,15 +1435,32 @@ export class ReminderWorker {
    * If the user didn't specify a time within 10 minutes, automatically sets a default 10-hour reminder
    * and notifies the user with the exact trigger time!
    */
-  async checkAwaitingChoices() {
-    if (this.isCheckingChoices) {
+  async checkAwaitingChoices(options?: {
+    senderId?: string;
+    triggerSource?: SchedulerTriggerSource;
+    correlationId?: string;
+  }) {
+    const cleanSender = options?.senderId ? String(options.senderId).trim() : undefined;
+    if (isStagingEnvironment() && (!cleanSender || !isAuthorizedStagingTestSender(cleanSender))) {
+      return;
+    }
+    const scopeKey = cleanSender ? `sender:${cleanSender}` : 'global';
+    if (
+      this.inFlightChoiceScopes.has(scopeKey) ||
+      (scopeKey === 'global' && this.isCheckingChoices)
+    ) {
       console.log('[ReminderWorker] Choice check already in progress, skipping tick.');
       return;
     }
-    this.isCheckingChoices = true;
+    this.inFlightChoiceScopes.add(scopeKey);
+    if (scopeKey === 'global') {
+      this.isCheckingChoices = true;
+    }
 
     try {
-      const expiredReels = await Repository.getReelsAwaitingChoiceDue();
+      const expiredReels = await Repository.getReelsAwaitingChoiceDue(
+        cleanSender ? { senderId: cleanSender } : undefined,
+      );
       if (expiredReels.length === 0) return;
 
       const config = loadConfig();
@@ -1312,7 +1496,10 @@ export class ReminderWorker {
         }
       }
     } finally {
-      this.isCheckingChoices = false;
+      this.inFlightChoiceScopes.delete(scopeKey);
+      if (scopeKey === 'global') {
+        this.isCheckingChoices = false;
+      }
     }
   }
 }

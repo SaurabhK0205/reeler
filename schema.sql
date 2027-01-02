@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS public.saved_reels (
   is_saved_on_instagram BOOLEAN NOT NULL DEFAULT true,
   telegram_chat_id TEXT,
   instagram_sender_id TEXT,
+  is_staging_test BOOLEAN NOT NULL DEFAULT false,
   encrypted_note TEXT,
   schedule_revision BIGINT NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ DEFAULT now() NOT NULL,
@@ -137,6 +138,10 @@ CREATE INDEX IF NOT EXISTS idx_saved_reels_awaiting_choice
 CREATE INDEX IF NOT EXISTS idx_saved_reels_due_reminders
   ON public.saved_reels(watch_status, next_reminder_at, reminder_delivery_status, reminder_claim_expires_at)
   WHERE watch_status = 'watch_later' AND next_reminder_at IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_saved_reels_staging_test
+  ON public.saved_reels(is_staging_test, instagram_sender_id, watch_status, next_reminder_at)
+  WHERE is_staging_test = true;
 
 -- Multi-User & Channel Indexes
 CREATE INDEX IF NOT EXISTS idx_reels_instagram_sender_id
@@ -386,7 +391,8 @@ $$ LANGUAGE plpgsql STABLE;
 CREATE OR REPLACE FUNCTION public.claim_due_reminder(
   p_reel_id UUID,
   p_expected_next_reminder_at TIMESTAMPTZ,
-  p_lease_seconds DOUBLE PRECISION DEFAULT 120
+  p_lease_seconds DOUBLE PRECISION DEFAULT 120,
+  p_is_staging_test BOOLEAN DEFAULT false
 )
 RETURNS SETOF public.saved_reels
 LANGUAGE plpgsql
@@ -403,6 +409,7 @@ BEGIN
   FROM public.saved_reels
   WHERE id = p_reel_id
     AND watch_status = 'watch_later'
+    AND is_staging_test = COALESCE(p_is_staging_test, false)
     AND next_reminder_at IS NOT NULL
     AND next_reminder_at <= now()
     AND next_reminder_at = p_expected_next_reminder_at
@@ -1452,7 +1459,7 @@ ALTER TABLE public.vault_pins ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sender_notification_tokens ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION, BOOLEAN) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.claim_pending_webhook_events(INTEGER, DOUBLE PRECISION) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.consume_vault_otp(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.record_rate_limit_attempt(TEXT, INTEGER) FROM PUBLIC;
@@ -1498,7 +1505,7 @@ BEGIN
     REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM anon;
     REVOKE ALL ON FUNCTION public.consume_vault_magic_token(TEXT) FROM anon;
     REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM anon;
-    REVOKE ALL ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION) FROM anon;
+    REVOKE ALL ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION, BOOLEAN) FROM anon;
     REVOKE ALL ON FUNCTION public.claim_pending_webhook_events(INTEGER, DOUBLE PRECISION) FROM anon;
     REVOKE ALL ON FUNCTION public.consume_vault_otp(TEXT) FROM anon;
     REVOKE ALL ON FUNCTION public.record_rate_limit_attempt(TEXT, INTEGER) FROM anon;
@@ -1544,7 +1551,7 @@ BEGIN
     REVOKE ALL ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) FROM authenticated;
     REVOKE ALL ON FUNCTION public.consume_vault_magic_token(TEXT) FROM authenticated;
     REVOKE ALL ON FUNCTION public.search_reels(TEXT) FROM authenticated;
-    REVOKE ALL ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION) FROM authenticated;
+    REVOKE ALL ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION, BOOLEAN) FROM authenticated;
     REVOKE ALL ON FUNCTION public.claim_pending_webhook_events(INTEGER, DOUBLE PRECISION) FROM authenticated;
     REVOKE ALL ON FUNCTION public.consume_vault_otp(TEXT) FROM authenticated;
     REVOKE ALL ON FUNCTION public.record_rate_limit_attempt(TEXT, INTEGER) FROM authenticated;
@@ -1587,7 +1594,7 @@ BEGIN
     GRANT EXECUTE ON FUNCTION public.issue_vault_magic_token(TEXT, TEXT, TEXT, INTEGER) TO service_role;
     GRANT EXECUTE ON FUNCTION public.consume_vault_magic_token(TEXT) TO service_role;
     GRANT EXECUTE ON FUNCTION public.search_reels(TEXT) TO service_role;
-    GRANT EXECUTE ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.claim_due_reminder(UUID, TIMESTAMPTZ, DOUBLE PRECISION, BOOLEAN) TO service_role;
     GRANT EXECUTE ON FUNCTION public.claim_pending_webhook_events(INTEGER, DOUBLE PRECISION) TO service_role;
     GRANT EXECUTE ON FUNCTION public.consume_vault_otp(TEXT) TO service_role;
     GRANT EXECUTE ON FUNCTION public.record_rate_limit_attempt(TEXT, INTEGER) TO service_role;

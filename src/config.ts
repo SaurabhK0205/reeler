@@ -30,6 +30,30 @@ const META_GRAPH_VERSION_PATTERN = /^v\d+\.\d+$/;
 let warnedInvalidGraphVersion: string | null = null;
 
 /**
+ * Returns true when running in the Cloudflare Workers `staging` environment (`NODE_ENV=staging`).
+ */
+export function isStagingEnvironment(): boolean {
+  return (process.env.NODE_ENV || '').trim().toLowerCase() === 'staging';
+}
+
+/**
+ * Returns the configured authorized Instagram sender ID allowed for staging isolation tests.
+ */
+export function getAuthorizedStagingTestSenderId(): string | null {
+  const raw = process.env.STAGING_TEST_SENDER_ID?.trim();
+  return raw || null;
+}
+
+/**
+ * Returns true only when `senderId` matches the explicitly authorized staging test sender ID.
+ */
+export function isAuthorizedStagingTestSender(senderId: string | null | undefined): boolean {
+  const authorized = getAuthorizedStagingTestSenderId();
+  const cleanSender = String(senderId || '').trim();
+  return Boolean(authorized && cleanSender && cleanSender === authorized);
+}
+
+/**
  * Resolves the configured Meta Graph API version, defaulting to a currently
  * supported version and validating the `v<major>.<minor>` format.
  */
