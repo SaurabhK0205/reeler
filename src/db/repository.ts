@@ -184,11 +184,6 @@ export interface WebhookOperationCheckpointRecord {
       targetIso: string;
       timeZone: string;
     } | null;
-    pendingNotificationOptIn?: {
-      recipientId: string;
-      reelId: string;
-      timeZone: string;
-    } | null;
   } | null;
   reply_expires_at?: string | null;
   created_at: string;
