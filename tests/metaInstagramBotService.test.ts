@@ -5828,7 +5828,7 @@ test('Milestone 3 - interactive quick-reply creator disambiguation and REEL_PICK
     }
   });
 
-  test('Milestone 4 - messaging_optins persists notification_messages_token and >24h reminder sends opt-in card', async () => {
+  test('Milestone 4 - >24h reminder skips deprecated notification_messages card while messaging_optins persists token cleanly', async () => {
     Repository.resetMemoryStoreForTests();
     const origFetch = globalThis.fetch;
     const origToken = process.env.META_PAGE_ACCESS_TOKEN;
@@ -5858,17 +5858,33 @@ test('Milestone 3 - interactive quick-reply creator disambiguation and REEL_PICK
         awaiting_reminder_choice_until: new Date(Date.now() + 300_000).toISOString(),
       });
 
+      const scheduledBeforeMs = Date.now();
       const bot = new MetaInstagramBotService();
-      // 1. Schedule >24h reminder -> sends confirmation + notification_messages opt-in card
+      // 1. Schedule >24h reminder -> sends confirmation without deprecated notification_messages opt-in card
       await bot.handleWebhookPayload({
         object: 'instagram',
         entry: [{ messaging: [{ sender: { id: senderId }, message: { mid: 'mid_3d', text: '3d' } }] }],
       });
+      const updatedReel = await Repository.getSavedItemById(reel.id);
+      assert.ok(updatedReel?.next_reminder_at, '3d reminder must persist next_reminder_at');
+      const diffMs = new Date(updatedReel.next_reminder_at).getTime() - scheduledBeforeMs;
+      assert.ok(
+        diffMs > 71 * 3600 * 1000 && diffMs < 73 * 3600 * 1000,
+        '3d reminder must schedule ~3 days in the future (well beyond 24h)'
+      );
       const optInCard = sentPayloads.find(
         (p) => p?.message?.attachment?.payload?.template_type === 'notification_messages'
       );
-      assert.ok(optInCard, 'Must send notification_messages opt-in card for >24h reminder');
-      assert.equal(optInCard.message.attachment.payload.payload, `REMIND:${reel.id}`);
+      assert.equal(optInCard, undefined, '>24h reminder must not emit notification_messages opt-in template');
+      assert.ok(
+        sentPayloads.some(
+          (p) =>
+            typeof p?.message?.text === 'string' &&
+            p.message.text.includes('Reminder') &&
+            /https?:\/\/\S+\/calendar\/reminder\/[A-Za-z0-9_-]{32,}/.test(p.message.text)
+        ),
+        'Standard >24h confirmation DM must include calendar export URL with token'
+      );
 
       // 2. User taps Notify Me -> Meta sends optin webhook
       await bot.handleWebhookPayload({

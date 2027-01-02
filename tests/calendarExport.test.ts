@@ -1868,9 +1868,9 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
       'Explicit targeted command must update @bob reel to 2030-01-12',
     );
 
-    // 9. Phase 4A: Deferred calendar provisioning replays notification opt-in prompt after reply delivery succeeds
+    // 9. Phase 4A: Deferred calendar provisioning recovers calendar link on retry without emitting opt-in template
     const senderOptIn = 'sender_optin_replay';
-    const optInReel = await Repository.upsertSavedReel({
+    await Repository.upsertSavedReel({
       instagram_media_id: 'dm_optin_replay_1',
       reel_url: 'https://www.instagram.com/reel/OptInReplay1/',
       shortcode: 'OptInReplay1',
@@ -1891,6 +1891,7 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
     };
     const origSendWithResult = bot.sendDirectMessageWithResult.bind(bot);
     const optInPayloads: any[] = [];
+    const recoveredReplyTexts: string[] = [];
     (bot as any).sendDirectMessageWithResult = async (
       recipientId: string,
       msgText: string,
@@ -1900,7 +1901,11 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
         optInPayloads.push({ recipientId, opts });
         return { delivered: true, ambiguous: false, retryable: false };
       }
-      return origSendWithResult(recipientId, msgText, opts);
+      const res = await origSendWithResult(recipientId, msgText, opts);
+      if (res.delivered && recipientId === senderOptIn && msgText) {
+        recoveredReplyTexts.push(msgText);
+      }
+      return res;
     };
     try {
       await assert.rejects(() =>
@@ -1919,8 +1924,9 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
       assert.strictEqual(
         optInPayloads.length,
         0,
-        'Opt-in must not fire before provisioning succeeds',
+        'Opt-in template must never fire on >24h provisioning failure',
       );
+      recoveredReplyTexts.length = 0;
       await (bot as any).dispatchWebhookMessage(
         senderOptIn,
         'mid_optin_replay_1',
@@ -1934,12 +1940,14 @@ test('Priority 1 & 2 fixes: path-prefixed URL redaction, retry ambiguous share d
       );
       assert.strictEqual(
         optInPayloads.length,
-        1,
-        'Opt-in prompt must fire after deferred calendar provisioning reply succeeds on retry',
+        0,
+        'Deprecated notification_messages opt-in prompt must not fire on retry either',
       );
-      assert.strictEqual(
-        optInPayloads[0].opts.attachment.payload.payload,
-        `REMIND:${optInReel.id}`,
+      assert.ok(
+        recoveredReplyTexts.some((txt) =>
+          /https?:\/\/\S+\/calendar\/reminder\/[A-Za-z0-9_-]{32,}/.test(txt),
+        ),
+        'Retry after transient provisioning failure must deliver calendar export URL with token',
       );
     } finally {
       Repository.replaceCalendarExportToken = origReplaceTok;
