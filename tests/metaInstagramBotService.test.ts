@@ -5881,9 +5881,9 @@ test('Milestone 3 - interactive quick-reply creator disambiguation and REEL_PICK
           (p) =>
             typeof p?.message?.text === 'string' &&
             p.message.text.includes('Reminder') &&
-            p.message.text.includes('/calendar/reminder/')
+            /https?:\/\/\S+\/calendar\/reminder\/[A-Za-z0-9_-]{32,}/.test(p.message.text)
         ),
-        'Standard >24h confirmation DM must include calendar export URL'
+        'Standard >24h confirmation DM must include calendar export URL with token'
       );
 
       // 2. User taps Notify Me -> Meta sends optin webhook
